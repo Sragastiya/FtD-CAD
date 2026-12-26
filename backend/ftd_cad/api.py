@@ -1,4 +1,4 @@
-"""FastAPI server implementing the FtD CAD Tier 1 and Tier 1.5 REST API contract."""
+"""FastAPI server implementing the FtD CAD Tier 1, Tier 1.5, and Tier 2 REST API contract."""
 
 from __future__ import annotations
 
@@ -18,9 +18,11 @@ from . import __version__
 from .blueprint import LoadedBlueprint, parse_blueprint_data, parse_blueprint_file
 from .catalog import Catalog, load_or_build_catalog
 from .config import Settings, discover_blueprint_files
+from .diff import LoadedDiff, diff_blueprints
 from .meshes import MeshTooLargeError, clear_mesh_cache, load_mesh_geometry
 
 MAX_CACHED_BLUEPRINTS = 16
+MAX_CACHED_DIFFS = 8
 MAX_BLUEPRINT_BYTES = 64 * 1024 * 1024  # 64 MB safety cap
 MAX_MESH_BATCH_GUIDS = 512
 ALLOWED_BLUEPRINT_EXTENSIONS = {".blueprint", ".json"}
@@ -199,12 +201,154 @@ class BlockDetailResponse(BaseModel):
     mapped: bool
 
 
+class DiffRequest(BaseModel):
+    base_path: str | None = None
+    target_path: str | None = None
+    base_blueprint_id: str | None = None
+    target_blueprint_id: str | None = None
+    align_origin: bool = True
+
+
+class DiffBlueprintRef(BaseModel):
+    blueprint_id: str
+    name: str
+    source_path: str | None
+    game_version: str | None
+
+
+class DiffAlignment(BaseModel):
+    enabled: bool
+    applied_offset: list[int]
+    match_count_unaligned: int
+    match_count_aligned: int
+
+
+class CategoryDeltaRow(BaseModel):
+    name: str
+    label: str
+    count_a: int
+    count_b: int
+    count_delta: int
+    cost_delta: float
+    weight_delta: float
+
+
+class MaterialDeltaRow(BaseModel):
+    name: str
+    count_a: int
+    count_b: int
+    count_delta: int
+    cost_delta: float
+    weight_delta: float
+
+
+class ItemDeltaRow(BaseModel):
+    guid: str
+    display_name: str
+    category_label: str
+    count_a: int
+    count_b: int
+    count_delta: int
+    cost_delta: float
+    weight_delta: float
+
+
+class ConstructDiffRow(BaseModel):
+    diff_construct_index: int
+    parent_diff_construct_index: int | None
+    status: str
+    name_a: str | None
+    name_b: str | None
+    construct_index_a: int | None
+    construct_index_b: int | None
+    block_count_a: int
+    block_count_b: int
+    block_count_delta: int
+    added_blocks: int
+    removed_blocks: int
+    modified_blocks: int
+    unchanged_blocks: int
+    mount_shift: list[float]
+
+
+class DiffSummary(BaseModel):
+    added_blocks: int
+    removed_blocks: int
+    modified_blocks: int
+    unchanged_blocks: int
+    total_blocks_a: int
+    total_blocks_b: int
+    total_blocks_delta: int
+    calculated_cost_a: float
+    calculated_cost_b: float
+    calculated_cost_delta: float
+    saved_cost_a: float
+    saved_cost_b: float
+    saved_cost_delta: float
+    contained_cost_a: float
+    contained_cost_b: float
+    contained_cost_delta: float
+    weight_a: float
+    weight_b: float
+    weight_delta: float
+    volume_voxels_a: int
+    volume_voxels_b: int
+    volume_voxels_delta: int
+    center_of_mass_a: list[float]
+    center_of_mass_b: list[float]
+    center_of_mass_delta: list[float]
+    center_of_mass_shift_m: float
+    dimensions_a: list[float]
+    dimensions_b: list[float]
+    bounds_min: list[float]
+    bounds_max: list[float]
+    category_deltas: list[CategoryDeltaRow]
+    material_deltas: list[MaterialDeltaRow]
+    item_deltas: list[ItemDeltaRow]
+    construct_diffs: list[ConstructDiffRow]
+
+
+class DiffConstructEntry(BaseModel):
+    index: int
+    parent_index: int | None
+    name: str
+    diff_status: str
+    block_count: int
+
+
+class DiffInstancesPayload(InstancesPayload):
+    diff_colors: list[float]
+    diff_statuses: list[int]
+
+
+class DiffSceneResponse(BaseModel):
+    diff_id: str
+    base: DiffBlueprintRef
+    target: DiffBlueprintRef
+    alignment: DiffAlignment
+    summary: DiffSummary
+    constructs: list[DiffConstructEntry]
+    instances: DiffInstancesPayload
+
+
+class DiffBlockDetailResponse(BaseModel):
+    diff_id: str
+    instance_index: int
+    status: str
+    construct_name: str
+    aligned_position: list[int]
+    change_reasons: list[str]
+    base_block: BlockDetailResponse | None
+    target_block: BlockDetailResponse | None
+
+
 class AppState:
     def __init__(self, settings: Settings, catalog: Catalog | None = None) -> None:
         self.settings = settings
         self._lock = threading.Lock()
         self._catalog: Catalog | None = catalog
         self._blueprints: OrderedDict[str, LoadedBlueprint] = OrderedDict()
+        self._diffs: OrderedDict[str, LoadedDiff] = OrderedDict()
 
     def get_catalog(self) -> Catalog:
         with self._lock:
@@ -216,8 +360,9 @@ class AppState:
         new_catalog = load_or_build_catalog(self.settings, force_rebuild=True)
         with self._lock:
             self._catalog = new_catalog
-            # Invalidate cached blueprints and meshes after swapping catalog under lock
+            # Invalidate cached blueprints, diffs, and meshes after swapping catalog under lock
             self._blueprints.clear()
+            self._diffs.clear()
             clear_mesh_cache()
             return self._catalog
 
@@ -233,6 +378,20 @@ class AppState:
             loaded = self._blueprints.get(blueprint_id)
             if loaded is not None:
                 self._blueprints.move_to_end(blueprint_id)
+            return loaded
+
+    def cache_diff(self, loaded: LoadedDiff) -> None:
+        with self._lock:
+            self._diffs[loaded.diff_id] = loaded
+            self._diffs.move_to_end(loaded.diff_id)
+            while len(self._diffs) > MAX_CACHED_DIFFS:
+                self._diffs.popitem(last=False)
+
+    def get_diff(self, diff_id: str) -> LoadedDiff | None:
+        with self._lock:
+            loaded = self._diffs.get(diff_id)
+            if loaded is not None:
+                self._diffs.move_to_end(diff_id)
             return loaded
 
     def is_allowed_blueprint_path(self, target: Path) -> bool:
@@ -258,6 +417,66 @@ class AppState:
             except ValueError:
                 continue
         return False
+
+
+def _load_blueprint_from_path(state: AppState, raw_path: str) -> LoadedBlueprint:
+    """Validate path containment/size, parse a blueprint file, and cache it."""
+    if not raw_path or not raw_path.strip():
+        raise HTTPException(status_code=400, detail="Blueprint path must not be empty.")
+    target = Path(raw_path)
+    if not state.is_allowed_blueprint_path(target):
+        raise HTTPException(
+            status_code=403,
+            detail="Blueprint path must be a .blueprint/.json file inside configured blueprint directories.",
+        )
+    if not target.exists() or not target.is_file():
+        raise HTTPException(status_code=404, detail=f"Blueprint file not found: {raw_path}")
+    try:
+        file_size = target.stat().st_size
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to stat blueprint: {exc}") from exc
+    if file_size > MAX_BLUEPRINT_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Blueprint file exceeds maximum allowed size ({MAX_BLUEPRINT_BYTES // (1024 * 1024)} MB).",
+        )
+    try:
+        cat = state.get_catalog()
+        loaded = parse_blueprint_file(target, cat)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (ValueError, TypeError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid blueprint file: {exc}") from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to read blueprint: {exc}") from exc
+    state.cache_blueprint(loaded)
+    return loaded
+
+
+def _resolve_diff_blueprint(
+    state: AppState,
+    *,
+    path: str | None,
+    blueprint_id: str | None,
+    label: str,
+) -> LoadedBlueprint:
+    has_path = path is not None
+    has_id = blueprint_id is not None
+    if has_path == has_id:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Provide exactly one of {label}_path or {label}_blueprint_id.",
+        )
+    if has_path:
+        assert path is not None
+        return _load_blueprint_from_path(state, path)
+    assert blueprint_id is not None
+    if not blueprint_id.strip():
+        raise HTTPException(status_code=400, detail=f"{label}_blueprint_id must not be empty.")
+    loaded = state.get_blueprint(blueprint_id)
+    if loaded is None:
+        raise HTTPException(status_code=404, detail=f"{label} blueprint not loaded: {blueprint_id}")
+    return loaded
 
 
 def create_app(settings: Settings | None = None, catalog: Catalog | None = None) -> FastAPI:
@@ -302,33 +521,7 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
 
     @app.post("/api/blueprints/load", response_model=BlueprintSceneResponse)
     def load_blueprint(payload: LoadBlueprintRequest) -> dict[str, Any]:
-        target = Path(payload.path)
-        if not state.is_allowed_blueprint_path(target):
-            raise HTTPException(
-                status_code=403,
-                detail="Blueprint path must be a .blueprint/.json file inside configured blueprint directories.",
-            )
-        if not target.exists() or not target.is_file():
-            raise HTTPException(status_code=404, detail=f"Blueprint file not found: {payload.path}")
-        try:
-            file_size = target.stat().st_size
-        except OSError as exc:
-            raise HTTPException(status_code=500, detail=f"Failed to stat blueprint: {exc}") from exc
-        if file_size > MAX_BLUEPRINT_BYTES:
-            raise HTTPException(
-                status_code=413,
-                detail=f"Blueprint file exceeds maximum allowed size ({MAX_BLUEPRINT_BYTES // (1024 * 1024)} MB).",
-            )
-        try:
-            cat = state.get_catalog()
-            loaded = parse_blueprint_file(target, cat)
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except (ValueError, TypeError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid blueprint file: {exc}") from exc
-        except OSError as exc:
-            raise HTTPException(status_code=500, detail=f"Failed to read blueprint: {exc}") from exc
-        state.cache_blueprint(loaded)
+        loaded = _load_blueprint_from_path(state, payload.path)
         return loaded.scene
 
     @app.post("/api/blueprints/upload", response_model=BlueprintSceneResponse)
@@ -436,6 +629,43 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
             raise HTTPException(
                 status_code=404,
                 detail=f"Block not found: construct={construct_index}, block={block_index}",
+            )
+        return detail
+
+    @app.post("/api/diff", response_model=DiffSceneResponse)
+    def compute_diff(payload: DiffRequest) -> dict[str, Any]:
+        base = _resolve_diff_blueprint(
+            state,
+            path=payload.base_path,
+            blueprint_id=payload.base_blueprint_id,
+            label="base",
+        )
+        target = _resolve_diff_blueprint(
+            state,
+            path=payload.target_path,
+            blueprint_id=payload.target_blueprint_id,
+            label="target",
+        )
+        try:
+            cat = state.get_catalog()
+            loaded_diff = diff_blueprints(base, target, cat, align_origin=payload.align_origin)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=f"Diff failed: {exc}") from exc
+        state.cache_diff(loaded_diff)
+        return loaded_diff.scene
+
+    @app.get("/api/diff/{diff_id}/block/{instance_index}", response_model=DiffBlockDetailResponse)
+    def get_diff_block_detail(diff_id: str, instance_index: int) -> dict[str, Any]:
+        loaded_diff = state.get_diff(diff_id)
+        if loaded_diff is None:
+            raise HTTPException(status_code=404, detail=f"Diff not found: {diff_id}")
+        detail = loaded_diff.get_block(instance_index)
+        if detail is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Diff block not found: diff={diff_id}, instance={instance_index}",
             )
         return detail
 

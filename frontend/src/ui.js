@@ -1,6 +1,6 @@
 function el(tag, props = {}, ...children) {
   const node = document.createElement(tag);
-  for (const [key, value] of Object.entries(props)) {
+  for (const [key, value] of Object.entries(props || {})) {
     if (value === undefined || value === null) continue;
     if (key === "className") {
       node.className = value;
@@ -43,12 +43,71 @@ function fmtInt(value) {
   return Math.round(value).toLocaleString();
 }
 
+function fmtSignedInt(value) {
+  if (!Number.isFinite(value)) return "—";
+  const rounded = Math.round(value);
+  return rounded > 0 ? `+${rounded.toLocaleString()}` : rounded.toLocaleString();
+}
+
 function fmtFloat(value, digits = 1) {
   if (!Number.isFinite(value)) return "—";
   return value.toLocaleString(undefined, {
     minimumFractionDigits: digits,
     maximumFractionDigits: digits,
   });
+}
+
+function fmtSignedFloat(value, digits = 1) {
+  if (!Number.isFinite(value)) return "—";
+  const formatted = fmtFloat(value, digits);
+  return value > 0 ? `+${formatted}` : formatted;
+}
+
+function deltaTone(value) {
+  if (!Number.isFinite(value) || value === 0) {
+    return { className: "", color: "var(--muted)" };
+  }
+  if (value > 0) {
+    return { className: "diff-delta-pos", color: "#5ee69c" };
+  }
+  return { className: "diff-delta-neg", color: "#ff8085" };
+}
+
+const DIFF_STATUS_META = {
+  added: {
+    label: "ADDED",
+    className: "badge diff-delta-pos",
+    style: { color: "#5ee69c", background: "#10291f", borderColor: "#1c5038" },
+  },
+  removed: {
+    label: "REMOVED",
+    className: "badge diff-delta-neg",
+    style: { color: "#ff8085", background: "#301a1d", borderColor: "#633037" },
+  },
+  modified: {
+    label: "MODIFIED",
+    className: "badge diff-delta-mod",
+    style: { color: "#fbc95c", background: "#2c2414", borderColor: "#5b4720" },
+  },
+  unchanged: {
+    label: "UNCHANGED",
+    className: "badge",
+    style: { color: "#9eb0c7", background: "#17202c", borderColor: "#334257" },
+  },
+};
+
+const CHANGE_REASON_LABELS = {
+  material_or_block_changed: "Block / Material Changed",
+  rotation_changed: "Rotation Changed",
+  color_changed: "Paint Color Changed",
+};
+
+function formatChangeReason(reason) {
+  if (typeof reason !== "string" || !reason.trim()) return "Changed";
+  if (CHANGE_REASON_LABELS[reason]) return CHANGE_REASON_LABELS[reason];
+  return reason
+    .replace(/_/g, " ")
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
 }
 
 function fmtBytes(bytes) {
@@ -73,6 +132,8 @@ export class UIController {
     this.dom = dom;
     this.breakdownTab = "category"; // "category" | "material"
     this._lastSummary = null;
+    this.diffBreakdownTab = "items"; // "items" | "categories" | "materials" | "constructs"
+    this._lastDiffData = null;
   }
 
   renderCatalogStatus(status, state = "ready") {
@@ -127,6 +188,97 @@ export class UIController {
     if (this.dom.armourLegend) {
       this.dom.armourLegend.classList.toggle("hidden", !visible);
     }
+  }
+
+  setDiffLegendVisible(visible) {
+    if (this.dom.diffLegend) {
+      this.dom.diffLegend.classList.toggle("hidden", !visible);
+    }
+  }
+
+  populateDiffSelectors(
+    libraryFiles,
+    uploadedEntries,
+    currentBaseKey = "",
+    currentTargetKey = ""
+  ) {
+    const baseSelect = this.dom.diffBaseSelect;
+    const targetSelect = this.dom.diffTargetSelect;
+    if (!baseSelect && !targetSelect) {
+      return { baseKey: "", targetKey: "" };
+    }
+
+    const options = [];
+    const seen = new Set();
+
+    for (const entry of Array.isArray(uploadedEntries) ? uploadedEntries : []) {
+      if (!entry?.blueprint_id) continue;
+      const value = `id:${entry.blueprint_id}`;
+      if (seen.has(value)) continue;
+      seen.add(value);
+      options.push({
+        value,
+        label: `[Uploaded] ${entry.name || entry.blueprint_id}`,
+      });
+    }
+
+    for (const file of Array.isArray(libraryFiles) ? libraryFiles : []) {
+      if (!file?.path) continue;
+      const value = `path:${file.path}`;
+      if (seen.has(value)) continue;
+      seen.add(value);
+      const folderSuffix = file.folder ? ` (${file.folder})` : "";
+      options.push({
+        value,
+        label: `${file.name || "Unnamed"}${folderSuffix}`,
+      });
+    }
+
+    const validValues = new Set(options.map((o) => o.value));
+
+    const resolvedBase = validValues.has(currentBaseKey)
+      ? currentBaseKey
+      : options[0]?.value || "";
+    let resolvedTarget = validValues.has(currentTargetKey)
+      ? currentTargetKey
+      : "";
+    if (!resolvedTarget && options.length > 0) {
+      const differentOption = options.find((o) => o.value !== resolvedBase);
+      resolvedTarget = differentOption ? differentOption.value : options[0].value;
+    }
+
+    const fillSelect = (selectEl, selectedValue) => {
+      if (!selectEl) return "";
+      clear(selectEl);
+      if (options.length === 0) {
+        selectEl.appendChild(
+          el("option", {
+            value: "",
+            disabled: true,
+            selected: true,
+            text: "No blueprints available",
+          })
+        );
+        return "";
+      }
+      const frag = document.createDocumentFragment();
+      for (const opt of options) {
+        frag.appendChild(
+          el("option", {
+            value: opt.value,
+            selected: opt.value === selectedValue,
+            text: opt.label,
+          })
+        );
+      }
+      selectEl.appendChild(frag);
+      selectEl.value = selectedValue;
+      return selectEl.value;
+    };
+
+    const baseKey = fillSelect(baseSelect, resolvedBase);
+    const targetKey = fillSelect(targetSelect, resolvedTarget);
+    return { baseKey, targetKey };
   }
 
   setActiveBlueprintName(name, gameVersion = null) {
@@ -271,6 +423,39 @@ export class UIController {
         onChange: () => onToggle(c.index, checkbox.checked),
       });
 
+      const statusTag =
+        c.diff_status === "added"
+          ? el("span", {
+              className: "diff-delta-pos",
+              style: {
+                fontSize: "9px",
+                fontWeight: "700",
+                padding: "1px 4px",
+                borderRadius: "4px",
+                border: "1px solid #1c5038",
+                background: "#10291f",
+                color: "#5ee69c",
+                flex: "0 0 auto",
+              },
+              text: "ADD",
+            })
+          : c.diff_status === "removed"
+            ? el("span", {
+                className: "diff-delta-neg",
+                style: {
+                  fontSize: "9px",
+                  fontWeight: "700",
+                  padding: "1px 4px",
+                  borderRadius: "4px",
+                  border: "1px solid #633037",
+                  background: "#301a1d",
+                  color: "#ff8085",
+                  flex: "0 0 auto",
+                },
+                text: "REM",
+              })
+            : null;
+
       const row = el(
         "label",
         {
@@ -293,6 +478,7 @@ export class UIController {
           },
           text: c.name || `Construct #${c.index}`,
         }),
+        statusTag,
         el("span", {
           style: {
             color: "var(--muted)",
@@ -484,6 +670,378 @@ export class UIController {
     container.appendChild(frag);
   }
 
+  renderDiffSummary(diffData) {
+    const container = this.dom.diffSummary;
+    if (!container) return;
+    clear(container);
+
+    const summary = diffData?.summary;
+    if (!summary) {
+      container.appendChild(
+        el("div", {
+          style: { gridColumn: "1 / -1", color: "var(--muted)", fontSize: "12px" },
+          text: "Select Base (A) and Target (B), then click Compare.",
+        })
+      );
+      return;
+    }
+
+    const cards = [];
+    const addCard = (value, label, opts = {}) => {
+      cards.push(
+        el(
+          "div",
+          { className: "stat-card", style: opts.cardStyle || undefined },
+          el("strong", {
+            className: opts.valueClass || undefined,
+            style: opts.valueColor ? { color: opts.valueColor } : undefined,
+            text: value,
+            title: value,
+          }),
+          el("span", { text: label, title: label })
+        )
+      );
+    };
+
+    // Origin alignment banner/card
+    const alignment = diffData.alignment;
+    if (alignment) {
+      const offset = Array.isArray(alignment.applied_offset)
+        ? alignment.applied_offset
+        : [0, 0, 0];
+      const isShifted = offset[0] !== 0 || offset[1] !== 0 || offset[2] !== 0;
+      if (alignment.enabled && isShifted) {
+        const offsetText = `Aligned (${fmtSignedInt(offset[0])}, ${fmtSignedInt(offset[1])}, ${fmtSignedInt(offset[2])} m)`;
+        const matchText = `Matches: ${fmtInt(alignment.match_count_unaligned)} → ${fmtInt(alignment.match_count_aligned)}`;
+        addCard(offsetText, matchText, {
+          cardStyle: {
+            gridColumn: "1 / -1",
+            borderColor: "#1c5038",
+            background: "#10291f",
+          },
+          valueColor: "#7ee0ae",
+        });
+      } else if (alignment.enabled) {
+        addCard(
+          "Origin unshifted (0, 0, 0 m)",
+          `Exact matches: ${fmtInt(alignment.match_count_aligned)}`,
+          {
+            cardStyle: { gridColumn: "1 / -1" },
+          }
+        );
+      } else {
+        addCard("Origin alignment disabled", "Direct coordinate comparison", {
+          cardStyle: { gridColumn: "1 / -1" },
+        });
+      }
+    }
+
+    // Core diff status counts
+    addCard(`+${fmtInt(summary.added_blocks)}`, "Added", {
+      valueClass: "diff-delta-pos",
+      valueColor: "#5ee69c",
+    });
+    addCard(`-${fmtInt(summary.removed_blocks)}`, "Removed", {
+      valueClass: "diff-delta-neg",
+      valueColor: "#ff8085",
+    });
+    addCard(`~${fmtInt(summary.modified_blocks)}`, "Modified", {
+      valueClass: "diff-delta-mod",
+      valueColor: "#fbc95c",
+    });
+    addCard(fmtInt(summary.unchanged_blocks), "Unchanged");
+
+    // Quantitative deltas
+    const costTone = deltaTone(summary.calculated_cost_delta);
+    addCard(
+      fmtSignedFloat(summary.calculated_cost_delta, 1),
+      `Cost (${fmtFloat(summary.calculated_cost_a, 0)} → ${fmtFloat(summary.calculated_cost_b, 0)})`,
+      { valueClass: costTone.className, valueColor: costTone.color }
+    );
+
+    const weightTone = deltaTone(summary.weight_delta);
+    addCard(
+      fmtSignedFloat(summary.weight_delta, 1),
+      `Weight (${fmtFloat(summary.weight_a, 1)} → ${fmtFloat(summary.weight_b, 1)})`,
+      { valueClass: weightTone.className, valueColor: weightTone.color }
+    );
+
+    const volTone = deltaTone(summary.volume_voxels_delta);
+    addCard(
+      `${fmtSignedInt(summary.volume_voxels_delta)} m³`,
+      `Volume (${fmtInt(summary.volume_voxels_a)} → ${fmtInt(summary.volume_voxels_b)})`,
+      { valueClass: volTone.className, valueColor: volTone.color }
+    );
+
+    const blocksTone = deltaTone(summary.total_blocks_delta);
+    addCard(
+      fmtSignedInt(summary.total_blocks_delta),
+      `Net Blocks (${fmtInt(summary.total_blocks_a)} → ${fmtInt(summary.total_blocks_b)})`,
+      { valueClass: blocksTone.className, valueColor: blocksTone.color }
+    );
+
+    // Center of Mass shift
+    const dCom = Array.isArray(summary.center_of_mass_delta)
+      ? summary.center_of_mass_delta
+      : [0, 0, 0];
+    const comShift = Number(summary.center_of_mass_shift_m ?? 0);
+    addCard(
+      `${fmtFloat(comShift, 2)} m`,
+      `CoM Shift · Δ(${fmtSignedFloat(dCom[0], 2)}, ${fmtSignedFloat(dCom[1], 2)}, ${fmtSignedFloat(dCom[2], 2)})`,
+      {
+        cardStyle: { gridColumn: "1 / -1" },
+        valueClass: comShift > 0.01 ? "diff-delta-mod" : "",
+        valueColor: comShift > 0.01 ? "#fbc95c" : undefined,
+      }
+    );
+
+    const frag = document.createDocumentFragment();
+    cards.forEach((card) => frag.appendChild(card));
+    container.appendChild(frag);
+  }
+
+  renderDiffBreakdown(diffData) {
+    this._lastDiffData = diffData || null;
+    const container = this.dom.diffBreakdown;
+    if (!container) return;
+    clear(container);
+
+    const summary = diffData?.summary;
+    if (!summary) {
+      container.appendChild(
+        el("div", {
+          style: { color: "var(--muted)", fontSize: "12px" },
+          text: "No diff breakdown yet.",
+        })
+      );
+      return;
+    }
+
+    const tabs = [
+      { id: "items", label: "Items" },
+      { id: "categories", label: "Categories" },
+      { id: "materials", label: "Materials" },
+      { id: "constructs", label: "Constructs" },
+    ];
+
+    const tabBar = el(
+      "div",
+      {
+        style: {
+          display: "grid",
+          gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+          gap: "5px",
+          marginBottom: "8px",
+        },
+      },
+      ...tabs.map(({ id, label }) => {
+        const active = this.diffBreakdownTab === id;
+        return el("button", {
+          type: "button",
+          className: "button button-secondary",
+          style: {
+            padding: "4px 6px",
+            fontSize: "11px",
+            borderColor: active ? "#24516a" : undefined,
+            background: active ? "#102635" : undefined,
+            color: active ? "#dff6ff" : undefined,
+          },
+          text: label,
+          onClick: () => {
+            this.diffBreakdownTab = id;
+            this.renderDiffBreakdown(this._lastDiffData);
+          },
+        });
+      })
+    );
+    container.appendChild(tabBar);
+
+    const frag = document.createDocumentFragment();
+
+    if (this.diffBreakdownTab === "constructs") {
+      const rows = Array.isArray(summary.construct_diffs)
+        ? summary.construct_diffs
+        : [];
+      if (rows.length === 0) {
+        container.appendChild(
+          el("div", {
+            style: { color: "var(--muted)", fontSize: "12px" },
+            text: "No construct differences.",
+          })
+        );
+        return;
+      }
+
+      for (const row of rows) {
+        const name =
+          row.name_b ||
+          row.name_a ||
+          `Construct #${row.diff_construct_index}`;
+        const status = row.status || "matched";
+        const netTone = deltaTone(row.block_count_delta);
+        const shift = Array.isArray(row.mount_shift) ? row.mount_shift : null;
+        const hasShift =
+          shift &&
+          (Math.abs(shift[0]) > 1e-3 ||
+            Math.abs(shift[1]) > 1e-3 ||
+            Math.abs(shift[2]) > 1e-3);
+        const tooltip = [
+          `${name} (${status})`,
+          `Blocks: ${fmtInt(row.block_count_a)} → ${fmtInt(row.block_count_b)} (${fmtSignedInt(row.block_count_delta)})`,
+          `+${fmtInt(row.added_blocks)} / -${fmtInt(row.removed_blocks)} / ~${fmtInt(row.modified_blocks)} / =${fmtInt(row.unchanged_blocks)}`,
+          hasShift ? `Mount shift: ${fmtVec3(shift, 2)}` : null,
+        ]
+          .filter(Boolean)
+          .join(" | ");
+
+        const rightMeta = el(
+          "div",
+          {
+            style: {
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "5px",
+              whiteSpace: "nowrap",
+              fontSize: "11px",
+              fontVariantNumeric: "tabular-nums",
+            },
+          },
+          row.added_blocks > 0
+            ? el("span", {
+                className: "diff-delta-pos",
+                style: { color: "#5ee69c" },
+                text: `+${fmtInt(row.added_blocks)}`,
+              })
+            : null,
+          row.removed_blocks > 0
+            ? el("span", {
+                className: "diff-delta-neg",
+                style: { color: "#ff8085" },
+                text: `-${fmtInt(row.removed_blocks)}`,
+              })
+            : null,
+          row.modified_blocks > 0
+            ? el("span", {
+                className: "diff-delta-mod",
+                style: { color: "#fbc95c" },
+                text: `~${fmtInt(row.modified_blocks)}`,
+              })
+            : null,
+          row.added_blocks === 0 &&
+            row.removed_blocks === 0 &&
+            row.modified_blocks === 0
+            ? el("span", {
+                className: netTone.className || undefined,
+                style: { color: "var(--muted)" },
+                text: "unchanged",
+              })
+            : null
+        );
+
+        frag.appendChild(
+          el(
+            "div",
+            { className: "breakdown-row", title: tooltip },
+            el("span", {
+              style: {
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              },
+              text:
+                status === "added"
+                  ? `${name} [Added]`
+                  : status === "removed"
+                    ? `${name} [Removed]`
+                    : name,
+            }),
+            rightMeta
+          )
+        );
+      }
+
+      container.appendChild(frag);
+      return;
+    }
+
+    const rowsData =
+      this.diffBreakdownTab === "categories"
+        ? summary.category_deltas || []
+        : this.diffBreakdownTab === "materials"
+          ? summary.material_deltas || []
+          : summary.item_deltas || [];
+
+    if (rowsData.length === 0) {
+      container.appendChild(
+        el("div", {
+          style: { color: "var(--muted)", fontSize: "12px" },
+          text: "No differences in this group.",
+        })
+      );
+      return;
+    }
+
+    for (const row of rowsData) {
+      const label =
+        row.display_name || row.label || row.name || row.guid || "Unknown";
+      const countTone = deltaTone(row.count_delta);
+      const costTone = deltaTone(row.cost_delta);
+      const tooltip = [
+        label,
+        row.category_label ? `[${row.category_label}]` : null,
+        `Count: ${fmtInt(row.count_a)} → ${fmtInt(row.count_b)} (${fmtSignedInt(row.count_delta)})`,
+        `Cost Δ: ${fmtSignedFloat(row.cost_delta, 1)}`,
+        Number.isFinite(row.weight_delta)
+          ? `Weight Δ: ${fmtSignedFloat(row.weight_delta, 1)}`
+          : null,
+      ]
+        .filter(Boolean)
+        .join(" | ");
+
+      const rightBlock = el(
+        "div",
+        {
+          style: {
+            display: "inline-flex",
+            alignItems: "center",
+            gap: "6px",
+            whiteSpace: "nowrap",
+            fontSize: "11px",
+            fontVariantNumeric: "tabular-nums",
+          },
+        },
+        el("span", {
+          className: countTone.className || undefined,
+          style: { color: countTone.color, fontWeight: "600" },
+          text: fmtSignedInt(row.count_delta),
+        }),
+        el("span", {
+          className: costTone.className || undefined,
+          style: { color: costTone.color },
+          text: `${fmtSignedFloat(row.cost_delta, 0)} mat`,
+        })
+      );
+
+      frag.appendChild(
+        el(
+          "div",
+          { className: "breakdown-row", title: tooltip },
+          el("span", {
+            style: {
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+            },
+            text: label,
+          }),
+          rightBlock
+        )
+      );
+    }
+
+    container.appendChild(frag);
+  }
+
   clearInspector() {
     if (this.dom.inspectorEmpty) {
       this.dom.inspectorEmpty.classList.remove("hidden");
@@ -527,16 +1085,7 @@ export class UIController {
     }
   }
 
-  renderBlockDetail(detail) {
-    const content = this.dom.inspectorContent;
-    if (!content) return;
-
-    if (this.dom.inspectorEmpty) {
-      this.dom.inspectorEmpty.classList.add("hidden");
-    }
-    content.classList.remove("hidden");
-    clear(content);
-
+  _buildBlockDetailSections(detail) {
     const gridItem = (label, value, fullWidth = false) =>
       el(
         "div",
@@ -713,11 +1262,241 @@ export class UIController {
       )
     );
 
-    content.appendChild(titleSection);
-    content.appendChild(metricsSection);
-    content.appendChild(identitySection);
-    content.appendChild(flagsSection);
-    content.appendChild(attachSection);
+    return [
+      titleSection,
+      metricsSection,
+      identitySection,
+      flagsSection,
+      attachSection,
+    ];
+  }
+
+  renderBlockDetail(detail) {
+    const content = this.dom.inspectorContent;
+    if (!content) return;
+
+    if (this.dom.inspectorEmpty) {
+      this.dom.inspectorEmpty.classList.add("hidden");
+    }
+    content.classList.remove("hidden");
+    clear(content);
+
+    for (const sec of this._buildBlockDetailSections(detail)) {
+      content.appendChild(sec);
+    }
+  }
+
+  renderDiffBlockDetail(detail) {
+    const content = this.dom.inspectorContent;
+    if (!content) return;
+
+    if (this.dom.inspectorEmpty) {
+      this.dom.inspectorEmpty.classList.add("hidden");
+    }
+    content.classList.remove("hidden");
+    clear(content);
+
+    const statusKey = String(detail?.status || "unchanged").toLowerCase();
+    const statusMeta =
+      DIFF_STATUS_META[statusKey] || DIFF_STATUS_META.unchanged;
+    const reasons = Array.isArray(detail?.change_reasons)
+      ? detail.change_reasons
+      : [];
+
+    // 1. Diff Status Header
+    const diffHeaderSection = el(
+      "section",
+      { className: "inspector-section" },
+      el(
+        "div",
+        {
+          style: {
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "8px",
+            flexWrap: "wrap",
+          },
+        },
+        el("span", {
+          className: statusMeta.className,
+          style: statusMeta.style,
+          text: statusMeta.label,
+        }),
+        el("span", {
+          style: {
+            color: "var(--muted)",
+            fontSize: "11px",
+            fontVariantNumeric: "tabular-nums",
+          },
+          text: `Instance #${detail?.instance_index ?? "—"}`,
+        })
+      ),
+      el(
+        "div",
+        {
+          className: "inspector-grid",
+          style: { marginTop: "10px" },
+        },
+        el(
+          "div",
+          {},
+          "Construct",
+          el("strong", { text: detail?.construct_name || "Main Hull" })
+        ),
+        el(
+          "div",
+          {},
+          "Aligned Coords",
+          el("strong", { text: fmtIntVec3(detail?.aligned_position) })
+        )
+      ),
+      statusKey === "modified" && reasons.length > 0
+        ? el(
+            "div",
+            {
+              style: {
+                display: "flex",
+                flexWrap: "wrap",
+                gap: "5px",
+                marginTop: "9px",
+              },
+            },
+            ...reasons.map((reason) =>
+              el("span", {
+                className: "badge badge-warn",
+                text: formatChangeReason(reason),
+              })
+            )
+          )
+        : null
+    );
+    content.appendChild(diffHeaderSection);
+
+    const baseBlock = detail?.base_block || null;
+    const targetBlock = detail?.target_block || null;
+
+    if (statusKey === "modified" && baseBlock && targetBlock) {
+      const fields = [
+        {
+          label: "Display Name",
+          a: baseBlock.display_name || baseBlock.raw_name || "Unknown",
+          b: targetBlock.display_name || targetBlock.raw_name || "Unknown",
+        },
+        {
+          label: "Material",
+          a: baseBlock.material_group || "—",
+          b: targetBlock.material_group || "—",
+        },
+        {
+          label: "Rotation (BLR)",
+          a: String(baseBlock.rotation_index ?? "—"),
+          b: String(targetBlock.rotation_index ?? "—"),
+        },
+        {
+          label: "Cost",
+          a: fmtFloat(baseBlock.cost, 1),
+          b: fmtFloat(targetBlock.cost, 1),
+        },
+        {
+          label: "Weight",
+          a: fmtFloat(baseBlock.weight, 2),
+          b: fmtFloat(targetBlock.weight, 2),
+        },
+        {
+          label: "Health (HP)",
+          a: fmtFloat(baseBlock.health, 0),
+          b: fmtFloat(targetBlock.health, 0),
+        },
+        {
+          label: "Armor Class (AC)",
+          a: fmtFloat(baseBlock.armour_class, 1),
+          b: fmtFloat(targetBlock.armour_class, 1),
+        },
+        {
+          label: "GUID",
+          a: baseBlock.guid || "—",
+          b: targetBlock.guid || "—",
+        },
+        {
+          label: "Mesh GUID",
+          a: baseBlock.mesh_guid || "None (box fallback)",
+          b: targetBlock.mesh_guid || "None (box fallback)",
+        },
+      ];
+
+      const buildColumn = (title, headerClass, headerColor, sideKey) =>
+        el(
+          "div",
+          {},
+          el("div", {
+            className: headerClass,
+            style: {
+              fontSize: "11px",
+              fontWeight: "700",
+              marginBottom: "8px",
+              paddingBottom: "5px",
+              borderBottom: "1px solid var(--border)",
+              color: headerColor,
+            },
+            text: title,
+          }),
+          ...fields.map((field) => {
+            const changed = field.a !== field.b;
+            const val = field[sideKey];
+            return el(
+              "div",
+              {
+                style: {
+                  marginBottom: "7px",
+                  padding: changed ? "3px 5px" : "0",
+                  borderRadius: changed ? "4px" : undefined,
+                  background: changed ? "#1c2432" : undefined,
+                },
+              },
+              el("div", {
+                style: { color: "var(--muted)", fontSize: "9px" },
+                text: field.label,
+              }),
+              el("strong", {
+                style: {
+                  display: "block",
+                  fontSize: "11px",
+                  fontWeight: changed ? "650" : "500",
+                  color: changed
+                    ? sideKey === "a"
+                      ? "#ff8085"
+                      : "#5ee69c"
+                    : "var(--text)",
+                  overflowWrap: "anywhere",
+                },
+                text: val,
+              })
+            );
+          })
+        );
+
+      const compareSection = el(
+        "section",
+        { className: "inspector-section", style: { borderBottom: "0" } },
+        el("h3", { text: "Base (A) vs Target (B)" }),
+        el(
+          "div",
+          { className: "diff-compare-grid" },
+          buildColumn("Base (A)", "diff-delta-neg", "#ff8085", "a"),
+          buildColumn("Target (B)", "diff-delta-pos", "#5ee69c", "b")
+        )
+      );
+      content.appendChild(compareSection);
+      return;
+    }
+
+    const singleBlock = targetBlock || baseBlock;
+    if (singleBlock) {
+      for (const sec of this._buildBlockDetailSections(singleBlock)) {
+        content.appendChild(sec);
+      }
+    }
   }
 
   setStatus(message, level = "info") {

@@ -9,13 +9,17 @@
   <body>
     <header class="topbar">
       <div class="brand"><span class="brand-mark" aria-hidden="true">F</span><h1 id="app-title">FtD CAD</h1></div>
+      <div class="mode-tabs" role="tablist" aria-label="Workspace mode">
+        <button id="app-mode-inspect" class="mode-tab active" type="button" role="tab" aria-selected="true">Inspect</button>
+        <button id="app-mode-diff" class="mode-tab" type="button" role="tab" aria-selected="false">Compare (Diff)</button>
+      </div>
       <div class="topbar-context"><span id="active-blueprint-name" class="name-badge">No blueprint loaded</span><span id="catalog-badge" class="badge badge-warn">Catalog not loaded</span></div>
       <div class="topbar-actions">
         <button id="btn-rebuild-catalog" class="button button-secondary" type="button">Rebuild catalog</button>
         <label class="control-label" for="render-mode-select">View</label>
         <select id="render-mode-select" aria-label="Render mode"><option value="mesh" selected>Mesh View</option><option value="box">Voxel Box</option></select>
         <label class="control-label" for="color-mode-select">Color</label>
-        <select id="color-mode-select" aria-label="Viewport color mode"><option value="paint">Paint</option><option value="lod">LOD</option><option value="category">Category</option><option value="armour">Armor Class</option></select>
+        <select id="color-mode-select" aria-label="Viewport color mode"><option value="paint">Paint</option><option value="lod">LOD</option><option value="category">Category</option><option value="armour">Armor Class</option><option value="diff" hidden>Diff Status</option></select>
         <label class="check-control" for="toggle-com"><input id="toggle-com" type="checkbox" /> <span>Center of mass</span></label>
         <label class="check-control" for="toggle-grid"><input id="toggle-grid" type="checkbox" checked /> <span>Grid</span></label>
         <button id="btn-reset-camera" class="button button-icon" type="button" aria-label="Reset camera" title="Reset camera">⌖</button>
@@ -24,7 +28,30 @@
 
     <div class="workspace">
       <aside class="sidebar sidebar-left" aria-label="Blueprint browser">
-        <section class="sidebar-section import-section">
+        <div id="diff-panel" class="diff-panel hidden">
+          <section class="sidebar-section">
+            <div class="section-heading"><h2>Compare Blueprints</h2></div>
+            <label class="field-label" for="diff-base-select">Base (A)</label>
+            <select id="diff-base-select" class="full-select" aria-label="Base blueprint A"></select>
+            <label class="field-label" for="diff-target-select">Target (B)</label>
+            <select id="diff-target-select" class="full-select" aria-label="Target blueprint B"></select>
+            <div class="diff-actions-row"><button id="btn-diff-swap" class="button button-secondary" type="button">Swap A/B</button><button id="btn-run-diff" class="button button-primary" type="button">Compare A -&gt; B</button></div>
+            <label class="check-control diff-align-check" for="diff-align-origin"><input id="diff-align-origin" type="checkbox" checked /> <span>Auto-align origin</span></label>
+          </section>
+          <section class="sidebar-section">
+            <div class="section-heading"><h2>Overlay Filters</h2></div>
+            <div id="diff-filter-bar" class="diff-filter-bar">
+              <label class="check-control" for="diff-show-added"><input id="diff-show-added" type="checkbox" checked /> <span class="diff-delta-pos">Added</span></label>
+              <label class="check-control" for="diff-show-removed"><input id="diff-show-removed" type="checkbox" checked /> <span class="diff-delta-neg">Removed</span></label>
+              <label class="check-control" for="diff-show-modified"><input id="diff-show-modified" type="checkbox" checked /> <span class="diff-delta-mod">Modified</span></label>
+              <label class="check-control" for="diff-show-unchanged"><input id="diff-show-unchanged" type="checkbox" checked /> <span>Unchanged</span></label>
+              <label class="check-control diff-ghost-toggle" for="diff-ghost-unchanged"><input id="diff-ghost-unchanged" type="checkbox" checked /> <span>Ghost unchanged hull</span></label>
+            </div>
+          </section>
+          <section class="sidebar-section"><div class="section-heading"><h2>Diff Summary</h2></div><div id="diff-summary" class="stats-summary"></div></section>
+          <section class="sidebar-section"><div class="section-heading"><h2>Changed Breakdown</h2></div><div id="diff-breakdown" class="category-breakdown"></div></section>
+        </div>
+        <section class="sidebar-section import-section inspect-section">
           <div id="drop-zone" class="drop-zone">
             <input id="file-input" type="file" accept=".blueprint,.json" hidden />
             <span class="drop-icon" aria-hidden="true">⇧</span>
@@ -33,7 +60,7 @@
             <label class="button button-secondary" for="file-input">Choose file</label>
           </div>
         </section>
-        <section class="sidebar-section">
+        <section class="sidebar-section inspect-section">
           <div class="section-heading"><h2>Blueprints</h2><span class="section-kicker">LIBRARY</span></div>
           <input id="blueprint-search" class="search-input" type="search" placeholder="Search blueprints…" aria-label="Search blueprints" />
           <div id="blueprint-list" class="blueprint-list"></div>
@@ -42,11 +69,11 @@
           <div class="section-heading"><h2>Constructs</h2><span class="section-kicker">VISIBILITY</span></div>
           <div id="construct-tree" class="construct-tree"></div>
         </section>
-        <section class="sidebar-section">
+        <section class="sidebar-section inspect-section">
           <div class="section-heading"><h2>Overview</h2></div>
           <div id="stats-summary" class="stats-summary"></div>
         </section>
-        <section class="sidebar-section">
+        <section class="sidebar-section inspect-section">
           <div class="section-heading"><h2>Breakdown</h2></div>
           <div id="category-breakdown" class="category-breakdown"></div>
         </section>
@@ -68,6 +95,13 @@
           <span class="legend-item"><i class="legend-swatch" style="background:#478ae0"></i>37-48</span>
           <span class="legend-item"><i class="legend-swatch" style="background:#db4270"></i>49-60</span>
           <span class="legend-item"><i class="legend-swatch" style="background:#b34df5"></i>60+</span>
+        </div>
+        <div id="diff-legend" class="armour-legend diff-legend hidden" aria-label="Diff color legend">
+          <span class="legend-title">DIFF</span>
+          <span class="legend-item"><i class="legend-swatch" style="background:#2ed973"></i>Added</span>
+          <span class="legend-item"><i class="legend-swatch" style="background:#f2474d"></i>Removed</span>
+          <span class="legend-item"><i class="legend-swatch" style="background:#fab829"></i>Modified</span>
+          <span class="legend-item"><i class="legend-swatch" style="background:#5c6b80"></i>Unchanged</span>
         </div>
         <div id="slicer-bar" class="slicer-bar">
           <label class="check-control slicer-enable" for="slice-enabled"><input id="slice-enabled" type="checkbox" /><span>Slice</span></label>

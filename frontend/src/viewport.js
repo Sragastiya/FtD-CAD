@@ -137,20 +137,28 @@ export class Viewport {
     this._setupSelectionHighlight();
 
     // Dynamic scene state
+    this.boxGroup = null;
     this.boxMesh = null;
+    this.boxGhostMesh = null;
+    this.boxGroups = [];
+    this.boxGhostMaterial = null;
     this.meshGroup = null;
     this.meshGroups = [];
+    this.meshGhostMaterials = [];
     this.globalToGroup = null;
     this.instancesData = null;
-    this.originalMatrices = null;
     this.visibleFlags = null;
     this.visibleCount = 0;
     this.totalCount = 0;
     this.renderMode = "mesh"; // "mesh" | "box"
     this.colorMode = "paint";
+    this.hasDiffStatuses = false;
+    this.ghostUnchanged = true;
     this.boundsMin = null;
     this.boundsMax = null;
     this.centerOfMass = null;
+    this.centerOfMassA = null;
+    this.centerOfMassB = null;
     this.selectedInstanceIndex = null;
 
     this.gridGroup = null;
@@ -248,6 +256,38 @@ export class Viewport {
     this.orthoCamera.updateProjectionMatrix();
   }
 
+  _applyGhostMaterialProps(material, isMeshView = false) {
+    if (!material) return;
+    if (this.ghostUnchanged) {
+      material.transparent = true;
+      material.opacity = 0.16;
+      material.depthWrite = false;
+      material.roughness = 0.85;
+      material.metalness = 0.05;
+    } else {
+      material.transparent = false;
+      material.opacity = 1.0;
+      material.depthWrite = true;
+      material.roughness = isMeshView ? 0.62 : 0.65;
+      material.metalness = isMeshView ? 0.16 : 0.15;
+    }
+    material.needsUpdate = true;
+  }
+
+  _syncGhostMaterials() {
+    if (this.boxGhostMaterial) {
+      this._applyGhostMaterialProps(this.boxGhostMaterial, false);
+    }
+    for (const entry of this.meshGhostMaterials) {
+      this._applyGhostMaterialProps(entry.material, entry.isMeshView);
+    }
+  }
+
+  setGhostUnchanged(enabled) {
+    this.ghostUnchanged = Boolean(enabled);
+    this._syncGhostMaterials();
+  }
+
   _disposeMeshGroup() {
     if (this.meshGroup) {
       this.scene.remove(this.meshGroup);
@@ -255,15 +295,20 @@ export class Viewport {
       this.meshGroup = null;
     }
     this.meshGroups = [];
+    this.meshGhostMaterials = [];
     this.globalToGroup = null;
   }
 
   _clearDynamicScene() {
-    if (this.boxMesh) {
-      this.scene.remove(this.boxMesh);
-      disposeObject3D(this.boxMesh);
-      this.boxMesh = null;
+    if (this.boxGroup) {
+      this.scene.remove(this.boxGroup);
+      disposeObject3D(this.boxGroup);
+      this.boxGroup = null;
     }
+    this.boxMesh = null;
+    this.boxGhostMesh = null;
+    this.boxGroups = [];
+    this.boxGhostMaterial = null;
     this._disposeMeshGroup();
     if (this.gridGroup) {
       this.scene.remove(this.gridGroup);
@@ -277,10 +322,16 @@ export class Viewport {
     }
     this.clearSelection(false);
     this.instancesData = null;
-    this.originalMatrices = null;
     this.visibleFlags = null;
     this.visibleCount = 0;
     this.totalCount = 0;
+    this.hasDiffStatuses = false;
+    this.centerOfMassA = null;
+    this.centerOfMassB = null;
+  }
+
+  clearScene() {
+    this._clearDynamicScene();
   }
 
   _isShowingMeshGroup() {
@@ -293,8 +344,8 @@ export class Viewport {
 
   _syncRenderModeVisibility() {
     const showMeshes = this._isShowingMeshGroup();
-    if (this.boxMesh) {
-      this.boxMesh.visible = !showMeshes;
+    if (this.boxGroup) {
+      this.boxGroup.visible = !showMeshes;
     }
     if (this.meshGroup) {
       this.meshGroup.visible = showMeshes;
@@ -310,6 +361,9 @@ export class Viewport {
     if (options.colorMode) {
       this.colorMode = options.colorMode;
     }
+    if (typeof options.ghostUnchanged === "boolean") {
+      this.ghostUnchanged = options.ghostUnchanged;
+    }
     if (typeof options.gridVisible === "boolean") {
       this.gridVisible = options.gridVisible;
     }
@@ -324,6 +378,13 @@ export class Viewport {
     this.instancesData = instances;
     this.totalCount = count;
     this.visibleCount = count;
+    const diffStatuses =
+      isArrayLike(instances.diff_statuses) &&
+      instances.diff_statuses.length >= count
+        ? instances.diff_statuses
+        : null;
+    this.hasDiffStatuses = Boolean(diffStatuses);
+
     this.boundsMin = Array.isArray(summary.bounds_min)
       ? summary.bounds_min.slice(0, 3)
       : [-10, -10, -10];
@@ -333,61 +394,122 @@ export class Viewport {
     this.centerOfMass = Array.isArray(summary.center_of_mass)
       ? summary.center_of_mass.slice(0, 3)
       : [0, 0, 0];
+    this.centerOfMassA = Array.isArray(summary.center_of_mass_a)
+      ? summary.center_of_mass_a.slice(0, 3)
+      : null;
+    this.centerOfMassB = Array.isArray(summary.center_of_mass_b)
+      ? summary.center_of_mass_b.slice(0, 3)
+      : null;
+    const rawOffset = sceneData?.alignment?.applied_offset;
+    this.alignmentOffset =
+      Array.isArray(rawOffset) && rawOffset.length >= 3
+        ? [Number(rawOffset[0]) || 0, Number(rawOffset[1]) || 0, Number(rawOffset[2]) || 0]
+        : [0, 0, 0];
 
     if (count > 0) {
-      const geometry = new THREE.BoxGeometry(1, 1, 1);
-      const material = new THREE.MeshStandardMaterial({
-        color: 0xffffff,
-        roughness: 0.65,
-        metalness: 0.15,
-        vertexColors: false,
-      });
-
-      const mesh = new THREE.InstancedMesh(geometry, material, count);
-      mesh.frustumCulled = false;
-
-      const originalMatrices = new Float32Array(count * 16);
       const visibleFlags = new Uint8Array(count);
       visibleFlags.fill(1);
+      this.visibleFlags = visibleFlags;
+
+      const solidIndices = [];
+      const ghostIndices = [];
+      if (diffStatuses) {
+        for (let i = 0; i < count; i += 1) {
+          if (diffStatuses[i] === 0) {
+            ghostIndices.push(i);
+          } else {
+            solidIndices.push(i);
+          }
+        }
+      } else {
+        for (let i = 0; i < count; i += 1) {
+          solidIndices.push(i);
+        }
+      }
+
+      const boxGroup = new THREE.Group();
+      const boxGroups = [];
+      const sharedBoxGeo = new THREE.BoxGeometry(1, 1, 1);
 
       const pos = new THREE.Vector3();
       const quat = new THREE.Quaternion();
       const scale = new THREE.Vector3();
       const mat = new THREE.Matrix4();
-
       const { centers, extents, quaternions } = instances;
 
-      for (let i = 0; i < count; i += 1) {
-        const i3 = i * 3;
-        const i4 = i * 4;
+      const buildBoxInstanced = (indicesList, material, isGhost) => {
+        const len = indicesList.length;
+        const mesh = new THREE.InstancedMesh(sharedBoxGeo, material, len);
+        mesh.frustumCulled = false;
 
-        ftdToThreeCenter(centers[i3], centers[i3 + 1], centers[i3 + 2], pos);
-        ftdToThreeQuaternion(
-          quaternions[i4],
-          quaternions[i4 + 1],
-          quaternions[i4 + 2],
-          quaternions[i4 + 3],
-          quat
-        );
-        scale.set(
-          extents[i3] * BLOCK_INSET_SCALE,
-          extents[i3 + 1] * BLOCK_INSET_SCALE,
-          extents[i3 + 2] * BLOCK_INSET_SCALE
-        );
+        const globalIndices = new Int32Array(len);
+        const origMatrices = new Float32Array(len * 16);
 
-        mat.compose(pos, quat, scale);
-        mesh.setMatrixAt(i, mat);
-        originalMatrices.set(mat.elements, i * 16);
+        for (let localIdx = 0; localIdx < len; localIdx += 1) {
+          const globalIdx = indicesList[localIdx];
+          const i3 = globalIdx * 3;
+          const i4 = globalIdx * 4;
+
+          globalIndices[localIdx] = globalIdx;
+
+          ftdToThreeCenter(centers[i3], centers[i3 + 1], centers[i3 + 2], pos);
+          ftdToThreeQuaternion(
+            quaternions[i4],
+            quaternions[i4 + 1],
+            quaternions[i4 + 2],
+            quaternions[i4 + 3],
+            quat
+          );
+          scale.set(
+            extents[i3] * BLOCK_INSET_SCALE,
+            extents[i3 + 1] * BLOCK_INSET_SCALE,
+            extents[i3 + 2] * BLOCK_INSET_SCALE
+          );
+
+          mat.compose(pos, quat, scale);
+          mesh.setMatrixAt(localIdx, mat);
+          origMatrices.set(mat.elements, localIdx * 16);
+        }
+
+        mesh.instanceMatrix.needsUpdate = true;
+        mesh.computeBoundingBox();
+        mesh.computeBoundingSphere();
+        mesh.userData.globalIndices = globalIndices;
+        mesh.userData.isGhost = isGhost;
+
+        boxGroup.add(mesh);
+        boxGroups.push({
+          mesh,
+          globalIndices,
+          originalMatrices: origMatrices,
+          isGhost,
+        });
+        return mesh;
+      };
+
+      if (solidIndices.length > 0) {
+        const solidMat = new THREE.MeshStandardMaterial({
+          color: 0xffffff,
+          roughness: 0.65,
+          metalness: 0.15,
+          vertexColors: false,
+        });
+        this.boxMesh = buildBoxInstanced(solidIndices, solidMat, false);
       }
 
-      mesh.instanceMatrix.needsUpdate = true;
-      mesh.computeBoundingBox();
-      mesh.computeBoundingSphere();
+      if (ghostIndices.length > 0) {
+        const ghostMat = new THREE.MeshStandardMaterial({
+          color: 0xffffff,
+          vertexColors: false,
+        });
+        this._applyGhostMaterialProps(ghostMat, false);
+        this.boxGhostMaterial = ghostMat;
+        this.boxGhostMesh = buildBoxInstanced(ghostIndices, ghostMat, true);
+      }
 
-      this.boxMesh = mesh;
-      this.originalMatrices = originalMatrices;
-      this.visibleFlags = visibleFlags;
-      this.scene.add(mesh);
+      this.boxGroup = boxGroup;
+      this.boxGroups = boxGroups;
+      this.scene.add(boxGroup);
 
       this.setColorMode(this.colorMode);
       this._syncRenderModeVisibility();
@@ -429,39 +551,47 @@ export class Viewport {
       isArrayLike(instances.mesh_indices) && instances.mesh_indices.length >= count
         ? instances.mesh_indices
         : null;
+    const diffStatuses = this.hasDiffStatuses ? instances.diff_statuses : null;
 
-    const groupedByGuid = new Map();
-    const fallbackIndices = [];
+    const solidGroupedByGuid = new Map();
+    const ghostGroupedByGuid = new Map();
+    const solidFallbackIndices = [];
+    const ghostFallbackIndices = [];
 
     for (let i = 0; i < count; i += 1) {
+      const isGhost = Boolean(diffStatuses && diffStatuses[i] === 0);
       const paletteIdx = meshIndices ? meshIndices[i] : 0;
       const guid =
         paletteIdx > 0 && meshPalette ? meshPalette[paletteIdx] : null;
       const meshData = hasAnchors && guid ? lookupMesh(guid) : null;
 
       if (meshData && isValidMeshData(meshData)) {
-        let list = groupedByGuid.get(guid);
+        const targetMap = isGhost ? ghostGroupedByGuid : solidGroupedByGuid;
+        let list = targetMap.get(guid);
         if (!list) {
           list = [];
-          groupedByGuid.set(guid, list);
+          targetMap.set(guid, list);
         }
         list.push(i);
       } else if (meshData && isIntentionalEmptyMesh(meshData)) {
         // Intentionally empty mesh (e.g. Mimic: Empty): keep invisible in Mesh View.
+      } else if (isGhost) {
+        ghostFallbackIndices.push(i);
       } else {
-        fallbackIndices.push(i);
+        solidFallbackIndices.push(i);
       }
     }
 
     const meshGroup = new THREE.Group();
     const meshGroups = [];
+    const meshGhostMaterials = [];
     const groupIdxLookup = new Int32Array(count);
     const localIdxLookup = new Int32Array(count);
     groupIdxLookup.fill(-1);
     localIdxLookup.fill(-1);
 
-    const meshMaterial =
-      groupedByGuid.size > 0
+    const solidMeshMaterial =
+      solidGroupedByGuid.size > 0
         ? new THREE.MeshStandardMaterial({
             color: 0xffffff,
             roughness: 0.62,
@@ -470,18 +600,23 @@ export class Viewport {
           })
         : null;
 
-    const pos = new THREE.Vector3();
-    const quat = new THREE.Quaternion();
-    const unitScale = new THREE.Vector3(1, 1, 1);
-    const boxScale = new THREE.Vector3();
-    const mat = new THREE.Matrix4();
+    let ghostMeshMaterial = null;
+    if (ghostGroupedByGuid.size > 0) {
+      ghostMeshMaterial = new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        side: THREE.DoubleSide,
+      });
+      this._applyGhostMaterialProps(ghostMeshMaterial, true);
+      meshGhostMaterials.push({ material: ghostMeshMaterial, isMeshView: true });
+    }
 
-    for (const [guid, indicesList] of groupedByGuid.entries()) {
+    const geometriesByGuid = new Map();
+    const getOrCreateMeshGeometry = (guid) => {
+      let geometry = geometriesByGuid.get(guid);
+      if (geometry) return geometry;
+
       const meshData = lookupMesh(guid);
-      const groupLen = indicesList.length;
-      const groupIndex = meshGroups.length;
-
-      const geometry = new THREE.BufferGeometry();
+      geometry = new THREE.BufferGeometry();
       geometry.setAttribute(
         "position",
         new THREE.Float32BufferAttribute(meshData.positions, 3)
@@ -505,65 +640,85 @@ export class Viewport {
       }
       geometry.computeBoundingBox();
       geometry.computeBoundingSphere();
+      geometriesByGuid.set(guid, geometry);
+      return geometry;
+    };
 
-      const instMesh = new THREE.InstancedMesh(geometry, meshMaterial, groupLen);
-      instMesh.frustumCulled = false;
+    const pos = new THREE.Vector3();
+    const quat = new THREE.Quaternion();
+    const unitScale = new THREE.Vector3(1, 1, 1);
+    const boxScale = new THREE.Vector3();
+    const mat = new THREE.Matrix4();
 
-      const globalIndices = new Int32Array(groupLen);
-      const groupOriginalMatrices = new Float32Array(groupLen * 16);
+    const buildMeshBucket = (groupedMap, material, isGhost) => {
+      for (const [guid, indicesList] of groupedMap.entries()) {
+        const geometry = getOrCreateMeshGeometry(guid);
+        const groupLen = indicesList.length;
+        const groupIndex = meshGroups.length;
 
-      for (let localIdx = 0; localIdx < groupLen; localIdx += 1) {
-        const globalIdx = indicesList[localIdx];
-        const i3 = globalIdx * 3;
-        const i4 = globalIdx * 4;
+        const instMesh = new THREE.InstancedMesh(geometry, material, groupLen);
+        instMesh.frustumCulled = false;
 
-        globalIndices[localIdx] = globalIdx;
-        groupIdxLookup[globalIdx] = groupIndex;
-        localIdxLookup[globalIdx] = localIdx;
+        const globalIndices = new Int32Array(groupLen);
+        const groupOriginalMatrices = new Float32Array(groupLen * 16);
 
-        ftdToThreeCenter(anchors[i3], anchors[i3 + 1], anchors[i3 + 2], pos);
-        ftdToThreeQuaternion(
-          quaternions[i4],
-          quaternions[i4 + 1],
-          quaternions[i4 + 2],
-          quaternions[i4 + 3],
-          quat
-        );
-        mat.compose(pos, quat, unitScale);
-        instMesh.setMatrixAt(localIdx, mat);
-        groupOriginalMatrices.set(mat.elements, localIdx * 16);
+        for (let localIdx = 0; localIdx < groupLen; localIdx += 1) {
+          const globalIdx = indicesList[localIdx];
+          const i3 = globalIdx * 3;
+          const i4 = globalIdx * 4;
+
+          globalIndices[localIdx] = globalIdx;
+          groupIdxLookup[globalIdx] = groupIndex;
+          localIdxLookup[globalIdx] = localIdx;
+
+          ftdToThreeCenter(anchors[i3], anchors[i3 + 1], anchors[i3 + 2], pos);
+          ftdToThreeQuaternion(
+            quaternions[i4],
+            quaternions[i4 + 1],
+            quaternions[i4 + 2],
+            quaternions[i4 + 3],
+            quat
+          );
+          mat.compose(pos, quat, unitScale);
+          instMesh.setMatrixAt(localIdx, mat);
+          groupOriginalMatrices.set(mat.elements, localIdx * 16);
+        }
+
+        instMesh.instanceMatrix.needsUpdate = true;
+        instMesh.computeBoundingBox();
+        instMesh.computeBoundingSphere();
+        instMesh.userData.globalIndices = globalIndices;
+        instMesh.userData.meshGuid = guid;
+        instMesh.userData.isGhost = isGhost;
+
+        meshGroup.add(instMesh);
+        meshGroups.push({
+          mesh: instMesh,
+          globalIndices,
+          originalMatrices: groupOriginalMatrices,
+          meshGuid: guid,
+          isGhost,
+        });
       }
+    };
 
-      instMesh.instanceMatrix.needsUpdate = true;
-      instMesh.computeBoundingBox();
-      instMesh.computeBoundingSphere();
-      instMesh.userData.globalIndices = globalIndices;
-      instMesh.userData.meshGuid = guid;
+    buildMeshBucket(solidGroupedByGuid, solidMeshMaterial, false);
+    buildMeshBucket(ghostGroupedByGuid, ghostMeshMaterial, true);
 
-      meshGroup.add(instMesh);
-      meshGroups.push({
-        mesh: instMesh,
-        globalIndices,
-        originalMatrices: groupOriginalMatrices,
-        meshGuid: guid,
-      });
-    }
+    const hasFallbacks =
+      solidFallbackIndices.length > 0 || ghostFallbackIndices.length > 0;
+    const sharedFallbackBoxGeo = hasFallbacks
+      ? new THREE.BoxGeometry(1, 1, 1)
+      : null;
 
-    if (fallbackIndices.length > 0) {
-      const groupLen = fallbackIndices.length;
+    const buildFallbackBucket = (indicesList, material, isGhost) => {
+      if (indicesList.length === 0) return;
+      const groupLen = indicesList.length;
       const groupIndex = meshGroups.length;
 
-      const boxGeometry = new THREE.BoxGeometry(1, 1, 1);
-      const boxMaterial = new THREE.MeshStandardMaterial({
-        color: 0xffffff,
-        roughness: 0.65,
-        metalness: 0.15,
-        vertexColors: false,
-      });
-
       const fallbackMesh = new THREE.InstancedMesh(
-        boxGeometry,
-        boxMaterial,
+        sharedFallbackBoxGeo,
+        material,
         groupLen
       );
       fallbackMesh.frustumCulled = false;
@@ -572,7 +727,7 @@ export class Viewport {
       const groupOriginalMatrices = new Float32Array(groupLen * 16);
 
       for (let localIdx = 0; localIdx < groupLen; localIdx += 1) {
-        const globalIdx = fallbackIndices[localIdx];
+        const globalIdx = indicesList[localIdx];
         const i3 = globalIdx * 3;
         const i4 = globalIdx * 4;
 
@@ -604,6 +759,7 @@ export class Viewport {
       fallbackMesh.computeBoundingSphere();
       fallbackMesh.userData.globalIndices = globalIndices;
       fallbackMesh.userData.meshGuid = null;
+      fallbackMesh.userData.isGhost = isGhost;
 
       meshGroup.add(fallbackMesh);
       meshGroups.push({
@@ -611,11 +767,33 @@ export class Viewport {
         globalIndices,
         originalMatrices: groupOriginalMatrices,
         meshGuid: null,
+        isGhost,
       });
+    };
+
+    if (solidFallbackIndices.length > 0) {
+      const solidBoxMat = new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        roughness: 0.65,
+        metalness: 0.15,
+        vertexColors: false,
+      });
+      buildFallbackBucket(solidFallbackIndices, solidBoxMat, false);
+    }
+
+    if (ghostFallbackIndices.length > 0) {
+      const ghostBoxMat = new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        vertexColors: false,
+      });
+      this._applyGhostMaterialProps(ghostBoxMat, false);
+      meshGhostMaterials.push({ material: ghostBoxMat, isMeshView: false });
+      buildFallbackBucket(ghostFallbackIndices, ghostBoxMat, true);
     }
 
     this.meshGroup = meshGroup;
     this.meshGroups = meshGroups;
+    this.meshGhostMaterials = meshGhostMaterials;
     this.globalToGroup = {
       groupIdx: groupIdxLookup,
       localIdx: localIdxLookup,
@@ -627,8 +805,8 @@ export class Viewport {
     this._syncRenderModeVisibility();
 
     return {
-      meshGroupCount: groupedByGuid.size,
-      fallbackCount: fallbackIndices.length,
+      meshGroupCount: geometriesByGuid.size,
+      fallbackCount: solidFallbackIndices.length + ghostFallbackIndices.length,
     };
   }
 
@@ -640,7 +818,7 @@ export class Viewport {
       if (this._isShowingMeshGroup()) {
         this._applyVisibleFlagsToMeshGroups();
       } else {
-        this._applyVisibleFlagsToBoxMesh();
+        this._applyVisibleFlagsToBoxGroups();
       }
     }
   }
@@ -724,36 +902,83 @@ export class Viewport {
     const radius = Math.max(0.45, Math.min(2.5, diag * 0.018));
     const arm = radius * 3.2;
 
-    const sphereGeo = new THREE.SphereGeometry(radius, 20, 16);
-    const sphereMat = new THREE.MeshBasicMaterial({
-      color: 0xf59e0b,
-      depthTest: false,
-      transparent: true,
-      opacity: 0.92,
-    });
-    const sphere = new THREE.Mesh(sphereGeo, sphereMat);
-    sphere.renderOrder = 25;
-    group.add(sphere);
+    const makeCrosshairMarker = (ftdPos, sphereColor, crossColor, scaleFactor = 1.0) => {
+      const marker = new THREE.Group();
+      const r = radius * scaleFactor;
+      const a = arm * scaleFactor;
 
-    const crossVerts = new Float32Array([
-      -arm, 0, 0, arm, 0, 0,
-      0, -arm, 0, 0, arm, 0,
-      0, 0, -arm, 0, 0, arm,
-    ]);
-    const crossGeo = new THREE.BufferGeometry();
-    crossGeo.setAttribute("position", new THREE.BufferAttribute(crossVerts, 3));
-    const crossMat = new THREE.LineBasicMaterial({
-      color: 0xfef08a,
-      depthTest: false,
-      transparent: true,
-      opacity: 0.95,
-    });
-    const cross = new THREE.LineSegments(crossGeo, crossMat);
-    cross.renderOrder = 26;
-    group.add(cross);
+      const sphereGeo = new THREE.SphereGeometry(r, 20, 16);
+      const sphereMat = new THREE.MeshBasicMaterial({
+        color: sphereColor,
+        depthTest: false,
+        transparent: true,
+        opacity: 0.92,
+      });
+      const sphere = new THREE.Mesh(sphereGeo, sphereMat);
+      sphere.renderOrder = 25;
+      marker.add(sphere);
 
-    const com = this.centerOfMass || [0, 0, 0];
-    ftdToThreeCenter(com[0], com[1], com[2], group.position);
+      const crossVerts = new Float32Array([
+        -a, 0, 0, a, 0, 0,
+        0, -a, 0, 0, a, 0,
+        0, 0, -a, 0, 0, a,
+      ]);
+      const crossGeo = new THREE.BufferGeometry();
+      crossGeo.setAttribute("position", new THREE.BufferAttribute(crossVerts, 3));
+      const crossMat = new THREE.LineBasicMaterial({
+        color: crossColor,
+        depthTest: false,
+        transparent: true,
+        opacity: 0.95,
+      });
+      const cross = new THREE.LineSegments(crossGeo, crossMat);
+      cross.renderOrder = 26;
+      marker.add(cross);
+
+      ftdToThreeCenter(ftdPos[0], ftdPos[1], ftdPos[2], marker.position);
+      return marker;
+    };
+
+    if (this.centerOfMassA && this.centerOfMassB) {
+      // Diff Mode: align Base CoM into Target B's frame using applied_offset
+      const [ox, oy, oz] = this.alignmentOffset || [0, 0, 0];
+      const alignedComA = [
+        this.centerOfMassA[0] + ox,
+        this.centerOfMassA[1] + oy,
+        this.centerOfMassA[2] + oz,
+      ];
+      const markerA = makeCrosshairMarker(alignedComA, 0xf2474d, 0xfca5a5, 0.92);
+      const markerB = makeCrosshairMarker(this.centerOfMassB, 0x2ed973, 0x86efac, 0.92);
+      group.add(markerA);
+      group.add(markerB);
+
+      const posA = ftdToThreeCenter(alignedComA[0], alignedComA[1], alignedComA[2]);
+      const posB = ftdToThreeCenter(
+        this.centerOfMassB[0],
+        this.centerOfMassB[1],
+        this.centerOfMassB[2]
+      );
+      if (posA.distanceTo(posB) > 1e-4) {
+        const lineGeo = new THREE.BufferGeometry().setFromPoints([posA, posB]);
+        const lineMat = new THREE.LineDashedMaterial({
+          color: 0xfab829,
+          dashSize: Math.max(0.4, radius * 1.15),
+          gapSize: Math.max(0.25, radius * 0.65),
+          depthTest: false,
+          transparent: true,
+          opacity: 0.95,
+        });
+        const line = new THREE.Line(lineGeo, lineMat);
+        line.computeLineDistances();
+        line.renderOrder = 24;
+        group.add(line);
+      }
+    } else {
+      const com = this.centerOfMass || [0, 0, 0];
+      const marker = makeCrosshairMarker(com, 0xf59e0b, 0xfef08a, 1.0);
+      group.add(marker);
+    }
+
     group.visible = this.comVisible;
 
     this.comGroup = group;
@@ -776,6 +1001,13 @@ export class Viewport {
 
   _resolveColorArray(mode) {
     if (!this.instancesData) return null;
+    if (mode === "diff") {
+      return (
+        this.instancesData.diff_colors ||
+        this.instancesData.lod_colors ||
+        this.instancesData.paint_colors
+      );
+    }
     if (mode === "lod") {
       return this.instancesData.lod_colors || this.instancesData.paint_colors;
     }
@@ -794,13 +1026,11 @@ export class Viewport {
     return this.instancesData.paint_colors;
   }
 
-  _applyColorModeToMeshGroups() {
-    if (this.meshGroups.length === 0 || !this.instancesData) return;
-    const colorArray = this._resolveColorArray(this.colorMode);
-    if (!colorArray) return;
+  _applyColorArrayToGroups(groups, colorArray) {
+    if (!groups || groups.length === 0 || !colorArray) return;
 
     const tmpColor = new THREE.Color();
-    for (const group of this.meshGroups) {
+    for (const group of groups) {
       const { mesh, globalIndices } = group;
       const len = globalIndices.length;
       for (let localIdx = 0; localIdx < len; localIdx += 1) {
@@ -819,6 +1049,12 @@ export class Viewport {
     }
   }
 
+  _applyColorModeToMeshGroups() {
+    if (this.meshGroups.length === 0 || !this.instancesData) return;
+    const colorArray = this._resolveColorArray(this.colorMode);
+    this._applyColorArrayToGroups(this.meshGroups, colorArray);
+  }
+
   setColorMode(mode) {
     this.colorMode = mode;
     if (!this.instancesData) return;
@@ -826,52 +1062,15 @@ export class Viewport {
     const colorArray = this._resolveColorArray(mode);
     if (!colorArray) return;
 
-    const tmpColor = new THREE.Color();
-
-    if (this.boxMesh) {
-      const count = this.totalCount;
-      for (let i = 0; i < count; i += 1) {
-        const i3 = i * 3;
-        tmpColor.setRGB(
-          colorArray[i3],
-          colorArray[i3 + 1],
-          colorArray[i3 + 2],
-          THREE.SRGBColorSpace
-        );
-        this.boxMesh.setColorAt(i, tmpColor);
-      }
-      if (this.boxMesh.instanceColor) {
-        this.boxMesh.instanceColor.needsUpdate = true;
-      }
-    }
-
-    this._applyColorModeToMeshGroups();
+    this._applyColorArrayToGroups(this.boxGroups, colorArray);
+    this._applyColorArrayToGroups(this.meshGroups, colorArray);
   }
 
-  _applyVisibleFlagsToBoxMesh() {
-    if (!this.boxMesh || !this.originalMatrices || !this.visibleFlags) return;
-    const count = this.totalCount;
-    const matArray = this.boxMesh.instanceMatrix.array;
-    const orig = this.originalMatrices;
+  _applyVisibleFlagsToGroups(groups) {
+    if (!groups || groups.length === 0 || !this.visibleFlags) return;
     const flags = this.visibleFlags;
 
-    for (let i = 0; i < count; i += 1) {
-      const offset = i * 16;
-      if (flags[i] === 1) {
-        matArray.set(orig.subarray(offset, offset + 16), offset);
-      } else {
-        matArray.set(ZERO_MATRIX_ELEMENTS, offset);
-      }
-    }
-
-    this.boxMesh.instanceMatrix.needsUpdate = true;
-  }
-
-  _applyVisibleFlagsToMeshGroups() {
-    if (this.meshGroups.length === 0 || !this.visibleFlags) return;
-    const flags = this.visibleFlags;
-
-    for (const group of this.meshGroups) {
+    for (const group of groups) {
       const { mesh, globalIndices, originalMatrices } = group;
       const matArray = mesh.instanceMatrix.array;
       const len = globalIndices.length;
@@ -889,9 +1088,17 @@ export class Viewport {
     }
   }
 
-  applyVisibility(hiddenConstructs, slicePredicate = null) {
+  _applyVisibleFlagsToBoxGroups() {
+    this._applyVisibleFlagsToGroups(this.boxGroups);
+  }
+
+  _applyVisibleFlagsToMeshGroups() {
+    this._applyVisibleFlagsToGroups(this.meshGroups);
+  }
+
+  applyVisibility(hiddenConstructs, slicePredicate = null, diffStatusFilter = null) {
     if (
-      (!this.boxMesh && this.meshGroups.length === 0) ||
+      (this.boxGroups.length === 0 && this.meshGroups.length === 0) ||
       !this.instancesData ||
       !this.visibleFlags
     ) {
@@ -902,6 +1109,12 @@ export class Viewport {
     const constructIndices = this.instancesData.construct_indices;
     const flags = this.visibleFlags;
     const hasHidden = hiddenConstructs && hiddenConstructs.size > 0;
+    const diffStatuses = this.hasDiffStatuses
+      ? this.instancesData.diff_statuses
+      : null;
+    const useDiffFilter = Boolean(
+      diffStatuses && diffStatusFilter && typeof diffStatusFilter === "object"
+    );
 
     let visibleCount = 0;
 
@@ -909,7 +1122,9 @@ export class Viewport {
       const constructHidden =
         hasHidden && hiddenConstructs.has(constructIndices[i]);
       const sliceVisible = !slicePredicate || slicePredicate(i);
-      if (!constructHidden && sliceVisible) {
+      const statusVisible =
+        !useDiffFilter || diffStatusFilter[diffStatuses[i]] !== false;
+      if (!constructHidden && sliceVisible && statusVisible) {
         flags[i] = 1;
         visibleCount += 1;
       } else {
@@ -920,7 +1135,7 @@ export class Viewport {
     if (this._isShowingMeshGroup()) {
       this._applyVisibleFlagsToMeshGroups();
     } else {
-      this._applyVisibleFlagsToBoxMesh();
+      this._applyVisibleFlagsToBoxGroups();
     }
 
     this.visibleCount = visibleCount;
@@ -1196,7 +1411,10 @@ export class Viewport {
     }
 
     const useMeshes = this._isShowingMeshGroup();
-    if (!useMeshes && !this.boxMesh) {
+    const pickTargets = useMeshes
+      ? this.meshGroup?.children
+      : this.boxGroup?.children;
+    if (!pickTargets || pickTargets.length === 0) {
       return;
     }
 
@@ -1207,11 +1425,15 @@ export class Viewport {
     this.pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
 
     this.raycaster.setFromCamera(this.pointerNdc, this.activeCamera);
-    const hits = useMeshes
-      ? this.raycaster.intersectObjects(this.meshGroup.children, false)
-      : this.raycaster.intersectObject(this.boxMesh, false);
+    const hits = this.raycaster.intersectObjects(pickTargets, false);
 
-    let globalIdx = null;
+    // When unchanged hull is ghosted, prefer solid changed blocks along the ray
+    // so users can click changed internals through translucent armor, while
+    // still allowing clicks on unchanged blocks when no solid block is hit.
+    const preferSolid = Boolean(this.hasDiffStatuses && this.ghostUnchanged);
+    let solidIdx = null;
+    let fallbackGhostIdx = null;
+
     for (const hit of hits) {
       if (hit.instanceId === undefined || hit.instanceId === null) continue;
       const globalIndices = hit.object?.userData?.globalIndices;
@@ -1219,15 +1441,29 @@ export class Viewport {
         ? globalIndices[hit.instanceId]
         : hit.instanceId;
       if (
-        candidate !== undefined &&
-        candidate >= 0 &&
-        candidate < this.totalCount &&
-        this.visibleFlags[candidate] === 1
+        candidate === undefined ||
+        candidate < 0 ||
+        candidate >= this.totalCount ||
+        this.visibleFlags[candidate] !== 1
       ) {
-        globalIdx = candidate;
+        continue;
+      }
+
+      if (preferSolid) {
+        if (!hit.object?.userData?.isGhost) {
+          solidIdx = candidate;
+          break;
+        }
+        if (fallbackGhostIdx === null) {
+          fallbackGhostIdx = candidate;
+        }
+      } else {
+        solidIdx = candidate;
         break;
       }
     }
+
+    const globalIdx = solidIdx !== null ? solidIdx : fallbackGhostIdx;
 
     if (globalIdx === null) {
       this.clearSelection(true);

@@ -186,3 +186,25 @@ export function getBlockDetail(blueprintId, constructIndex, blockIndex) {
     { method: "GET" }
   );
 }
+
+export function runBlueprintDiff(payload) {
+  return request("/api/diff", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      base_path: payload?.base_path ?? null,
+      target_path: payload?.target_path ?? null,
+      base_blueprint_id: payload?.base_blueprint_id ?? null,
+      target_blueprint_id: payload?.target_blueprint_id ?? null,
+      align_origin:
+        payload?.align_origin === undefined ? true : Boolean(payload.align_origin),
+    }),
+  });
+}
+
+export function getDiffBlockDetail(diffId, instanceIndex) {
+  const encodedId = encodeURIComponent(String(diffId));
+  return request(`/api/diff/${encodedId}/block/${Number(instanceIndex)}`, {
+    method: "GET",
+  });
+}

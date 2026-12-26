@@ -2,7 +2,7 @@
 
 FtD CAD is a local blueprint inspector and viewer for *From The Depths*. Tier 1 indexes your local game installation into a fast block catalog, parses `.blueprint` files (including recursive sub-constructs like turrets), renders colored multi-voxel 3D blocks and 2D X/Y/Z cross-section slices, and lets you click any block to inspect its ID, GUID, stats, flags, and attachment faces.
 
-Tier 1.5 adds Mesh View for real FtD `.obj` slopes, wedges, and transitions, with box fallback for unavailable meshes; Voxel Box View remains available. The Armor Class color mode displays an armor heatmap. Later roadmap tiers include Tier 2 blueprint diffing, Tier 3 voxel connectivity and vulnerability linting, and Tier 4 structural CAD editing and safe blueprint export.
+Tier 1.5 adds Mesh View for real FtD `.obj` slopes, wedges, and transitions, with box fallback for unavailable meshes; Voxel Box View remains available. The Armor Class color mode displays an armor heatmap. Tier 2 adds blueprint diffing and visual comparison. Later roadmap tiers include Tier 3 voxel connectivity and vulnerability linting, and Tier 4 structural CAD editing and safe blueprint export.
 
 ## Prerequisites
 
@@ -54,6 +54,12 @@ Open [http://127.0.0.1:8000](http://127.0.0.1:8000) in your browser.
 - Choose **Mesh View** for real FtD `.obj` slopes, wedges, and transitions with box fallback, or **Voxel Box** for box geometry. Toggle **Paint / LOD / Category / Armor Class** color modes; Armor Class shows a color heatmap. **Center of mass**, **Grid**, and individual sub-construct visibility are also available.
 - Use the bottom **Slicer** bar to switch between **3D Clip**, **1m Single Layer**, and **2D Orthographic Slice** along X, Y, or Z.
 - Click any block in 3D or 2D slice view to inspect its stats and attachment faces on the right.
+
+### Tier 2: Blueprint Diff & Visual Comparison
+
+- Switch from **Inspect** to **Compare (Diff)**, then choose Base (A) and Target (B) from the blueprint selectors and run the comparison. **Auto-align origin** is enabled by default to align builds that use different blueprint origins.
+- Use the **Added**, **Removed**, **Modified**, and **Unchanged** filters to control which changes appear in the 3D view and 2D slice. **Ghost unchanged hull** makes unchanged blocks translucent so edits stand out.
+- Inspect the diff in the 3D viewport or with the existing slicer in 2D Orthographic Slice mode. Click a changed block to view its Before (A) and After (B) details side by side in the block inspector.
 
 ### Optional environment variables
 
