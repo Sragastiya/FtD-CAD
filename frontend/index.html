@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#0d1117" />
+    <title>FtD CAD - Blueprint Inspector &amp; Viewer</title>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">F</span><h1 id="app-title">FtD CAD</h1></div>
+      <div class="topbar-context"><span id="active-blueprint-name" class="name-badge">No blueprint loaded</span><span id="catalog-badge" class="badge badge-warn">Catalog not loaded</span></div>
+      <div class="topbar-actions">
+        <button id="btn-rebuild-catalog" class="button button-secondary" type="button">Rebuild catalog</button>
+        <label class="control-label" for="render-mode-select">View</label>
+        <select id="render-mode-select" aria-label="Render mode"><option value="mesh" selected>Mesh View</option><option value="box">Voxel Box</option></select>
+        <label class="control-label" for="color-mode-select">Color</label>
+        <select id="color-mode-select" aria-label="Viewport color mode"><option value="paint">Paint</option><option value="lod">LOD</option><option value="category">Category</option><option value="armour">Armor Class</option></select>
+        <label class="check-control" for="toggle-com"><input id="toggle-com" type="checkbox" /> <span>Center of mass</span></label>
+        <label class="check-control" for="toggle-grid"><input id="toggle-grid" type="checkbox" checked /> <span>Grid</span></label>
+        <button id="btn-reset-camera" class="button button-icon" type="button" aria-label="Reset camera" title="Reset camera">⌖</button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <aside class="sidebar sidebar-left" aria-label="Blueprint browser">
+        <section class="sidebar-section import-section">
+          <div id="drop-zone" class="drop-zone">
+            <input id="file-input" type="file" accept=".blueprint,.json" hidden />
+            <span class="drop-icon" aria-hidden="true">⇧</span>
+            <strong>Open a blueprint</strong>
+            <span>Drop a file here or</span>
+            <label class="button button-secondary" for="file-input">Choose file</label>
+          </div>
+        </section>
+        <section class="sidebar-section">
+          <div class="section-heading"><h2>Blueprints</h2><span class="section-kicker">LIBRARY</span></div>
+          <input id="blueprint-search" class="search-input" type="search" placeholder="Search blueprints…" aria-label="Search blueprints" />
+          <div id="blueprint-list" class="blueprint-list"></div>
+        </section>
+        <section class="sidebar-section">
+          <div class="section-heading"><h2>Constructs</h2><span class="section-kicker">VISIBILITY</span></div>
+          <div id="construct-tree" class="construct-tree"></div>
+        </section>
+        <section class="sidebar-section">
+          <div class="section-heading"><h2>Overview</h2></div>
+          <div id="stats-summary" class="stats-summary"></div>
+        </section>
+        <section class="sidebar-section">
+          <div class="section-heading"><h2>Breakdown</h2></div>
+          <div id="category-breakdown" class="category-breakdown"></div>
+        </section>
+      </aside>
+
+      <main class="viewport-pane" aria-label="Blueprint viewport">
+        <div id="viewport-canvas-wrap" class="viewport-canvas-wrap"></div>
+        <div id="viewport-overlay-empty" class="viewport-overlay-empty">
+          <div class="empty-glyph" aria-hidden="true">◇</div>
+          <h2>Ready to inspect</h2>
+          <p>Choose a blueprint from the library or drop a file to begin.</p>
+        </div>
+        <div id="armour-legend" class="armour-legend hidden" aria-label="Armor Class color legend">
+          <span class="legend-title">AC</span>
+          <span class="legend-item"><i class="legend-swatch" style="background:#475261"></i>0</span>
+          <span class="legend-item"><i class="legend-swatch" style="background:#c2945c"></i>1-8</span>
+          <span class="legend-item"><i class="legend-swatch" style="background:#d6b857"></i>9-24</span>
+          <span class="legend-item"><i class="legend-swatch" style="background:#70c7db"></i>25-36</span>
+          <span class="legend-item"><i class="legend-swatch" style="background:#478ae0"></i>37-48</span>
+          <span class="legend-item"><i class="legend-swatch" style="background:#db4270"></i>49-60</span>
+          <span class="legend-item"><i class="legend-swatch" style="background:#b34df5"></i>60+</span>
+        </div>
+        <div id="slicer-bar" class="slicer-bar">
+          <label class="check-control slicer-enable" for="slice-enabled"><input id="slice-enabled" type="checkbox" /><span>Slice</span></label>
+          <select id="slice-axis-select" aria-label="Slice axis"><option value="y">Y / Deck</option><option value="x">X / Width</option><option value="z">Z / Length</option></select>
+          <select id="slice-mode-select" aria-label="Slice mode"><option value="clip">3D Clip Below/Up To</option><option value="layer">1m Single Layer</option><option value="ortho2d">2D Orthographic Slice</option></select>
+          <button id="btn-slice-prev" class="button button-icon" type="button" aria-label="Previous meter">−</button>
+          <input id="slice-slider" type="range" min="-50" max="50" step="1" value="0" aria-label="Slice coordinate" />
+          <button id="btn-slice-next" class="button button-icon" type="button" aria-label="Next meter">+</button>
+          <span id="slice-value" class="slice-value">Y = 0 m</span>
+        </div>
+      </main>
+
+      <aside class="sidebar sidebar-right" aria-label="Block inspector">
+        <div class="inspector-header"><div><div class="section-kicker">SELECTION</div><h2>Block inspector</h2></div><button id="btn-close-inspector" class="button button-icon inspector-close" type="button" aria-label="Close inspector" title="Close inspector">×</button></div>
+        <div id="inspector-empty" class="inspector-empty"><span class="inspector-empty-icon" aria-hidden="true">◉</span><p>Click any block in 3D or 2D slice view to inspect.</p></div>
+        <div id="inspector-content" class="inspector-content hidden"></div>
+      </aside>
+    </div>
+
+    <footer id="status-bar" class="status-bar"><span id="status-text">Initializing viewer…</span><span id="status-metrics">0 blocks <span class="status-divider">/</span> Camera: perspective</span></footer>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
