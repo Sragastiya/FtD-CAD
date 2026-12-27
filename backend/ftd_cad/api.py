@@ -22,9 +22,29 @@ from .blueprint import LoadedBlueprint, parse_blueprint_data, parse_blueprint_fi
 from .catalog import Catalog, load_or_build_catalog
 from .config import Settings, discover_blueprint_files
 from .diff import LoadedDiff, diff_blueprints
-from .editor import BlueprintWorkspace, strip_scene_instances
+from .editor import BlueprintWorkspace, empty_instances_payload, strip_scene_instances
 from .linter import LintOptions, LoadedLint, lint_blueprint
 from .meshes import MeshTooLargeError, clear_mesh_cache, load_mesh_geometry
+
+
+def strip_diff_instances(scene: dict[str, Any]) -> dict[str, Any]:
+    """Return a shallow copy of a diff scene dict with heavy per-instance arrays cleared."""
+    stripped = dict(scene)
+    empty = empty_instances_payload()
+    empty["diff_colors"] = []
+    empty["diff_statuses"] = []
+    stripped["instances"] = empty
+    return stripped
+
+
+def strip_lint_instances(scene: dict[str, Any]) -> dict[str, Any]:
+    """Return a shallow copy of a lint scene dict with heavy per-instance arrays cleared."""
+    stripped = dict(scene)
+    empty = empty_instances_payload()
+    empty["lint_severities"] = []
+    empty["lint_colors"] = []
+    stripped["instances"] = empty
+    return stripped
 
 MAX_CACHED_BLUEPRINTS = 16
 MAX_CACHED_DIFFS = 8
@@ -222,6 +242,7 @@ class DiffRequest(BaseModel):
     base_blueprint_id: str | None = None
     target_blueprint_id: str | None = None
     align_origin: bool = True
+    include_instances: bool = True
 
 
 class DiffBlueprintRef(BaseModel):
@@ -371,6 +392,7 @@ class LintRequest(BaseModel):
     min_armor_ac: float = 30.0
     min_chokepoint_blocks: int = 25
     min_chokepoint_pct: float = 5.0
+    include_instances: bool = True
 
 
 class LintOptionsResponse(BaseModel):
@@ -543,6 +565,7 @@ class EditorUndoRedoRequest(BaseModel):
 
 class EditorDiffRequest(BaseModel):
     align_origin: bool = False
+    include_instances: bool = True
 
 
 class EditorLintRequest(BaseModel):
@@ -555,6 +578,7 @@ class EditorLintRequest(BaseModel):
     min_armor_ac: float = 30.0
     min_chokepoint_blocks: int = 25
     min_chokepoint_pct: float = 5.0
+    include_instances: bool = True
 
 
 class EditorSaveCopyRequest(BaseModel):
@@ -655,6 +679,21 @@ class AppState:
                 return ws.original_loaded
         return None
 
+    def get_blueprint_strict(self, blueprint_id: str) -> LoadedBlueprint | None:
+        """Resolve a cached blueprint or an exact current/original workspace blueprint ID (never stale revisions)."""
+        with self._lock:
+            loaded = self._blueprints.get(blueprint_id)
+            if loaded is not None:
+                self._blueprints.move_to_end(blueprint_id)
+                return loaded
+            workspaces = list(self._workspaces.values())
+        for ws in workspaces:
+            if ws.current_blueprint_id == blueprint_id:
+                return ws.current_loaded
+            if ws.original_loaded.blueprint_id == blueprint_id:
+                return ws.original_loaded
+        return None
+
     def get_block_detail(
         self,
         blueprint_id: str,
@@ -749,7 +788,13 @@ class AppState:
         return allowed_roots
 
     def is_allowed_blueprint_dir(self, target_dir: Path) -> bool:
-        real_target = os.path.realpath(str(target_dir))
+        raw_str = str(target_dir)
+        if "\x00" in raw_str:
+            return False
+        try:
+            real_target = os.path.realpath(raw_str)
+        except (OSError, ValueError):
+            return False
         for real_base in self.allowed_blueprint_roots():
             try:
                 if os.path.commonpath([real_base, real_target]) == real_base:
@@ -759,9 +804,17 @@ class AppState:
         return False
 
     def is_allowed_blueprint_path(self, target: Path) -> bool:
+        raw_str = str(target)
+        if "\x00" in raw_str:
+            return False
         if target.suffix.lower() not in ALLOWED_BLUEPRINT_EXTENSIONS:
             return False
-        real_target = os.path.realpath(str(target))
+        try:
+            real_target = os.path.realpath(raw_str)
+        except (OSError, ValueError):
+            return False
+        if Path(real_target).suffix.lower() not in ALLOWED_BLUEPRINT_EXTENSIONS:
+            return False
         for real_base in self.allowed_blueprint_roots():
             try:
                 if os.path.commonpath([real_base, real_target]) == real_base:
@@ -813,11 +866,14 @@ def _validate_save_copy_filename(raw_filename: str) -> str:
     if not cleaned or cleaned.startswith("."):
         raise HTTPException(status_code=400, detail="Filename must not be empty or start with a dot.")
     if not cleaned.lower().endswith(".blueprint"):
-        cleaned += ".blueprint"
+        cleaned = cleaned.rstrip(".") + ".blueprint"
+    if ".." in cleaned:
+        raise HTTPException(status_code=400, detail="Filename must not contain '..'.")
     stem = cleaned[:-len(".blueprint")].strip(" .")
     if not stem:
         raise HTTPException(status_code=400, detail="Filename stem must not be empty.")
-    if stem.lower() in _WINDOWS_RESERVED_STEMS:
+    first_segment = stem.split(".", 1)[0].strip().lower()
+    if stem.lower() in _WINDOWS_RESERVED_STEMS or first_segment in _WINDOWS_RESERVED_STEMS:
         raise HTTPException(status_code=400, detail=f"Filename uses a reserved system name: {stem}")
     if len(cleaned) > 200 or len(cleaned.encode("utf-8")) > 255:
         raise HTTPException(status_code=400, detail="Filename exceeds maximum allowed length.")
@@ -848,20 +904,87 @@ def _resolve_save_copy_dir(state: AppState, raw_target_dir: str | None) -> Path:
     raise HTTPException(status_code=400, detail="No writable blueprint directory is configured.")
 
 
+def _write_save_copy(
+    state: AppState,
+    workspace: BlueprintWorkspace,
+    filename: str,
+    raw_target_dir: str | None = None,
+) -> dict[str, Any]:
+    """Atomically write a non-overwriting blueprint copy inside configured blueprint_dirs."""
+    safe_filename = _validate_save_copy_filename(filename)
+    target_dir = _resolve_save_copy_dir(state, raw_target_dir)
+    dest = target_dir / safe_filename
+    if not state.is_allowed_blueprint_path(dest):
+        raise HTTPException(
+            status_code=403,
+            detail="Destination path must be inside configured blueprint directories.",
+        )
+    raw_bytes = workspace.export_bytes()
+    ws_name = workspace.name
+    if len(raw_bytes) > MAX_BLUEPRINT_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Exported blueprint exceeds maximum allowed size ({MAX_BLUEPRINT_BYTES // (1024 * 1024)} MB).",
+        )
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    dir_fd: int | None = None
+    try:
+        if hasattr(os, "O_DIRECTORY"):
+            dir_flags = os.O_RDONLY | os.O_DIRECTORY
+            if hasattr(os, "O_NOFOLLOW"):
+                dir_flags |= os.O_NOFOLLOW
+            dir_fd = os.open(str(target_dir), dir_flags)
+            fd = os.open(safe_filename, flags, 0o644, dir_fd=dir_fd)
+        else:
+            fd = os.open(str(dest), flags, 0o644)
+    except FileExistsError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Destination file already exists and will not be overwritten: {safe_filename}",
+        ) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to create blueprint copy: {exc}") from exc
+    finally:
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw_bytes)
+    except OSError as exc:
+        try:
+            os.unlink(str(dest))
+        except OSError:
+            pass
+        raise HTTPException(status_code=500, detail=f"Failed to write blueprint copy: {exc}") from exc
+    return {
+        "saved_path": os.path.realpath(str(dest)),
+        "size_bytes": len(raw_bytes),
+        "name": ws_name,
+    }
+
+
 def _load_blueprint_from_path(state: AppState, raw_path: str) -> LoadedBlueprint:
     """Validate path containment/size, parse a blueprint file, and cache it."""
-    if not raw_path or not raw_path.strip():
-        raise HTTPException(status_code=400, detail="Blueprint path must not be empty.")
+    if not raw_path or not raw_path.strip() or "\x00" in raw_path:
+        raise HTTPException(status_code=400, detail="Blueprint path must not be empty or contain NUL bytes.")
     target = Path(raw_path)
     if not state.is_allowed_blueprint_path(target):
         raise HTTPException(
             status_code=403,
             detail="Blueprint path must be a .blueprint/.json file inside configured blueprint directories.",
         )
-    if not target.exists() or not target.is_file():
+    real_target = Path(os.path.realpath(str(target)))
+    if not real_target.exists() or not real_target.is_file():
         raise HTTPException(status_code=404, detail=f"Blueprint file not found: {raw_path}")
     try:
-        file_size = target.stat().st_size
+        file_size = real_target.stat().st_size
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"Failed to stat blueprint: {exc}") from exc
     if file_size > MAX_BLUEPRINT_BYTES:
@@ -870,8 +993,29 @@ def _load_blueprint_from_path(state: AppState, raw_path: str) -> LoadedBlueprint
             detail=f"Blueprint file exceeds maximum allowed size ({MAX_BLUEPRINT_BYTES // (1024 * 1024)} MB).",
         )
     try:
+        with open(real_target, "rb") as fh:
+            raw_bytes = fh.read(MAX_BLUEPRINT_BYTES + 1)
+        if len(raw_bytes) > MAX_BLUEPRINT_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Blueprint file exceeds maximum allowed size ({MAX_BLUEPRINT_BYTES // (1024 * 1024)} MB).",
+            )
+        data = json.loads(raw_bytes.decode("utf-8-sig"))
+        if not isinstance(data, dict):
+            raise ValueError("Blueprint JSON root must be an object")
         cat, gen = state.get_catalog_with_generation()
-        loaded = parse_blueprint_file(target, cat)
+        bp_id = hashlib.sha1(str(real_target).encode("utf-8")).hexdigest()[:12]
+        loaded = parse_blueprint_data(
+            data,
+            cat,
+            source_path=str(real_target),
+            name=data.get("Name") or real_target.stem,
+            blueprint_id=bp_id,
+            keep_raw=True,
+            copy_raw=False,
+        )
+    except HTTPException:
+        raise
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except (ValueError, TypeError, OverflowError, json.JSONDecodeError, UnicodeDecodeError) as exc:
@@ -956,7 +1100,10 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
         return strip_scene_instances(loaded.scene)
 
     @app.post("/api/blueprints/upload", response_model=BlueprintSceneResponse)
-    async def upload_blueprint(file: UploadFile = File(...)) -> dict[str, Any]:
+    async def upload_blueprint(
+        file: UploadFile = File(...),
+        include_instances: bool = True,
+    ) -> dict[str, Any]:
         chunks: list[bytes] = []
         total_read = 0
         chunk_size = 1024 * 1024
@@ -995,7 +1142,9 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
         except (ValueError, TypeError, OverflowError, json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise HTTPException(status_code=400, detail=f"Invalid uploaded blueprint: {exc}") from exc
         state.cache_blueprint(loaded, generation=gen)
-        return loaded.scene
+        if include_instances:
+            return loaded.scene
+        return strip_scene_instances(loaded.scene)
 
     @app.get("/api/meshes/{mesh_guid}", response_model=MeshGeometryResponse)
     def get_mesh_geometry(mesh_guid: str) -> dict[str, Any]:
@@ -1072,6 +1221,12 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
 
     @app.post("/api/diff", response_model=DiffSceneResponse)
     def compute_diff(payload: DiffRequest) -> dict[str, Any]:
+        try:
+            cat, gen = state.get_catalog_with_generation()
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=500, detail=f"Catalog error: {exc}") from exc
         base = _resolve_diff_blueprint(
             state,
             path=payload.base_path,
@@ -1085,14 +1240,15 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
             label="target",
         )
         try:
-            cat, gen = state.get_catalog_with_generation()
             loaded_diff = diff_blueprints(base, target, cat, align_origin=payload.align_origin)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=f"Diff failed: {exc}") from exc
         state.cache_diff(loaded_diff, generation=gen)
-        return loaded_diff.scene
+        if payload.include_instances:
+            return loaded_diff.scene
+        return strip_diff_instances(loaded_diff.scene)
 
     @app.get("/api/diff/{diff_id}/block/{instance_index}", response_model=DiffBlockDetailResponse)
     def get_diff_block_detail(diff_id: str, instance_index: int) -> dict[str, Any]:
@@ -1150,7 +1306,9 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=f"Lint failed: {exc}") from exc
         state.cache_lint(loaded_lint, generation=gen)
-        return loaded_lint.scene
+        if payload.include_instances:
+            return loaded_lint.scene
+        return strip_lint_instances(loaded_lint.scene)
 
     @app.get("/api/lint/{lint_id}/block/{instance_index}", response_model=LintBlockDetailResponse)
     def get_lint_block_detail(lint_id: str, instance_index: int) -> dict[str, Any]:
@@ -1306,7 +1464,9 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=f"Workspace diff failed: {exc}") from exc
         state.cache_diff(loaded_diff, generation=gen)
-        return loaded_diff.scene
+        if payload.include_instances:
+            return loaded_diff.scene
+        return strip_diff_instances(loaded_diff.scene)
 
     @app.post("/api/editor/{workspace_id}/lint", response_model=LintSceneResponse)
     def editor_lint(
@@ -1339,7 +1499,9 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=f"Workspace lint failed: {exc}") from exc
         state.cache_lint(loaded_lint, generation=gen)
-        return loaded_lint.scene
+        if payload.include_instances:
+            return loaded_lint.scene
+        return strip_lint_instances(loaded_lint.scene)
 
     @app.get("/api/editor/{workspace_id}/export")
     def editor_export(workspace_id: str, filename: str | None = None) -> Response:
@@ -1365,60 +1527,195 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
         workspace = state.get_workspace(workspace_id)
         if workspace is None:
             raise HTTPException(status_code=404, detail=f"Editor workspace not found: {workspace_id}")
-        safe_filename = _validate_save_copy_filename(payload.filename)
-        target_dir = _resolve_save_copy_dir(state, payload.target_dir)
-        dest = target_dir / safe_filename
-        if not state.is_allowed_blueprint_path(dest):
-            raise HTTPException(
-                status_code=403,
-                detail="Destination path must be inside configured blueprint directories.",
-            )
-        raw_bytes = workspace.export_bytes()
-        if len(raw_bytes) > MAX_BLUEPRINT_BYTES:
-            raise HTTPException(
-                status_code=413,
-                detail=f"Exported blueprint exceeds maximum allowed size ({MAX_BLUEPRINT_BYTES // (1024 * 1024)} MB).",
-            )
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        dir_fd: int | None = None
+        return _write_save_copy(state, workspace, payload.filename, payload.target_dir)
+
+    @app.get("/api/blueprints/{blueprint_id}/region")
+    def get_blueprint_region(
+        blueprint_id: str,
+        min_x: int,
+        min_y: int,
+        min_z: int,
+        max_x: int,
+        max_y: int,
+        max_z: int,
+        construct_index: int | None = None,
+        space: str = "world",
+        category: str = "",
+        material: str = "",
+        role: str = "",
+        include_decorations: bool = True,
+        limit: int = 500,
+    ) -> dict[str, Any]:
+        from .spatial import query_region
+
+        loaded = state.get_blueprint_strict(blueprint_id)
+        if loaded is None:
+            raise HTTPException(status_code=404, detail=f"Blueprint not loaded: {blueprint_id}")
         try:
-            if hasattr(os, "O_DIRECTORY"):
-                dir_flags = os.O_RDONLY | os.O_DIRECTORY
-                if hasattr(os, "O_NOFOLLOW"):
-                    dir_flags |= os.O_NOFOLLOW
-                dir_fd = os.open(str(target_dir), dir_flags)
-                fd = os.open(safe_filename, flags, 0o644, dir_fd=dir_fd)
-            else:
-                fd = os.open(str(dest), flags, 0o644)
-        except FileExistsError as exc:
-            raise HTTPException(
-                status_code=409,
-                detail=f"Destination file already exists and will not be overwritten: {safe_filename}",
-            ) from exc
-        except OSError as exc:
-            raise HTTPException(status_code=500, detail=f"Failed to create blueprint copy: {exc}") from exc
-        finally:
-            if dir_fd is not None:
-                try:
-                    os.close(dir_fd)
-                except OSError:
-                    pass
+            return query_region(
+                loaded,
+                min_pos=(min_x, min_y, min_z),
+                max_pos=(max_x, max_y, max_z),
+                construct_index=construct_index,
+                space=space,
+                category=category,
+                material=material,
+                role=role,
+                include_decorations=include_decorations,
+                limit=limit,
+            )
+        except IndexError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/blueprints/{blueprint_id}/slice")
+    def get_blueprint_slice(
+        blueprint_id: str,
+        axis: str = "y",
+        coord: int = 0,
+        construct_index: int | None = None,
+        min_u: int | None = None,
+        max_u: int | None = None,
+        min_v: int | None = None,
+        max_v: int | None = None,
+        legend_mode: str = "material",
+        diff_id: str | None = None,
+        lint_id: str | None = None,
+        include_decorations: bool = False,
+    ) -> dict[str, Any]:
+        from .spatial import query_slice
+
+        loaded = state.get_blueprint_strict(blueprint_id)
+        if loaded is None:
+            raise HTTPException(status_code=404, detail=f"Blueprint not loaded: {blueprint_id}")
+        loaded_diff = None
+        if diff_id is not None:
+            loaded_diff = state.get_diff(diff_id)
+            if loaded_diff is None:
+                raise HTTPException(status_code=404, detail=f"Diff not found: {diff_id}")
+        loaded_lint = None
+        if lint_id is not None:
+            loaded_lint = state.get_lint(lint_id)
+            if loaded_lint is None:
+                raise HTTPException(status_code=404, detail=f"Lint report not found: {lint_id}")
         try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(raw_bytes)
-        except OSError as exc:
-            try:
-                os.unlink(str(dest))
-            except OSError:
-                pass
-            raise HTTPException(status_code=500, detail=f"Failed to write blueprint copy: {exc}") from exc
-        return {
-            "saved_path": os.path.realpath(str(dest)),
-            "size_bytes": len(raw_bytes),
-            "name": workspace.name,
-        }
+            return query_slice(
+                loaded,
+                axis=axis,
+                coord=coord,
+                construct_index=construct_index,
+                min_u=min_u,
+                max_u=max_u,
+                min_v=min_v,
+                max_v=max_v,
+                legend_mode=legend_mode,
+                loaded_diff=loaded_diff,
+                loaded_lint=loaded_lint,
+                include_decorations=include_decorations,
+            )
+        except IndexError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/blueprints/{blueprint_id}/render/slice.png")
+    def get_blueprint_slice_png(
+        blueprint_id: str,
+        axis: str = "y",
+        coord: int = 0,
+        overlay: str = "paint",
+        diff_id: str | None = None,
+        lint_id: str | None = None,
+        construct_index: int | None = None,
+        width: int = 960,
+        height: int = 720,
+        show_grid: bool = True,
+        show_legend: bool = True,
+        include_decorations: bool = True,
+    ) -> Response:
+        from .renderer import render_slice_png
+
+        loaded = state.get_blueprint_strict(blueprint_id)
+        if loaded is None:
+            raise HTTPException(status_code=404, detail=f"Blueprint not loaded: {blueprint_id}")
+        loaded_diff = None
+        if diff_id is not None:
+            loaded_diff = state.get_diff(diff_id)
+            if loaded_diff is None:
+                raise HTTPException(status_code=404, detail=f"Diff not found: {diff_id}")
+        loaded_lint = None
+        if lint_id is not None:
+            loaded_lint = state.get_lint(lint_id)
+            if loaded_lint is None:
+                raise HTTPException(status_code=404, detail=f"Lint report not found: {lint_id}")
+        try:
+            png_bytes = render_slice_png(
+                loaded,
+                axis=axis,
+                coord=coord,
+                overlay=overlay,
+                loaded_diff=loaded_diff,
+                loaded_lint=loaded_lint,
+                construct_index=construct_index,
+                width=width,
+                height=height,
+                show_grid=show_grid,
+                show_legend=show_legend,
+                include_decorations=include_decorations,
+            )
+        except IndexError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return Response(content=png_bytes, media_type="image/png")
+
+    @app.get("/api/blueprints/{blueprint_id}/render/views.png")
+    def get_blueprint_views_png(
+        blueprint_id: str,
+        views: str = "4view",
+        overlay: str = "paint",
+        diff_id: str | None = None,
+        lint_id: str | None = None,
+        construct_index: int | None = None,
+        width: int = 1280,
+        height: int = 960,
+        show_legend: bool = True,
+        include_decorations: bool = True,
+    ) -> Response:
+        from .renderer import render_views_png
+
+        loaded = state.get_blueprint_strict(blueprint_id)
+        if loaded is None:
+            raise HTTPException(status_code=404, detail=f"Blueprint not loaded: {blueprint_id}")
+        loaded_diff = None
+        if diff_id is not None:
+            loaded_diff = state.get_diff(diff_id)
+            if loaded_diff is None:
+                raise HTTPException(status_code=404, detail=f"Diff not found: {diff_id}")
+        loaded_lint = None
+        if lint_id is not None:
+            loaded_lint = state.get_lint(lint_id)
+            if loaded_lint is None:
+                raise HTTPException(status_code=404, detail=f"Lint report not found: {lint_id}")
+        try:
+            png_bytes = render_views_png(
+                loaded,
+                views=views,
+                overlay=overlay,
+                loaded_diff=loaded_diff,
+                loaded_lint=loaded_lint,
+                construct_index=construct_index,
+                width=width,
+                height=height,
+                show_legend=show_legend,
+                include_decorations=include_decorations,
+            )
+        except IndexError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return Response(content=png_bytes, media_type="image/png")
 
     # Serve built frontend static assets after all /api/* routes when dist/ exists.
     dist_dir = resolved_settings.frontend_dist_dir

@@ -12,7 +12,12 @@ dependencies = [
   "uvicorn>=0.32.0",
   "pydantic>=2.9.0",
   "python-multipart>=0.0.12",
+  "pillow>=10.4.0",
 ]
+
+[project.scripts]
+ftd-cad = "ftd_cad.__main__:main"
+ftd-cad-mcp = "ftd_cad.mcp_server:main"
 
 [project.optional-dependencies]
 dev = [

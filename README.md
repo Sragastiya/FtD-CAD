@@ -75,6 +75,25 @@ Open [http://127.0.0.1:8000](http://127.0.0.1:8000) in your browser.
 - Preview edits with a live Diff against the original and run the vulnerability Linter before export. Download a `.blueprint` in the browser or save a copy in a configured blueprint directory. Save Copy rejects unsafe paths and never overwrites an existing file.
 - REST endpoints: `GET /api/catalog/palette` searches the block palette. `POST /api/editor/open`, `POST /api/editor/{id}/ops`, `/undo`, `/redo`, `/diff`, and `/lint` manage a workspace; `GET /api/editor/{id}/export` downloads it; `POST /api/editor/{id}/save-copy` creates a safe copy.
 
+### Tier 5: AI Agent & MCP Interface
+
+- **Compact Responses:** Pass `include_instances=false` on blueprint load/upload, `/api/diff`, `/api/lint`, `/api/editor/{id}/diff`, and `/api/editor/{id}/lint` to omit large per-instance rendering arrays while keeping full summaries, construct lists, findings, and bounds.
+- **Spatial Queries:** `GET /api/blueprints/{blueprint_id}/region` queries bounded 3D voxel boxes (with category, material, role, and construct filters); `GET /api/blueprints/{blueprint_id}/slice` returns compact 2D cross-section ASCII grids with optional `diff_id` or `lint_id` overlays.
+- **Headless Pillow PNG Renderer:** `GET /api/blueprints/{blueprint_id}/render/slice.png` renders labeled 2D cross-section PNGs; `GET /api/blueprints/{blueprint_id}/render/views.png` renders 4-view orthographic + shaded isometric (`4view`, `top`, `side`, `front`, `iso`) PNGs with `paint`, `armour`, `category`, `diff`, and `lint` overlays without requiring a browser or WebGL.
+- **Local MCP Server (`ftd-cad-mcp`):** Runs over newline-delimited JSON-RPC 2.0 stdio directly in-process with the same path allowlists (`403`), `64 MB` file caps, and non-overwriting Save Copy (`409`) safeguards. Launch with:
+
+```bash
+# Linux / macOS
+.venv/bin/ftd-cad-mcp
+# or: .venv/bin/python -m ftd_cad.mcp_server
+
+# Windows
+.venv\Scripts\ftd-cad-mcp.exe
+# or: .venv\Scripts\python.exe -m ftd_cad.mcp_server
+```
+
+Exposes 13 typed MCP tools covering blueprint discovery/loading, catalog palette search, 3D region and 2D ASCII slice queries, blueprint diffing and vulnerability linting, headless PNG slice/4-view renders (returned as native MCP `image/png` + text metadata), and Tier 4 workspace editing, undo/redo, and safe export. See `docs/tier5-contract.md` for full schemas and safety caps.
+
 ### Configurable CAD Controls & Camera Navigation
 
 - Click **Controls** (or press `?`) to switch presets (**FtD-Inspired** default, **CAD / Studio**, **Blender-Style**, **Classic Orbit**), tune fly/orbit/pan/zoom/FPS sensitivities, rebind keyboard (`event.code`) and mouse click/drag actions with conflict detection, or export/import control profiles as JSON (persisted locally in `localStorage` under `ftd_cad_controls_v1`).
@@ -109,4 +128,4 @@ Press `Ctrl+C` in the terminal running the server.
 .venv/bin/pytest -v backend/tests
 ```
 
-The suite includes synthetic Tier 3 linter and API security coverage in `backend/tests/test_tier3_linter.py`, Tier 4 editor, serialization, and safe-export coverage in `backend/tests/test_tier4_editor.py`, alongside earlier tier contracts and real game-data verification.
+The suite includes synthetic Tier 3 linter and API security coverage in `backend/tests/test_tier3_linter.py`, Tier 4 editor, serialization, and safe-export coverage in `backend/tests/test_tier4_editor.py`, Tier 5 spatial query, headless PNG renderer, REST API, and MCP stdio server coverage in `backend/tests/test_tier5_*.py`, alongside earlier tier contracts and real game-data verification.

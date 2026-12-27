@@ -1,0 +1,1314 @@
+"""Local MCP (Model Context Protocol) JSON-RPC 2.0 stdio server for FtD CAD Tier 5.
+
+Exposes all 13 typed Tier 5 inspection, spatial query, headless PNG rendering,
+and structural CAD editing tools directly over newline-delimited stdio against
+an in-process :class:`ftd_cad.api.AppState`.
+
+All diagnostic output goes strictly to ``sys.stderr``; ``sys.stdout`` emits
+only newline-delimited JSON-RPC 2.0 frames.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import math
+import os
+import sys
+from typing import Any, Callable, TextIO
+
+from fastapi import HTTPException
+
+from . import __version__
+from .api import (
+    MAX_BLUEPRINT_BYTES,
+    AppState,
+    _load_blueprint_from_path,
+    _resolve_diff_blueprint,
+    _write_save_copy,
+    strip_diff_instances,
+    strip_lint_instances,
+)
+from .blueprint import LoadedBlueprint
+from .catalog import Catalog
+from .config import Settings, discover_blueprint_files
+from .diff import LoadedDiff, diff_blueprints
+from .editor import BlueprintWorkspace, strip_scene_instances
+from .linter import LintOptions, LoadedLint, lint_blueprint
+
+logger = logging.getLogger("ftd_cad.mcp")
+
+SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-03-26", "2024-11-05")
+DEFAULT_PROTOCOL_VERSION = "2025-03-26"
+
+JSONRPC_PARSE_ERROR = -32700
+JSONRPC_INVALID_REQUEST = -32600
+JSONRPC_METHOD_NOT_FOUND = -32601
+JSONRPC_INVALID_PARAMS = -32602
+JSONRPC_INTERNAL_ERROR = -32603
+
+MAX_MCP_MESSAGE_BYTES = 16 * 1024 * 1024  # 16 MB per JSON-RPC frame
+MAX_LIST_BLUEPRINTS_LIMIT = 500
+MAX_PALETTE_LIMIT = 500
+MAX_BATCH_OPS = 50
+MAX_UNDO_REDO_STEPS = 20
+MIN_IMAGE_DIM = 128
+MAX_IMAGE_DIM = 2048
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant not allowed: {token}")
+
+
+def _json_dumps_compact(data: Any) -> str:
+    return json.dumps(data, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+
+
+def _require_bool(value: Any, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be a boolean.")
+    return value
+
+
+def _require_int(
+    value: Any,
+    name: str,
+    *,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be an integer, not boolean.")
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        parsed = int(value)
+    else:
+        raise ValueError(f"{name} must be an integer.")
+    if min_value is not None and parsed < min_value:
+        raise ValueError(f"{name} must be >= {min_value} (got {parsed}).")
+    if max_value is not None and parsed > max_value:
+        raise ValueError(f"{name} must be <= {max_value} (got {parsed}).")
+    return parsed
+
+
+def _require_finite_float(value: Any, name: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite number, not boolean.")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite number.") from exc
+    if not math.isfinite(parsed):
+        raise ValueError(f"{name} must be finite.")
+    return parsed
+
+
+def _require_str(value: Any, name: str, *, non_empty: bool = False) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string.")
+    if non_empty and not value.strip():
+        raise ValueError(f"{name} must not be empty.")
+    return value
+
+
+def _require_optional_str(args: dict[str, Any], name: str, *, non_empty: bool = False) -> str | None:
+    value = args.get(name)
+    if value is None:
+        return None
+    return _require_str(value, name, non_empty=non_empty)
+
+
+def _require_optional_int(
+    args: dict[str, Any],
+    name: str,
+    *,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int | None:
+    value = args.get(name)
+    if value is None:
+        return None
+    return _require_int(value, name, min_value=min_value, max_value=max_value)
+
+
+def _require_int_vec3(value: Any, name: str) -> tuple[int, int, int]:
+    if not isinstance(value, (list, tuple)) or len(value) != 3:
+        raise ValueError(f"{name} must be a 3-element integer array [x, y, z].")
+    return (
+        _require_int(value[0], f"{name}[0]"),
+        _require_int(value[1], f"{name}[1]"),
+        _require_int(value[2], f"{name}[2]"),
+    )
+
+
+def _parse_lint_options(args: dict[str, Any]) -> LintOptions:
+    include_surrounding_armor = _require_bool(
+        args.get("include_surrounding_armor", True),
+        "include_surrounding_armor",
+    )
+    raw_targets = args.get("armor_targets", ["heart", "volatile"])
+    if not isinstance(raw_targets, list) or not all(isinstance(t, str) for t in raw_targets):
+        raise ValueError("armor_targets must be an array of strings.")
+    enable_armor_rules = _require_bool(args.get("enable_armor_rules", True), "enable_armor_rules")
+    enable_volatility_rules = _require_bool(
+        args.get("enable_volatility_rules", True),
+        "enable_volatility_rules",
+    )
+    enable_structural_rules = _require_bool(
+        args.get("enable_structural_rules", True),
+        "enable_structural_rules",
+    )
+    min_armor_m = _require_int(args.get("min_armor_m", 2), "min_armor_m")
+    min_armor_ac = _require_finite_float(args.get("min_armor_ac", 30.0), "min_armor_ac")
+    min_chokepoint_blocks = _require_int(
+        args.get("min_chokepoint_blocks", 25),
+        "min_chokepoint_blocks",
+    )
+    min_chokepoint_pct = _require_finite_float(
+        args.get("min_chokepoint_pct", 5.0),
+        "min_chokepoint_pct",
+    )
+    return LintOptions(
+        include_surrounding_armor=include_surrounding_armor,
+        armor_targets=tuple(raw_targets),
+        enable_armor_rules=enable_armor_rules,
+        enable_volatility_rules=enable_volatility_rules,
+        enable_structural_rules=enable_structural_rules,
+        min_armor_m=min_armor_m,
+        min_armor_ac=min_armor_ac,
+        min_chokepoint_blocks=min_chokepoint_blocks,
+        min_chokepoint_pct=min_chokepoint_pct,
+    )
+
+
+def _lint_options_schema_props() -> dict[str, Any]:
+    return {
+        "include_surrounding_armor": {
+            "type": "boolean",
+            "default": True,
+            "description": "Include surrounding hull/sub-construct armor when casting armor rays.",
+        },
+        "armor_targets": {
+            "type": "array",
+            "items": {"type": "string", "enum": ["heart", "volatile", "weapons", "engines"]},
+            "default": ["heart", "volatile"],
+            "description": "Component role groups audited for armor thickness and AC.",
+        },
+        "enable_armor_rules": {"type": "boolean", "default": True},
+        "enable_volatility_rules": {"type": "boolean", "default": True},
+        "enable_structural_rules": {"type": "boolean", "default": True},
+        "min_armor_m": {"type": "integer", "default": 2, "minimum": 1, "maximum": 10},
+        "min_armor_ac": {"type": "number", "default": 30.0, "minimum": 1.0, "maximum": 100.0},
+        "min_chokepoint_blocks": {"type": "integer", "default": 25, "minimum": 2, "maximum": 10000},
+        "min_chokepoint_pct": {"type": "number", "default": 5.0, "minimum": 0.1, "maximum": 50.0},
+    }
+
+
+def _compact_workspace_payload(
+    resp: dict[str, Any],
+    *,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Ensure compact workspace response exposes top-level summary/blueprint_id without instance arrays."""
+    out = dict(resp)
+    scene = out.get("scene")
+    if isinstance(scene, dict):
+        out["blueprint_id"] = scene.get("blueprint_id")
+        if out.get("summary") is None and "summary" in scene:
+            out["summary"] = scene["summary"]
+    if extra:
+        out.update(extra)
+    return out
+
+
+def _tool_definitions() -> list[dict[str, Any]]:
+    """Return full MCP JSON Schema definitions for all 13 Tier 5 tools."""
+    lint_props = _lint_options_schema_props()
+    return [
+        {
+            "name": "list_blueprints",
+            "description": (
+                "List discovered .blueprint files inside configured blueprint_dirs, "
+                "optionally filtered by a case-insensitive substring query."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "default": "",
+                        "description": "Optional case-insensitive substring filter on name, folder, or path.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "default": 50,
+                        "minimum": 1,
+                        "maximum": MAX_LIST_BLUEPRINTS_LIMIT,
+                        "description": "Maximum number of blueprint entries to return (default 50, max 500).",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "load_blueprint",
+            "description": (
+                "Load and cache a .blueprint/.json file inside configured blueprint_dirs, "
+                "returning compact summary, bounds, constructs, and blueprint_id without instance arrays."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Absolute path to a .blueprint or .json file inside configured blueprint_dirs.",
+                    },
+                },
+                "required": ["path"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "search_catalog_palette",
+            "description": (
+                "Search the From The Depths item catalog for block GUIDs, materials, "
+                "armour classes, extents, and supported refit materials."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "q": {"type": "string", "default": "", "description": "Case-insensitive search text."},
+                    "category": {"type": "string", "default": "", "description": "Exact catalog category key filter."},
+                    "material": {"type": "string", "default": "", "description": "Case-insensitive material group filter."},
+                    "limit": {
+                        "type": "integer",
+                        "default": 50,
+                        "minimum": 1,
+                        "maximum": MAX_PALETTE_LIMIT,
+                        "description": "Maximum palette items to return (default 50, max 500).",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "query_region",
+            "description": (
+                "Query blocks inside a bounded 3D axis-aligned voxel box on a loaded blueprint or active workspace."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "blueprint_id": {"type": "string", "description": "Loaded blueprint ID (exclusive with workspace_id)."},
+                    "workspace_id": {"type": "string", "description": "Active editor workspace ID (exclusive with blueprint_id)."},
+                    "min_pos": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "minItems": 3,
+                        "maxItems": 3,
+                        "description": "Minimum corner [x, y, z] in integer voxel coordinates.",
+                    },
+                    "max_pos": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "minItems": 3,
+                        "maxItems": 3,
+                        "description": "Maximum corner [x, y, z] in integer voxel coordinates.",
+                    },
+                    "construct_index": {
+                        "type": ["integer", "null"],
+                        "minimum": 0,
+                        "default": None,
+                        "description": "Optional construct index filter (required when space='local').",
+                    },
+                    "space": {
+                        "type": "string",
+                        "enum": ["world", "local"],
+                        "default": "world",
+                    },
+                    "category": {"type": "string", "default": ""},
+                    "material": {"type": "string", "default": ""},
+                    "role": {"type": "string", "default": ""},
+                    "include_decorations": {"type": "boolean", "default": True},
+                    "limit": {"type": "integer", "default": 500, "minimum": 1, "maximum": 2000},
+                },
+                "required": ["min_pos", "max_pos"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "query_slice",
+            "description": (
+                "Extract a compact 2D cross-section ASCII grid and legend at a constant X, Y, or Z plane "
+                "on a loaded blueprint or active workspace, with optional cached diff or lint overlays."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "blueprint_id": {"type": "string", "description": "Loaded blueprint ID (exclusive with workspace_id)."},
+                    "workspace_id": {"type": "string", "description": "Active editor workspace ID (exclusive with blueprint_id)."},
+                    "axis": {"type": "string", "enum": ["x", "y", "z"], "default": "y"},
+                    "coord": {"type": "integer", "default": 0},
+                    "construct_index": {"type": ["integer", "null"], "default": None},
+                    "min_u": {"type": ["integer", "null"], "default": None},
+                    "max_u": {"type": ["integer", "null"], "default": None},
+                    "min_v": {"type": ["integer", "null"], "default": None},
+                    "max_v": {"type": ["integer", "null"], "default": None},
+                    "legend_mode": {
+                        "type": "string",
+                        "enum": ["material", "armour", "category", "role", "diff", "lint"],
+                        "default": "material",
+                    },
+                    "diff_id": {"type": ["string", "null"], "default": None},
+                    "lint_id": {"type": ["string", "null"], "default": None},
+                    "include_decorations": {"type": "boolean", "default": False},
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "diff_blueprints",
+            "description": (
+                "Compute and cache a Tier 2 structural diff between two blueprints (by path or loaded blueprint_id), "
+                "returning a compact summary and diff_id without per-instance float arrays."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "base_path": {"type": "string", "description": "Base blueprint path (exclusive with base_blueprint_id)."},
+                    "base_blueprint_id": {"type": "string", "description": "Loaded base blueprint ID (exclusive with base_path)."},
+                    "target_path": {"type": "string", "description": "Target blueprint path (exclusive with target_blueprint_id)."},
+                    "target_blueprint_id": {"type": "string", "description": "Loaded target blueprint ID (exclusive with target_path)."},
+                    "align_origin": {"type": "boolean", "default": True},
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "lint_blueprint",
+            "description": (
+                "Run and cache the Tier 3 vulnerability linter on a blueprint (by path or loaded blueprint_id), "
+                "returning compact summary, findings, and lint_id without per-instance float arrays."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Blueprint path (exclusive with blueprint_id)."},
+                    "blueprint_id": {"type": "string", "description": "Loaded blueprint ID (exclusive with path)."},
+                    **lint_props,
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "render_slice_png",
+            "description": (
+                "Render a headless labeled 2D cross-section PNG image of a loaded blueprint or active workspace, "
+                "returning a native MCP image/png content block plus compact JSON metadata."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "blueprint_id": {"type": "string", "description": "Loaded blueprint ID (exclusive with workspace_id)."},
+                    "workspace_id": {"type": "string", "description": "Active editor workspace ID (exclusive with blueprint_id)."},
+                    "axis": {"type": "string", "enum": ["x", "y", "z"], "default": "y"},
+                    "coord": {"type": "integer", "default": 0},
+                    "overlay": {
+                        "type": "string",
+                        "enum": ["paint", "armour", "category", "diff", "lint"],
+                        "default": "paint",
+                    },
+                    "diff_id": {"type": ["string", "null"], "default": None},
+                    "lint_id": {"type": ["string", "null"], "default": None},
+                    "construct_index": {"type": ["integer", "null"], "default": None},
+                    "width": {"type": "integer", "default": 960, "minimum": MIN_IMAGE_DIM, "maximum": MAX_IMAGE_DIM},
+                    "height": {"type": "integer", "default": 720, "minimum": MIN_IMAGE_DIM, "maximum": MAX_IMAGE_DIM},
+                    "show_grid": {"type": "boolean", "default": True},
+                    "show_legend": {"type": "boolean", "default": True},
+                    "include_decorations": {"type": "boolean", "default": True},
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "render_views_png",
+            "description": (
+                "Render a headless 4-view engineering sheet or single orthographic/isometric PNG image "
+                "of a loaded blueprint or active workspace, returning MCP image/png plus compact JSON metadata."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "blueprint_id": {"type": "string", "description": "Loaded blueprint ID (exclusive with workspace_id)."},
+                    "workspace_id": {"type": "string", "description": "Active editor workspace ID (exclusive with blueprint_id)."},
+                    "views": {
+                        "type": "string",
+                        "enum": ["4view", "top", "side", "front", "iso"],
+                        "default": "4view",
+                    },
+                    "overlay": {
+                        "type": "string",
+                        "enum": ["paint", "armour", "category", "diff", "lint"],
+                        "default": "paint",
+                    },
+                    "diff_id": {"type": ["string", "null"], "default": None},
+                    "lint_id": {"type": ["string", "null"], "default": None},
+                    "construct_index": {"type": ["integer", "null"], "default": None},
+                    "width": {"type": "integer", "default": 1280, "minimum": MIN_IMAGE_DIM, "maximum": MAX_IMAGE_DIM},
+                    "height": {"type": "integer", "default": 960, "minimum": MIN_IMAGE_DIM, "maximum": MAX_IMAGE_DIM},
+                    "show_legend": {"type": "boolean", "default": True},
+                    "include_decorations": {"type": "boolean", "default": True},
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "open_workspace",
+            "description": (
+                "Open an editable Tier 4 CAD workspace from a blueprint path, loaded blueprint_id, or blank=true, "
+                "returning a compact workspace summary without per-instance arrays."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Blueprint path (exclusive with blueprint_id and blank)."},
+                    "blueprint_id": {"type": "string", "description": "Loaded blueprint ID (exclusive with path and blank)."},
+                    "blank": {"type": "boolean", "default": False, "description": "Create a new empty workspace."},
+                    "name": {"type": "string", "description": "Optional override name for the workspace."},
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "apply_cad_ops",
+            "description": (
+                "Apply a single Tier 4 CAD operation (op) or sequential batch (ops, max 50) on a workspace, "
+                "returning compact revision, dirty flag, summary, and per-op results."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace_id": {"type": "string", "description": "Active editor workspace ID."},
+                    "op": {
+                        "type": "object",
+                        "description": "Single Tier 4 CAD operation object (exclusive with ops).",
+                    },
+                    "ops": {
+                        "type": "array",
+                        "items": {"type": "object"},
+                        "minItems": 1,
+                        "maxItems": MAX_BATCH_OPS,
+                        "description": f"Sequential list of Tier 4 CAD operations (max {MAX_BATCH_OPS}, exclusive with op).",
+                    },
+                },
+                "required": ["workspace_id"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "undo_redo_workspace",
+            "description": (
+                "Undo or redo one or more operations (1..20 steps) on an active Tier 4 workspace."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace_id": {"type": "string", "description": "Active editor workspace ID."},
+                    "action": {"type": "string", "enum": ["undo", "redo"]},
+                    "steps": {
+                        "type": "integer",
+                        "default": 1,
+                        "minimum": 1,
+                        "maximum": MAX_UNDO_REDO_STEPS,
+                    },
+                },
+                "required": ["workspace_id", "action"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "export_blueprint",
+            "description": (
+                "Run a safe non-overwriting save_copy inside configured blueprint_dirs, or run a live "
+                "diff or vulnerability lint against an active workspace before export."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace_id": {"type": "string", "description": "Active editor workspace ID."},
+                    "mode": {
+                        "type": "string",
+                        "enum": ["save_copy", "diff", "lint"],
+                        "description": "Export/check mode: 'save_copy', 'diff', or 'lint'.",
+                    },
+                    "filename": {
+                        "type": "string",
+                        "description": "Required for mode='save_copy'. Safe filename without path separators.",
+                    },
+                    "target_dir": {
+                        "type": ["string", "null"],
+                        "default": None,
+                        "description": "Optional target directory inside blueprint_dirs for mode='save_copy'.",
+                    },
+                    "align_origin": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Used for mode='diff'.",
+                    },
+                    **lint_props,
+                },
+                "required": ["workspace_id", "mode"],
+                "additionalProperties": False,
+            },
+        },
+    ]
+
+
+class FtdCadMcpServer:
+    """In-process & stdio JSON-RPC 2.0 MCP server for FtD CAD Tier 5."""
+
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        catalog: Catalog | None = None,
+        *,
+        state: AppState | None = None,
+    ) -> None:
+        if state is not None:
+            self.state = state
+        else:
+            resolved_settings = settings or Settings.from_env()
+            self.state = AppState(resolved_settings, catalog=catalog)
+        self._tools: list[dict[str, Any]] = _tool_definitions()
+        self._handlers: dict[str, Callable[[dict[str, Any]], list[dict[str, Any]]]] = {
+            "list_blueprints": self._tool_list_blueprints,
+            "load_blueprint": self._tool_load_blueprint,
+            "search_catalog_palette": self._tool_search_catalog_palette,
+            "query_region": self._tool_query_region,
+            "query_slice": self._tool_query_slice,
+            "diff_blueprints": self._tool_diff_blueprints,
+            "lint_blueprint": self._tool_lint_blueprint,
+            "render_slice_png": self._tool_render_slice_png,
+            "render_views_png": self._tool_render_views_png,
+            "open_workspace": self._tool_open_workspace,
+            "apply_cad_ops": self._tool_apply_cad_ops,
+            "undo_redo_workspace": self._tool_undo_redo_workspace,
+            "export_blueprint": self._tool_export_blueprint,
+        }
+
+    # ------------------------------------------------------------------
+    # JSON-RPC 2.0 framing & dispatch
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _ok(req_id: Any, result: dict[str, Any]) -> dict[str, Any]:
+        return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+    @staticmethod
+    def _err(req_id: Any, code: int, message: str, data: Any = None) -> dict[str, Any]:
+        err_obj: dict[str, Any] = {"code": code, "message": message}
+        if data is not None:
+            err_obj["data"] = data
+        return {"jsonrpc": "2.0", "id": req_id, "error": err_obj}
+
+    @staticmethod
+    def _text_content(payload: Any) -> list[dict[str, Any]]:
+        if isinstance(payload, str):
+            text = payload
+        else:
+            text = _json_dumps_compact(payload)
+        return [{"type": "text", "text": text}]
+
+    def handle_message(self, message: dict[str, Any] | str | bytes) -> dict[str, Any] | None:
+        """Process one JSON-RPC 2.0 message (parsed dict or raw JSON text/bytes).
+
+        Returns a JSON-RPC 2.0 response dict, or ``None`` for notifications.
+        """
+        if isinstance(message, (bytes, bytearray)):
+            if len(message) > MAX_MCP_MESSAGE_BYTES:
+                return self._err(None, JSONRPC_INVALID_REQUEST, f"JSON-RPC message exceeds {MAX_MCP_MESSAGE_BYTES} bytes.")
+            try:
+                raw_text = message.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                return self._err(None, JSONRPC_PARSE_ERROR, f"Invalid UTF-8 input: {exc}")
+            try:
+                req = json.loads(raw_text, parse_constant=_reject_json_constant)
+            except (json.JSONDecodeError, ValueError) as exc:
+                return self._err(None, JSONRPC_PARSE_ERROR, f"Parse error: {exc}")
+        elif isinstance(message, str):
+            if len(message) > MAX_MCP_MESSAGE_BYTES:
+                return self._err(None, JSONRPC_INVALID_REQUEST, f"JSON-RPC message exceeds {MAX_MCP_MESSAGE_BYTES} bytes.")
+            try:
+                req = json.loads(message, parse_constant=_reject_json_constant)
+            except (json.JSONDecodeError, ValueError) as exc:
+                return self._err(None, JSONRPC_PARSE_ERROR, f"Parse error: {exc}")
+        elif isinstance(message, dict):
+            req = message
+        else:
+            return self._err(None, JSONRPC_INVALID_REQUEST, "JSON-RPC message must be an object.")
+
+        if not isinstance(req, dict):
+            return self._err(None, JSONRPC_INVALID_REQUEST, "JSON-RPC request must be a JSON object.")
+
+        has_id = "id" in req
+        req_id = req.get("id")
+        if has_id and (req_id is None or isinstance(req_id, bool) or not isinstance(req_id, (str, int))):
+            return self._err(None, JSONRPC_INVALID_REQUEST, "JSON-RPC request id must be a string or integer (not null/bool).")
+
+        if req.get("jsonrpc") != "2.0":
+            return self._err(req_id if has_id else None, JSONRPC_INVALID_REQUEST, "jsonrpc must be '2.0'.")
+
+        method = req.get("method")
+        if not isinstance(method, str) or not method:
+            return self._err(req_id if has_id else None, JSONRPC_INVALID_REQUEST, "method must be a non-empty string.")
+
+        params = req.get("params")
+        if params is None:
+            params_dict: dict[str, Any] = {}
+        elif isinstance(params, dict):
+            params_dict = params
+        else:
+            if not has_id:
+                return None
+            return self._err(req_id, JSONRPC_INVALID_PARAMS, "params must be a JSON object.")
+
+        # Notifications: no response when id is omitted.
+        if not has_id:
+            if method == "notifications/initialized" or method.startswith("notifications/"):
+                logger.debug("Received notification: %s", method)
+            else:
+                logger.debug("Ignoring notification for method without id: %s", method)
+            return None
+
+        if method == "notifications/initialized" or method.startswith("notifications/"):
+            return self._err(req_id, JSONRPC_INVALID_REQUEST, f"Notification method must not include an id: {method}")
+
+        if method == "initialize":
+            return self._ok(req_id, self._handle_initialize(params_dict))
+
+        if method == "ping":
+            return self._ok(req_id, {})
+
+        if method == "tools/list":
+            return self._ok(req_id, {"tools": self._tools})
+
+        if method == "tools/call":
+            return self._handle_tools_call(req_id, params_dict)
+
+        return self._err(req_id, JSONRPC_METHOD_NOT_FOUND, f"Method not found: {method}")
+
+    def _handle_initialize(self, params: dict[str, Any]) -> dict[str, Any]:
+        requested = params.get("protocolVersion")
+        if isinstance(requested, str) and requested in SUPPORTED_PROTOCOL_VERSIONS:
+            protocol_version = requested
+        else:
+            protocol_version = DEFAULT_PROTOCOL_VERSION
+        return {
+            "protocolVersion": protocol_version,
+            "capabilities": {
+                "tools": {"listChanged": False},
+            },
+            "serverInfo": {
+                "name": "ftd-cad-mcp",
+                "version": __version__,
+            },
+        }
+
+    def _handle_tools_call(self, req_id: Any, params: dict[str, Any]) -> dict[str, Any]:
+        tool_name = params.get("name")
+        if not isinstance(tool_name, str) or not tool_name.strip():
+            return self._err(req_id, JSONRPC_INVALID_PARAMS, "tools/call requires a non-empty string 'name'.")
+        raw_args = params.get("arguments")
+        if raw_args is None:
+            args: dict[str, Any] = {}
+        elif isinstance(raw_args, dict):
+            args = raw_args
+        else:
+            return self._err(req_id, JSONRPC_INVALID_PARAMS, "tools/call 'arguments' must be an object.")
+
+        handler = self._handlers.get(tool_name)
+        if handler is None:
+            return self._err(req_id, JSONRPC_INVALID_PARAMS, f"Unknown tool: {tool_name}")
+
+        tool_spec = next((t for t in self._tools if t.get("name") == tool_name), None)
+        if tool_spec is not None:
+            allowed_props = set((tool_spec.get("inputSchema") or {}).get("properties") or ())
+            unknown_keys = sorted(k for k in args if k not in allowed_props)
+            if unknown_keys:
+                return self._ok(
+                    req_id,
+                    {
+                        "content": self._text_content(
+                            f"Error: Unknown argument(s) for {tool_name}: {', '.join(unknown_keys)}"
+                        ),
+                        "isError": True,
+                    },
+                )
+
+        try:
+            content = handler(args)
+            return self._ok(req_id, {"content": content, "isError": False})
+        except HTTPException as exc:
+            return self._ok(
+                req_id,
+                {
+                    "content": self._text_content(f"Error ({exc.status_code}): {exc.detail}"),
+                    "isError": True,
+                },
+            )
+        except (ValueError, TypeError, IndexError, KeyError, FileNotFoundError, OSError, OverflowError) as exc:
+            return self._ok(
+                req_id,
+                {
+                    "content": self._text_content(f"Error: {exc}"),
+                    "isError": True,
+                },
+            )
+        except Exception as exc:  # pragma: no cover - defensive guard for stdio loop stability
+            logger.exception("Unhandled error while executing MCP tool %s", tool_name)
+            return self._ok(
+                req_id,
+                {
+                    "content": self._text_content(f"Internal error executing {tool_name}: {exc}"),
+                    "isError": True,
+                },
+            )
+
+    def run_stdio(
+        self,
+        stdin: TextIO | None = None,
+        stdout: TextIO | None = None,
+    ) -> int:
+        """Run the newline-delimited JSON-RPC 2.0 MCP server loop over stdio."""
+        in_stream = stdin if stdin is not None else sys.stdin
+        out_stream = stdout if stdout is not None else sys.stdout
+        if stdin is None and hasattr(in_stream, "reconfigure"):
+            try:
+                in_stream.reconfigure(encoding="utf-8")
+            except Exception:
+                pass
+        if stdout is None and hasattr(out_stream, "reconfigure"):
+            try:
+                out_stream.reconfigure(encoding="utf-8", errors="strict")
+            except Exception:
+                pass
+
+        while True:
+            raw_line = in_stream.readline(MAX_MCP_MESSAGE_BYTES + 1)
+            if not raw_line:
+                break
+            if len(raw_line) > MAX_MCP_MESSAGE_BYTES and not raw_line.endswith("\n"):
+                while True:
+                    chunk = in_stream.readline(65536)
+                    if not chunk or chunk.endswith("\n"):
+                        break
+                err_resp = self._err(
+                    None,
+                    JSONRPC_INVALID_REQUEST,
+                    f"JSON-RPC line exceeds maximum size ({MAX_MCP_MESSAGE_BYTES} bytes).",
+                )
+                out_stream.write(_json_dumps_compact(err_resp) + "\n")
+                out_stream.flush()
+                continue
+
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                response = self.handle_message(line)
+            except Exception as exc:  # pragma: no cover - defensive guard
+                logger.exception("Fatal error handling JSON-RPC line")
+                response = self._err(None, JSONRPC_INTERNAL_ERROR, f"Internal server error: {exc}")
+            if response is not None:
+                out_stream.write(_json_dumps_compact(response) + "\n")
+                out_stream.flush()
+        return 0
+
+    # ------------------------------------------------------------------
+    # Shared target & overlay resolvers
+    # ------------------------------------------------------------------
+
+    def _resolve_target_blueprint(
+        self,
+        args: dict[str, Any],
+    ) -> tuple[LoadedBlueprint, str | None]:
+        bp_id = _require_optional_str(args, "blueprint_id", non_empty=True)
+        ws_id = _require_optional_str(args, "workspace_id", non_empty=True)
+        if (bp_id is None) == (ws_id is None):
+            raise ValueError("Provide exactly one of blueprint_id or workspace_id.")
+        if ws_id is not None:
+            workspace = self.state.get_workspace(ws_id)
+            if workspace is None:
+                raise HTTPException(status_code=404, detail=f"Editor workspace not found: {ws_id}")
+            return workspace.current_loaded, ws_id
+        assert bp_id is not None
+        loaded = self.state.get_blueprint_strict(bp_id)
+        if loaded is None:
+            raise HTTPException(status_code=404, detail=f"Blueprint not loaded: {bp_id}")
+        return loaded, None
+
+    def _resolve_optional_overlays(
+        self,
+        args: dict[str, Any],
+    ) -> tuple[LoadedDiff | None, LoadedLint | None]:
+        diff_id = _require_optional_str(args, "diff_id", non_empty=True)
+        lint_id = _require_optional_str(args, "lint_id", non_empty=True)
+        loaded_diff: LoadedDiff | None = None
+        loaded_lint: LoadedLint | None = None
+        if diff_id is not None:
+            loaded_diff = self.state.get_diff(diff_id)
+            if loaded_diff is None:
+                raise HTTPException(status_code=404, detail=f"Diff not found: {diff_id}")
+        if lint_id is not None:
+            loaded_lint = self.state.get_lint(lint_id)
+            if loaded_lint is None:
+                raise HTTPException(status_code=404, detail=f"Lint report not found: {lint_id}")
+        return loaded_diff, loaded_lint
+
+    # ------------------------------------------------------------------
+    # Tool implementations (13 tools per docs/tier5-contract.md §5.2)
+    # ------------------------------------------------------------------
+
+    def _tool_list_blueprints(self, args: dict[str, Any]) -> list[dict[str, Any]]:
+        query = _require_str(args.get("query", ""), "query").strip().lower()
+        limit = _require_int(args.get("limit", 50), "limit", min_value=1, max_value=MAX_LIST_BLUEPRINTS_LIMIT)
+        files = discover_blueprint_files(self.state.settings.blueprint_dirs)
+        if query:
+            files = [
+                entry
+                for entry in files
+                if query in entry["name"].lower()
+                or query in entry["folder"].lower()
+                or query in entry["path"].lower()
+            ]
+        total_found = len(files)
+        sliced = files[:limit]
+        return self._text_content(
+            {
+                "blueprint_dirs": [
+                    os.path.realpath(str(p)) if p.exists() else str(p)
+                    for p in self.state.settings.blueprint_dirs
+                ],
+                "total_found": total_found,
+                "returned_count": len(sliced),
+                "truncated": total_found > len(sliced),
+                "files": sliced,
+            }
+        )
+
+    def _tool_load_blueprint(self, args: dict[str, Any]) -> list[dict[str, Any]]:
+        path = _require_str(args.get("path"), "path", non_empty=True)
+        loaded = _load_blueprint_from_path(self.state, path)
+        return self._text_content(strip_scene_instances(loaded.scene))
+
+    def _tool_search_catalog_palette(self, args: dict[str, Any]) -> list[dict[str, Any]]:
+        q = _require_str(args.get("q", ""), "q")
+        category = _require_str(args.get("category", ""), "category")
+        material = _require_str(args.get("material", ""), "material")
+        limit = _require_int(args.get("limit", 50), "limit", min_value=1, max_value=MAX_PALETTE_LIMIT)
+        cat = self.state.get_catalog()
+        items = cat.list_palette_items(query=q, category=category, material=material, limit=limit)
+        cat_map: dict[str, str] = {}
+        for item in cat.items.values():
+            if item.category not in cat_map:
+                cat_map[item.category] = item.category_label
+        categories = [
+            {"name": name, "label": label}
+            for name, label in sorted(cat_map.items(), key=lambda kv: kv[1].lower())
+        ]
+        return self._text_content(
+            {
+                "items": items,
+                "returned_count": len(items),
+                "categories": categories,
+                "refit_materials": cat.refit_materials(),
+            }
+        )
+
+    def _tool_query_region(self, args: dict[str, Any]) -> list[dict[str, Any]]:
+        from .spatial import query_region
+
+        loaded, ws_id = self._resolve_target_blueprint(args)
+        min_pos = _require_int_vec3(args.get("min_pos"), "min_pos")
+        max_pos = _require_int_vec3(args.get("max_pos"), "max_pos")
+        construct_index = _require_optional_int(args, "construct_index", min_value=0)
+        space = _require_str(args.get("space", "world"), "space", non_empty=True)
+        category = _require_str(args.get("category", ""), "category")
+        material = _require_str(args.get("material", ""), "material")
+        role = _require_str(args.get("role", ""), "role")
+        include_decorations = _require_bool(args.get("include_decorations", True), "include_decorations")
+        limit = _require_int(args.get("limit", 500), "limit", min_value=1)
+
+        result = query_region(
+            loaded,
+            min_pos=min_pos,
+            max_pos=max_pos,
+            construct_index=construct_index,
+            space=space,
+            category=category,
+            material=material,
+            role=role,
+            include_decorations=include_decorations,
+            limit=limit,
+        )
+        if ws_id is not None:
+            result = {**result, "workspace_id": ws_id}
+        return self._text_content(result)
+
+    def _tool_query_slice(self, args: dict[str, Any]) -> list[dict[str, Any]]:
+        from .spatial import query_slice
+
+        loaded, ws_id = self._resolve_target_blueprint(args)
+        axis = _require_str(args.get("axis", "y"), "axis", non_empty=True)
+        coord = _require_int(args.get("coord", 0), "coord")
+        construct_index = _require_optional_int(args, "construct_index", min_value=0)
+        min_u = _require_optional_int(args, "min_u")
+        max_u = _require_optional_int(args, "max_u")
+        min_v = _require_optional_int(args, "min_v")
+        max_v = _require_optional_int(args, "max_v")
+        legend_mode = _require_str(args.get("legend_mode", "material"), "legend_mode", non_empty=True)
+        include_decorations = _require_bool(args.get("include_decorations", False), "include_decorations")
+        loaded_diff, loaded_lint = self._resolve_optional_overlays(args)
+
+        result = query_slice(
+            loaded,
+            axis=axis,
+            coord=coord,
+            construct_index=construct_index,
+            min_u=min_u,
+            max_u=max_u,
+            min_v=min_v,
+            max_v=max_v,
+            legend_mode=legend_mode,
+            loaded_diff=loaded_diff,
+            loaded_lint=loaded_lint,
+            include_decorations=include_decorations,
+        )
+        if ws_id is not None:
+            result = {**result, "workspace_id": ws_id}
+        return self._text_content(result)
+
+    def _tool_diff_blueprints(self, args: dict[str, Any]) -> list[dict[str, Any]]:
+        base_path = _require_optional_str(args, "base_path")
+        base_id = _require_optional_str(args, "base_blueprint_id")
+        target_path = _require_optional_str(args, "target_path")
+        target_id = _require_optional_str(args, "target_blueprint_id")
+        align_origin = _require_bool(args.get("align_origin", True), "align_origin")
+
+        cat, gen = self.state.get_catalog_with_generation()
+        base = _resolve_diff_blueprint(
+            self.state,
+            path=base_path,
+            blueprint_id=base_id,
+            label="base",
+        )
+        target = _resolve_diff_blueprint(
+            self.state,
+            path=target_path,
+            blueprint_id=target_id,
+            label="target",
+        )
+        loaded_diff = diff_blueprints(base, target, cat, align_origin=align_origin)
+        self.state.cache_diff(loaded_diff, generation=gen)
+        return self._text_content(strip_diff_instances(loaded_diff.scene))
+
+    def _tool_lint_blueprint(self, args: dict[str, Any]) -> list[dict[str, Any]]:
+        path = _require_optional_str(args, "path")
+        bp_id = _require_optional_str(args, "blueprint_id")
+        has_path = path is not None
+        has_id = bp_id is not None
+        if has_path == has_id:
+            raise ValueError("Provide exactly one of path or blueprint_id.")
+
+        options = _parse_lint_options(args)
+        if has_path:
+            assert path is not None
+            loaded = _load_blueprint_from_path(self.state, path)
+        else:
+            assert bp_id is not None
+            if not bp_id.strip():
+                raise ValueError("blueprint_id must not be empty.")
+            loaded = self.state.get_blueprint(bp_id)
+            if loaded is None:
+                raise HTTPException(status_code=404, detail=f"Blueprint not loaded: {bp_id}")
+
+        cat, gen = self.state.get_catalog_with_generation()
+        loaded_lint = lint_blueprint(loaded, cat, options)
+        self.state.cache_lint(loaded_lint, generation=gen)
+        return self._text_content(strip_lint_instances(loaded_lint.scene))
+
+    def _tool_render_slice_png(self, args: dict[str, Any]) -> list[dict[str, Any]]:
+        from .renderer import render_slice_png
+
+        loaded, ws_id = self._resolve_target_blueprint(args)
+        axis = _require_str(args.get("axis", "y"), "axis", non_empty=True).strip().lower()
+        coord = _require_int(args.get("coord", 0), "coord")
+        overlay = _require_str(args.get("overlay", "paint"), "overlay", non_empty=True).strip().lower()
+        construct_index = _require_optional_int(args, "construct_index", min_value=0)
+        width = _require_int(args.get("width", 960), "width", min_value=MIN_IMAGE_DIM, max_value=MAX_IMAGE_DIM)
+        height = _require_int(args.get("height", 720), "height", min_value=MIN_IMAGE_DIM, max_value=MAX_IMAGE_DIM)
+        show_grid = _require_bool(args.get("show_grid", True), "show_grid")
+        show_legend = _require_bool(args.get("show_legend", True), "show_legend")
+        include_decorations = _require_bool(args.get("include_decorations", True), "include_decorations")
+        loaded_diff, loaded_lint = self._resolve_optional_overlays(args)
+
+        png_bytes = render_slice_png(
+            loaded,
+            axis=axis,
+            coord=coord,
+            overlay=overlay,
+            loaded_diff=loaded_diff,
+            loaded_lint=loaded_lint,
+            construct_index=construct_index,
+            width=width,
+            height=height,
+            show_grid=show_grid,
+            show_legend=show_legend,
+            include_decorations=include_decorations,
+        )
+        metadata: dict[str, Any] = {
+            "blueprint_id": loaded.blueprint_id,
+            "name": loaded.scene.get("name"),
+            "axis": axis,
+            "coord": coord,
+            "overlay": overlay,
+            "construct_index": construct_index,
+            "width": width,
+            "height": height,
+            "size_bytes": len(png_bytes),
+        }
+        if ws_id is not None:
+            metadata["workspace_id"] = ws_id
+        return [
+            {
+                "type": "image",
+                "data": base64.b64encode(png_bytes).decode("ascii"),
+                "mimeType": "image/png",
+            },
+            {
+                "type": "text",
+                "text": _json_dumps_compact(metadata),
+            },
+        ]
+
+    def _tool_render_views_png(self, args: dict[str, Any]) -> list[dict[str, Any]]:
+        from .renderer import render_views_png
+
+        loaded, ws_id = self._resolve_target_blueprint(args)
+        views = _require_str(args.get("views", "4view"), "views", non_empty=True).strip().lower()
+        overlay = _require_str(args.get("overlay", "paint"), "overlay", non_empty=True).strip().lower()
+        construct_index = _require_optional_int(args, "construct_index", min_value=0)
+        width = _require_int(args.get("width", 1280), "width", min_value=MIN_IMAGE_DIM, max_value=MAX_IMAGE_DIM)
+        height = _require_int(args.get("height", 960), "height", min_value=MIN_IMAGE_DIM, max_value=MAX_IMAGE_DIM)
+        show_legend = _require_bool(args.get("show_legend", True), "show_legend")
+        include_decorations = _require_bool(args.get("include_decorations", True), "include_decorations")
+        loaded_diff, loaded_lint = self._resolve_optional_overlays(args)
+
+        png_bytes = render_views_png(
+            loaded,
+            views=views,
+            overlay=overlay,
+            loaded_diff=loaded_diff,
+            loaded_lint=loaded_lint,
+            construct_index=construct_index,
+            width=width,
+            height=height,
+            show_legend=show_legend,
+            include_decorations=include_decorations,
+        )
+        metadata: dict[str, Any] = {
+            "blueprint_id": loaded.blueprint_id,
+            "name": loaded.scene.get("name"),
+            "views": views,
+            "overlay": overlay,
+            "construct_index": construct_index,
+            "width": width,
+            "height": height,
+            "size_bytes": len(png_bytes),
+        }
+        if ws_id is not None:
+            metadata["workspace_id"] = ws_id
+        return [
+            {
+                "type": "image",
+                "data": base64.b64encode(png_bytes).decode("ascii"),
+                "mimeType": "image/png",
+            },
+            {
+                "type": "text",
+                "text": _json_dumps_compact(metadata),
+            },
+        ]
+
+    def _tool_open_workspace(self, args: dict[str, Any]) -> list[dict[str, Any]]:
+        path = _require_optional_str(args, "path")
+        bp_id = _require_optional_str(args, "blueprint_id")
+        blank = _require_bool(args.get("blank", False), "blank")
+        name = _require_optional_str(args, "name")
+
+        has_path = path is not None
+        has_id = bp_id is not None
+        if sum((has_path, has_id, blank)) != 1:
+            raise ValueError("Provide exactly one of path, blueprint_id, or blank=true.")
+
+        cat, gen = self.state.get_catalog_with_generation()
+        if blank:
+            workspace = BlueprintWorkspace.create_blank(
+                cat,
+                name=name if name is not None else "New Blueprint",
+            )
+        elif has_path:
+            assert path is not None
+            loaded = _load_blueprint_from_path(self.state, path)
+            workspace = BlueprintWorkspace.from_loaded(loaded, cat, name=name)
+        else:
+            assert bp_id is not None
+            if not bp_id.strip():
+                raise ValueError("blueprint_id must not be empty.")
+            loaded = self.state.get_blueprint(bp_id)
+            if loaded is None:
+                raise HTTPException(status_code=404, detail=f"Blueprint not loaded: {bp_id}")
+            workspace = BlueprintWorkspace.from_loaded(loaded, cat, name=name)
+
+        if not self.state.cache_workspace(workspace, generation=gen):
+            raise HTTPException(
+                status_code=409,
+                detail="Catalog was rebuilt while opening workspace; please retry.",
+            )
+        resp = workspace.to_response(include_instances=False)
+        return self._text_content(_compact_workspace_payload(resp))
+
+    def _tool_apply_cad_ops(self, args: dict[str, Any]) -> list[dict[str, Any]]:
+        ws_id = _require_str(args.get("workspace_id"), "workspace_id", non_empty=True)
+        has_op = "op" in args and args["op"] is not None
+        has_ops = "ops" in args and args["ops"] is not None
+        if has_op == has_ops:
+            raise ValueError("Provide exactly one of 'op' or 'ops'.")
+
+        if has_op:
+            single_op = args["op"]
+            if not isinstance(single_op, dict):
+                raise ValueError("'op' must be a JSON object.")
+            op_list: list[dict[str, Any]] = [single_op]
+        else:
+            raw_ops = args["ops"]
+            if not isinstance(raw_ops, list):
+                raise ValueError("'ops' must be a list of operation objects.")
+            if len(raw_ops) == 0:
+                raise ValueError("'ops' must contain at least 1 operation.")
+            if len(raw_ops) > MAX_BATCH_OPS:
+                raise ValueError(
+                    f"'ops' exceeds maximum batch size of {MAX_BATCH_OPS} operations per call (got {len(raw_ops)})."
+                )
+            for idx, item in enumerate(raw_ops):
+                if not isinstance(item, dict):
+                    raise ValueError(f"ops[{idx}] must be a JSON object.")
+            op_list = raw_ops
+
+        workspace = self.state.get_workspace(ws_id)
+        if workspace is None:
+            raise HTTPException(status_code=404, detail=f"Editor workspace not found: {ws_id}")
+
+        results: list[dict[str, Any]] = []
+        for idx, op_dict in enumerate(op_list):
+            try:
+                last_op = workspace.apply_operation(op_dict)
+            except (ValueError, IndexError, TypeError) as exc:
+                if len(op_list) == 1:
+                    raise
+                raise ValueError(
+                    f"Operation {idx} ({op_dict.get('type')!r}) failed after {idx} applied op(s): {exc}"
+                ) from exc
+            results.append(last_op)
+
+        resp = workspace.to_response(include_instances=False, last_op=results[-1])
+        return self._text_content(
+            _compact_workspace_payload(
+                resp,
+                extra={
+                    "applied_count": len(results),
+                    "results": results,
+                },
+            )
+        )
+
+    def _tool_undo_redo_workspace(self, args: dict[str, Any]) -> list[dict[str, Any]]:
+        ws_id = _require_str(args.get("workspace_id"), "workspace_id", non_empty=True)
+        action = _require_str(args.get("action"), "action", non_empty=True)
+        if action not in ("undo", "redo"):
+            raise ValueError("action must be 'undo' or 'redo'.")
+        steps = _require_int(args.get("steps", 1), "steps", min_value=1, max_value=MAX_UNDO_REDO_STEPS)
+
+        workspace = self.state.get_workspace(ws_id)
+        if workspace is None:
+            raise HTTPException(status_code=404, detail=f"Editor workspace not found: {ws_id}")
+
+        results: list[dict[str, Any]] = []
+        steps_applied = 0
+        noop_label = "Nothing to undo" if action == "undo" else "Nothing to redo"
+        for step_idx in range(steps):
+            op_res = workspace.undo() if action == "undo" else workspace.redo()
+            if op_res.get("label") == noop_label:
+                if step_idx == 0:
+                    results.append(op_res)
+                break
+            results.append(op_res)
+            steps_applied += 1
+
+        resp = workspace.to_response(include_instances=False, last_op=results[-1])
+        return self._text_content(
+            _compact_workspace_payload(
+                resp,
+                extra={
+                    "action": action,
+                    "steps_requested": steps,
+                    "steps_applied": steps_applied,
+                    "results": results,
+                },
+            )
+        )
+
+    def _tool_export_blueprint(self, args: dict[str, Any]) -> list[dict[str, Any]]:
+        ws_id = _require_str(args.get("workspace_id"), "workspace_id", non_empty=True)
+        mode = _require_str(args.get("mode"), "mode", non_empty=True)
+        if mode not in ("save_copy", "diff", "lint"):
+            raise ValueError("mode must be one of 'save_copy', 'diff', or 'lint'.")
+
+        workspace, gen = self.state.get_workspace_with_generation(ws_id)
+        if workspace is None:
+            raise HTTPException(status_code=404, detail=f"Editor workspace not found: {ws_id}")
+
+        if mode == "save_copy":
+            filename = _require_str(args.get("filename"), "filename", non_empty=True)
+            raw_target_dir = _require_optional_str(args, "target_dir")
+            saved = _write_save_copy(self.state, workspace, filename, raw_target_dir)
+            return self._text_content({"mode": "save_copy", **saved})
+
+        if mode == "diff":
+            align_origin = _require_bool(args.get("align_origin", False), "align_origin")
+            loaded_diff = workspace.diff_against_original(align_origin=align_origin)
+            self.state.cache_diff(loaded_diff, generation=gen)
+            return self._text_content({"mode": "diff", **strip_diff_instances(loaded_diff.scene)})
+
+        # mode == "lint"
+        options = _parse_lint_options(args)
+        loaded_lint = workspace.lint_current(options)
+        self.state.cache_lint(loaded_lint, generation=gen)
+        return self._text_content({"mode": "lint", **strip_lint_instances(loaded_lint.scene)})
+
+
+def main() -> None:
+    """CLI entrypoint for ``ftd-cad-mcp`` and ``python -m ftd_cad.mcp_server``."""
+    logging.basicConfig(
+        level=logging.INFO,
+        stream=sys.stderr,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+    server = FtdCadMcpServer(Settings.from_env())
+    raise SystemExit(server.run_stdio())
+
+
+if __name__ == "__main__":
+    main()
