@@ -5,9 +5,48 @@ import { VoxelRayIndex } from "./voxel_dda.js";
 const BLOCK_INSET_SCALE = 0.985;
 const CLICK_DRAG_THRESHOLD_PX = 5;
 const MAX_RELATED_HIGHLIGHTS = 512;
+const MAX_STROKE_BLOCKS = 512;
 const CAMERA_FOCUS_DURATION_MS = 260;
+const FPS_PITCH_LIMIT = Math.PI * 0.494;
 const SLICE_EPS = 1e-3;
 const AXIS_INDEX = { x: 0, y: 1, z: 2 };
+const WORLD_UP = new THREE.Vector3(0, 1, 0);
+const TMP_FWD = new THREE.Vector3();
+const TMP_RIGHT = new THREE.Vector3();
+const TMP_UP = new THREE.Vector3();
+const TMP_MOVE = new THREE.Vector3();
+
+function buttonToOrbitKey(button) {
+  if (button === 0) return "LEFT";
+  if (button === 1) return "MIDDLE";
+  if (button === 2) return "RIGHT";
+  return null;
+}
+
+function stepVoxels3D(from, to, maxSteps = 128) {
+  const x0 = Math.round(from[0]);
+  const y0 = Math.round(from[1]);
+  const z0 = Math.round(from[2]);
+  const x1 = Math.round(to[0]);
+  const y1 = Math.round(to[1]);
+  const z1 = Math.round(to[2]);
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const dz = z1 - z0;
+  const steps = Math.max(Math.abs(dx), Math.abs(dy), Math.abs(dz));
+  if (steps === 0) return [[x1, y1, z1]];
+  if (steps > maxSteps) return [];
+  const out = [];
+  for (let i = 1; i <= steps; i += 1) {
+    const t = i / steps;
+    out.push([
+      Math.round(x0 + dx * t),
+      Math.round(y0 + dy * t),
+      Math.round(z0 + dz * t),
+    ]);
+  }
+  return out;
+}
 
 // Precomputed 256-entry exact sRGB-to-Linear LUT (eliminates per-block pow() calls)
 const SRGB_TO_LINEAR_LUT = new Float32Array(256);
@@ -384,6 +423,7 @@ function isValidMeshData(data) {
 export class Viewport {
   constructor(container, callbacks = {}) {
     this.container = container;
+    this.controlsManager = callbacks.controlsManager || null;
     this.onSelectBlock =
       typeof callbacks.onSelectBlock === "function"
         ? callbacks.onSelectBlock
@@ -391,6 +431,14 @@ export class Viewport {
     this.onEditClick =
       typeof callbacks.onEditClick === "function"
         ? callbacks.onEditClick
+        : () => {};
+    this.onEditStroke =
+      typeof callbacks.onEditStroke === "function"
+        ? callbacks.onEditStroke
+        : () => {};
+    this.onCameraLookModeChange =
+      typeof callbacks.onCameraLookModeChange === "function"
+        ? callbacks.onCameraLookModeChange
         : () => {};
 
     this.scene = new THREE.Scene();
@@ -411,6 +459,7 @@ export class Viewport {
     this.renderer.domElement.style.display = "block";
     this.renderer.domElement.style.width = "100%";
     this.renderer.domElement.style.height = "100%";
+    this.renderer.domElement.tabIndex = -1;
     this.container.appendChild(this.renderer.domElement);
 
     this.perspCamera = new THREE.PerspectiveCamera(45, aspect, 0.1, 10000);
@@ -428,8 +477,15 @@ export class Viewport {
 
     this.activeCamera = this.perspCamera;
     this.cameraMode = "perspective"; // "perspective" | "ortho2d"
+    this.cameraLookMode = "orbit"; // "orbit" | "fps"
     this.activeOrthoAxis = null;
     this.savedPerspState = null;
+
+    this._fpsEuler = new THREE.Euler(0, 0, 0, "YXZ");
+    this._fpsPivotDistance = 24;
+    this._fpsDrag = null;
+    this._pressedFlyCodes = new Set();
+    this._lastFlyTime = null;
 
     this.perspControls = new OrbitControls(this.perspCamera, this.renderer.domElement);
     this.perspControls.enableDamping = true;
@@ -451,6 +507,7 @@ export class Viewport {
     this.orthoControls = null;
     this.controls = this.perspControls;
     this._cameraAnim = null;
+    this.syncControlScheme();
 
     this._setupLights();
     this._setupSelectionHighlight();
@@ -577,6 +634,8 @@ export class Viewport {
     this.editGhostPrimaryEdgeMat = null;
     this.mirrorPlaneGroup = null;
     this.boxSelectionGroup = null;
+    this.editStrokeGroup = null;
+    this._editStroke = null;
     this._lastHoverVoxel = null;
     this._hoverRafId = null;
     this._pendingHoverEvent = null;
@@ -592,15 +651,45 @@ export class Viewport {
     this._onPointerCancel = this._handlePointerCancel.bind(this);
     this._onPointerMove = this._handlePointerMove.bind(this);
     this._onPointerLeave = this._handlePointerLeave.bind(this);
+    this._onWheel = this._handleWheel.bind(this);
+    this._onContextMenu = (event) => {
+      event.preventDefault();
+    };
+    this._onMouseDownPreventMiddleScroll = (event) => {
+      if (event.button === 1) {
+        event.preventDefault();
+      }
+    };
     this._onWindowBlur = () => {
       this._activePointers.clear();
       this._pointerDown = null;
+      this._fpsDrag = null;
+      this.clearFlyKeys();
+      this.cancelEditStroke();
     };
-    this.renderer.domElement.addEventListener("pointerdown", this._onPointerDown);
+    this._onVisibilityChange = () => {
+      if (document.hidden) {
+        this._onWindowBlur();
+      }
+    };
+    this.renderer.domElement.addEventListener(
+      "pointerdown",
+      this._onPointerDown,
+      { capture: true }
+    );
+    this.renderer.domElement.addEventListener(
+      "mousedown",
+      this._onMouseDownPreventMiddleScroll
+    );
+    this.renderer.domElement.addEventListener("contextmenu", this._onContextMenu);
+    this.renderer.domElement.addEventListener("wheel", this._onWheel, {
+      passive: false,
+    });
     window.addEventListener("pointerup", this._onPointerUp);
     window.addEventListener("pointercancel", this._onPointerCancel);
+    window.addEventListener("pointermove", this._onPointerMove);
     window.addEventListener("blur", this._onWindowBlur);
-    this.renderer.domElement.addEventListener("pointermove", this._onPointerMove);
+    document.addEventListener("visibilitychange", this._onVisibilityChange);
     this.renderer.domElement.addEventListener("pointerleave", this._onPointerLeave);
 
     // ResizeObserver for crisp aspect ratio on sidebar/window resize
@@ -661,28 +750,36 @@ export class Viewport {
 
     this._inAnimate = true;
     let controlsChanged = false;
+    let flyActive = false;
     try {
+      const now = performance.now();
+      flyActive = this._stepFlyCamera(now);
+
       let animActive = false;
       if (this._cameraAnim && this.cameraMode === "perspective") {
         animActive = true;
         const anim = this._cameraAnim;
-        const elapsed = performance.now() - anim.startTime;
+        const elapsed = now - anim.startTime;
         const t = Math.min(1, Math.max(0, elapsed / anim.durationMs));
         const ease = 1 - (1 - t) * (1 - t) * (1 - t);
         this.perspCamera.position.lerpVectors(anim.fromPos, anim.toPos, ease);
         this.perspControls.target.lerpVectors(anim.fromTarget, anim.toTarget, ease);
+        if (this.cameraLookMode === "fps") {
+          this.perspCamera.lookAt(this.perspControls.target);
+          this._syncFpsEulerFromCamera();
+        }
         if (t >= 1) {
           this._cameraAnim = null;
         }
       }
 
-      const activeControls =
-        this.cameraMode === "ortho2d" && this.orthoControls
-          ? this.orthoControls
-          : this.perspControls;
-      controlsChanged = Boolean(activeControls.update());
+      if (this.cameraMode === "ortho2d" && this.orthoControls) {
+        controlsChanged = Boolean(this.orthoControls.update());
+      } else if (this.cameraLookMode !== "fps") {
+        controlsChanged = Boolean(this.perspControls.update());
+      }
 
-      if (this._needsRender || controlsChanged || animActive) {
+      if (this._needsRender || controlsChanged || animActive || flyActive) {
         this._needsRender = false;
         this.renderer.render(this.scene, this.activeCamera);
       }
@@ -693,7 +790,10 @@ export class Viewport {
     if (
       !this._disposed &&
       this._rafId === null &&
-      (this._needsRender || controlsChanged || this._cameraAnim !== null)
+      (this._needsRender ||
+        controlsChanged ||
+        this._cameraAnim !== null ||
+        flyActive)
     ) {
       this._rafId = requestAnimationFrame(this._animate);
     }
@@ -1223,10 +1323,27 @@ export class Viewport {
     }
   }
 
+  _disposeEditStrokeGizmo() {
+    if (this.editStrokeGroup) {
+      this.scene.remove(this.editStrokeGroup);
+      disposeObject3D(this.editStrokeGroup, this._sharedMaterials, this._sharedGeometries);
+      this.editStrokeGroup = null;
+      this.requestRender();
+    }
+  }
+
+  cancelEditStroke() {
+    const hadStroke = Boolean(this._editStroke);
+    this._editStroke = null;
+    this._disposeEditStrokeGizmo();
+    return hadStroke;
+  }
+
   _disposeEditGizmos() {
     this._disposeEditGhostGroup();
     this._disposeMirrorPlaneGizmo();
     this._disposeBoxSelectionGizmo();
+    this.cancelEditStroke();
   }
 
   _ensureEditGhostGroup() {
@@ -1666,6 +1783,12 @@ export class Viewport {
       this._computeConstructTransforms(config.constructs);
     }
 
+    const prevTool = this.editConfig.tool;
+    const prevConstruct = this.editConfig.activeConstructIndex;
+    const prevBlockGuid = this.editConfig.selectedBlock?.guid || null;
+    const prevRotation = this.editConfig.rotationIndex;
+    const prevMirror = this.editConfig.mirror;
+
     this.editConfig = {
       active: nextActive,
       tool: typeof config?.tool === "string" ? config.tool : "place",
@@ -1698,6 +1821,23 @@ export class Viewport {
       this._disposeEditGizmos();
       this.requestRender();
       return;
+    }
+
+    const nextBlockGuid = this.editConfig.selectedBlock?.guid || null;
+    if (
+      prevTool !== this.editConfig.tool ||
+      prevConstruct !== this.editConfig.activeConstructIndex ||
+      prevBlockGuid !== nextBlockGuid ||
+      prevRotation !== this.editConfig.rotationIndex
+    ) {
+      this.cancelEditStroke();
+    } else if (
+      this._editStroke &&
+      (prevMirror?.enabled !== this.editConfig.mirror.enabled ||
+        prevMirror?.axis !== this.editConfig.mirror.axis ||
+        prevMirror?.plane !== this.editConfig.mirror.plane)
+    ) {
+      this._updateEditStrokePreview();
     }
 
     this._syncEditStaticGizmos();
@@ -4239,8 +4379,8 @@ export class Viewport {
     ctrl.enableDamping = false;
     ctrl.screenSpacePanning = true;
     ctrl.mouseButtons = {
-      LEFT: THREE.MOUSE.PAN,
-      MIDDLE: THREE.MOUSE.DOLLY,
+      LEFT: null,
+      MIDDLE: THREE.MOUSE.PAN,
       RIGHT: THREE.MOUSE.PAN,
     };
     ctrl.touches = {
@@ -4252,7 +4392,300 @@ export class Viewport {
     }
     ctrl.addEventListener("change", this._onControlsChange);
     this.orthoControls = ctrl;
+    this.syncControlScheme();
     return ctrl;
+  }
+
+  syncControlScheme() {
+    const cm = this.controlsManager;
+    const orbitSens = cm ? Number(cm.getSetting("orbitSensitivity")) || 1 : 1;
+    const panSens = cm ? Number(cm.getSetting("panSensitivity")) || 1 : 1;
+    const zoomSens = cm ? Number(cm.getSetting("zoomSensitivity")) || 1 : 1;
+
+    if (this.perspControls) {
+      this.perspControls.rotateSpeed = orbitSens;
+      this.perspControls.panSpeed = panSens;
+      this.perspControls.zoomSpeed = zoomSens;
+      this._applyBaselineOrbitButtons(this.perspControls, false);
+    }
+    if (this.orthoControls) {
+      this.orthoControls.panSpeed = panSens;
+      this.orthoControls.zoomSpeed = zoomSens;
+      this._applyBaselineOrbitButtons(this.orthoControls, true);
+    }
+  }
+
+  _applyBaselineOrbitButtons(ctrl, isOrtho) {
+    if (!ctrl) return;
+    const cm = this.controlsManager;
+    if (!cm) {
+      ctrl.mouseButtons = isOrtho
+        ? { LEFT: THREE.MOUSE.PAN, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.PAN }
+        : { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.PAN };
+      return;
+    }
+    const buttons = { LEFT: null, MIDDLE: null, RIGHT: null };
+    for (let btn = 0; btn <= 2; btn += 1) {
+      const key = buttonToOrbitKey(btn);
+      const fakeEv = { button: btn, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false };
+      const act = cm.matchMouseDrag(fakeEv);
+      if (act === "camera.orbit") {
+        buttons[key] = isOrtho ? THREE.MOUSE.PAN : THREE.MOUSE.ROTATE;
+      } else if (act === "camera.pan") {
+        buttons[key] = THREE.MOUSE.PAN;
+      }
+    }
+    ctrl.mouseButtons = buttons;
+  }
+
+  _routeOrbitControlsForPointerDown(event) {
+    const isOrtho = this.cameraMode === "ortho2d";
+    const ctrl = isOrtho ? this.orthoControls : this.perspControls;
+    if (!ctrl) return null;
+    const key = buttonToOrbitKey(event.button);
+    if (!key) return null;
+
+    if (!this.controlsManager) {
+      return event.button === 0 ? "camera.orbit" : event.button === 2 ? "camera.pan" : null;
+    }
+
+    const dragAction = this.controlsManager.matchMouseDrag(event);
+    const hasOrbitFlipMod = Boolean(event.ctrlKey || event.metaKey || event.shiftKey);
+
+    if (dragAction === "camera.orbit") {
+      if (isOrtho) {
+        // In 2D ortho, orbit drag acts as pan; compensate for OrbitControls flip when Shift/Ctrl/Meta is held
+        ctrl.mouseButtons[key] = hasOrbitFlipMod ? THREE.MOUSE.ROTATE : THREE.MOUSE.PAN;
+      } else {
+        ctrl.mouseButtons[key] = hasOrbitFlipMod ? THREE.MOUSE.PAN : THREE.MOUSE.ROTATE;
+      }
+    } else if (dragAction === "camera.pan") {
+      ctrl.mouseButtons[key] = hasOrbitFlipMod ? THREE.MOUSE.ROTATE : THREE.MOUSE.PAN;
+    } else {
+      ctrl.mouseButtons[key] = null;
+    }
+    return dragAction;
+  }
+
+  _syncFpsEulerFromCamera() {
+    this._fpsEuler.setFromQuaternion(this.perspCamera.quaternion, "YXZ");
+    this._fpsEuler.x = Math.max(
+      -FPS_PITCH_LIMIT,
+      Math.min(FPS_PITCH_LIMIT, this._fpsEuler.x)
+    );
+    this._fpsEuler.z = 0;
+    this.perspCamera.quaternion.setFromEuler(this._fpsEuler);
+  }
+
+  getCameraLookMode() {
+    return this.cameraLookMode;
+  }
+
+  setCameraLookMode(mode) {
+    const next = mode === "fps" ? "fps" : "orbit";
+    if (this.cameraLookMode === next) return this.cameraLookMode;
+    this._cameraAnim = null;
+    this._fpsDrag = null;
+
+    if (next === "fps") {
+      // Drain any residual OrbitControls damping inertia before disabling it
+      const prevDamping = this.perspControls.enableDamping;
+      this.perspControls.enableDamping = false;
+      this.perspControls.update();
+      this.perspControls.enableDamping = prevDamping;
+
+      const dist = this.perspCamera.position.distanceTo(this.perspControls.target);
+      if (Number.isFinite(dist) && dist > 1) {
+        this._fpsPivotDistance = Math.max(4, Math.min(250, dist));
+      }
+      this.cameraLookMode = "fps";
+      this._syncFpsEulerFromCamera();
+      this.perspControls.enabled = false;
+    } else {
+      this.cameraLookMode = "orbit";
+      // Re-anchor OrbitControls target seamlessly along current look direction
+      this.perspCamera.getWorldDirection(TMP_FWD).normalize();
+      let anchorDist = this._fpsPivotDistance;
+      if (this.aliveFlags && this.visibleFlags && this.totalCount > 0) {
+        const hit = this.voxelIndex.raycast(this.perspCamera.position, TMP_FWD, {
+          visibleFlags: this.visibleFlags,
+          ghostFlags: null,
+          hiddenConstructs: this._lastHiddenConstructs,
+        });
+        if (hit && Number.isFinite(hit.distance) && hit.distance >= 2 && hit.distance <= 350) {
+          anchorDist = hit.distance;
+        } else if (this.boundsMin && this.boundsMax) {
+          const { center } = this._getThreeBounds();
+          const distToCenter = this.perspCamera.position.distanceTo(center);
+          if (Number.isFinite(distToCenter) && distToCenter >= 2) {
+            anchorDist = Math.max(4, Math.min(250, distToCenter));
+          }
+        }
+      }
+      this.perspControls.target
+        .copy(this.perspCamera.position)
+        .addScaledVector(TMP_FWD, anchorDist);
+      if (this.savedPerspState) {
+        this.savedPerspState.target.copy(this.perspControls.target);
+      }
+      if (this.cameraMode === "perspective") {
+        this.perspControls.enabled = true;
+        const prevDamping = this.perspControls.enableDamping;
+        this.perspControls.enableDamping = false;
+        this.perspControls.update();
+        this.perspControls.enableDamping = prevDamping;
+      }
+    }
+
+    this.onCameraLookModeChange(this.cameraLookMode);
+    this.requestRender();
+    return this.cameraLookMode;
+  }
+
+  toggleCameraLookMode() {
+    return this.setCameraLookMode(this.cameraLookMode === "fps" ? "orbit" : "fps");
+  }
+
+  handleFlyKeyDown(code) {
+    if (!code) return false;
+    const cm = this.controlsManager;
+    if (cm && !cm.isFlyKeyCode(code)) return false;
+    this._pressedFlyCodes.add(code);
+    if (this._hasActiveFlyMovement()) {
+      this._cameraAnim = null;
+      this.requestRender();
+      return true;
+    }
+    return false;
+  }
+
+  handleFlyKeyUp(code) {
+    if (!code) return;
+    this._pressedFlyCodes.delete(code);
+    if (!this._hasActiveFlyMovement()) {
+      this._lastFlyTime = null;
+    } else {
+      this.requestRender();
+    }
+  }
+
+  clearFlyKeys() {
+    this._pressedFlyCodes.clear();
+    this._lastFlyTime = null;
+  }
+
+  _hasActiveFlyMovement() {
+    const codes = this._pressedFlyCodes;
+    if (codes.size === 0) return false;
+    const cm = this.controlsManager;
+    if (!cm) return false;
+    return (
+      cm.matchesHoldAction("camera.fly_forward", codes) ||
+      cm.matchesHoldAction("camera.fly_backward", codes) ||
+      cm.matchesHoldAction("camera.fly_left", codes) ||
+      cm.matchesHoldAction("camera.fly_right", codes) ||
+      cm.matchesHoldAction("camera.fly_up", codes) ||
+      cm.matchesHoldAction("camera.fly_down", codes)
+    );
+  }
+
+  _stepFlyCamera(now) {
+    const cm = this.controlsManager;
+    if (!cm || !this._hasActiveFlyMovement()) {
+      this._lastFlyTime = null;
+      return false;
+    }
+
+    const codes = this._pressedFlyCodes;
+    const dt =
+      this._lastFlyTime !== null
+        ? Math.min(0.1, Math.max(0.001, (now - this._lastFlyTime) / 1000))
+        : 1 / 60;
+    this._lastFlyTime = now;
+
+    const fwdAxis =
+      (cm.matchesHoldAction("camera.fly_forward", codes) ? 1 : 0) -
+      (cm.matchesHoldAction("camera.fly_backward", codes) ? 1 : 0);
+    const rightAxis =
+      (cm.matchesHoldAction("camera.fly_right", codes) ? 1 : 0) -
+      (cm.matchesHoldAction("camera.fly_left", codes) ? 1 : 0);
+    const upAxis =
+      (cm.matchesHoldAction("camera.fly_up", codes) ? 1 : 0) -
+      (cm.matchesHoldAction("camera.fly_down", codes) ? 1 : 0);
+
+    if (fwdAxis === 0 && rightAxis === 0 && upAxis === 0) {
+      this._lastFlyTime = null;
+      return false;
+    }
+
+    let speed = Number(cm.getSetting("flySpeed")) || 24;
+    if (cm.matchesHoldAction("camera.fly_fast", codes)) {
+      speed *= Number(cm.getSetting("flyFastMultiplier")) || 3.0;
+    } else if (cm.matchesHoldAction("camera.fly_slow", codes)) {
+      speed *= Number(cm.getSetting("flySlowMultiplier")) || 0.25;
+    }
+
+    TMP_MOVE.set(0, 0, 0);
+
+    if (this.cameraMode === "ortho2d" && this.orthoControls) {
+      this.orthoCamera.getWorldDirection(TMP_FWD).normalize();
+      TMP_UP.copy(this.orthoCamera.up).normalize();
+      TMP_RIGHT.crossVectors(TMP_FWD, TMP_UP).normalize();
+      TMP_UP.crossVectors(TMP_RIGHT, TMP_FWD).normalize();
+      if (fwdAxis !== 0) TMP_MOVE.addScaledVector(TMP_UP, fwdAxis);
+      if (rightAxis !== 0) TMP_MOVE.addScaledVector(TMP_RIGHT, rightAxis);
+      if (TMP_MOVE.lengthSq() > 1e-8) {
+        const orthoScale = Math.max(
+          0.25,
+          (this.orthoHalfHeight / Math.max(this.orthoCamera.zoom, 1e-3)) / 30
+        );
+        TMP_MOVE.normalize().multiplyScalar(speed * orthoScale * dt);
+        this.orthoCamera.position.add(TMP_MOVE);
+        this.orthoControls.target.add(TMP_MOVE);
+        this.orthoControls.update();
+        return true;
+      }
+      this._lastFlyTime = null;
+      return false;
+    }
+
+    this.perspCamera.getWorldDirection(TMP_FWD).normalize();
+    TMP_RIGHT.crossVectors(TMP_FWD, WORLD_UP);
+    if (TMP_RIGHT.lengthSq() < 1e-6) {
+      TMP_RIGHT.set(1, 0, 0).applyQuaternion(this.perspCamera.quaternion);
+    }
+    TMP_RIGHT.normalize();
+
+    if (fwdAxis !== 0) TMP_MOVE.addScaledVector(TMP_FWD, fwdAxis);
+    if (rightAxis !== 0) TMP_MOVE.addScaledVector(TMP_RIGHT, rightAxis);
+    if (upAxis !== 0) TMP_MOVE.addScaledVector(WORLD_UP, upAxis);
+
+    if (TMP_MOVE.lengthSq() > 1e-8) {
+      TMP_MOVE.normalize().multiplyScalar(speed * dt);
+      this.perspCamera.position.add(TMP_MOVE);
+      if (this.cameraLookMode !== "fps") {
+        this.perspControls.target.add(TMP_MOVE);
+      }
+    }
+    return true;
+  }
+
+  _handleWheel(event) {
+    if (this.cameraMode !== "perspective" || this.cameraLookMode !== "fps") {
+      return;
+    }
+    event.preventDefault();
+    if (!Number.isFinite(event.deltaY) || event.deltaY === 0) return;
+    this._cameraAnim = null;
+    const cm = this.controlsManager;
+    const zoomSens = cm ? Number(cm.getSetting("zoomSensitivity")) || 1 : 1;
+    const flySpeed = cm ? Number(cm.getSetting("flySpeed")) || 24 : 24;
+    const deltaSign = Math.sign(event.deltaY);
+    if (deltaSign === 0) return;
+    const step = -deltaSign * Math.max(1.2, flySpeed * 0.16) * zoomSens;
+    this.perspCamera.getWorldDirection(TMP_FWD).normalize();
+    this.perspCamera.position.addScaledVector(TMP_FWD, step);
+    this.requestRender();
   }
 
   setSliceState(sliceState) {
@@ -4268,10 +4701,13 @@ export class Viewport {
       const enteringOrtho = this.cameraMode !== "ortho2d";
       const axisChanged = this.activeOrthoAxis !== axis;
       this._cameraAnim = null;
+      this._fpsDrag = null;
+      this.cancelEditStroke();
 
       if (enteringOrtho) {
         this.savedPerspState = {
           position: this.perspCamera.position.clone(),
+          quaternion: this.perspCamera.quaternion.clone(),
           target: this.perspControls.target.clone(),
         };
         this.perspControls.enabled = false;
@@ -4293,17 +4729,28 @@ export class Viewport {
       this.cameraMode = "perspective";
       this.activeOrthoAxis = null;
       this.activeCamera = this.perspCamera;
+      this._fpsDrag = null;
+      this.cancelEditStroke();
       if (this.orthoControls) {
         this.orthoControls.enabled = false;
       }
       this.perspCamera.up.set(0, 1, 0);
-      this.perspControls.enabled = true;
+      this.perspControls.enabled = this.cameraLookMode !== "fps";
       this.controls = this.perspControls;
 
       if (this.savedPerspState) {
         this.perspCamera.position.copy(this.savedPerspState.position);
         this.perspControls.target.copy(this.savedPerspState.target);
-        this.perspControls.update();
+        if (this.cameraLookMode === "fps") {
+          if (this.savedPerspState.quaternion) {
+            this.perspCamera.quaternion.copy(this.savedPerspState.quaternion);
+          } else {
+            this.perspCamera.lookAt(this.perspControls.target);
+          }
+          this._syncFpsEulerFromCamera();
+        } else {
+          this.perspControls.update();
+        }
       } else if (this.boundsMin && this.boundsMax) {
         this.frameScene(this.boundsMin, this.boundsMax);
       }
@@ -4386,12 +4833,33 @@ export class Viewport {
 
     this.perspControls.target.copy(center);
     this.perspControls.maxDistance = Math.max(2000, distance * 8);
-    this.perspControls.update();
+    if (this.cameraLookMode === "fps") {
+      this.perspCamera.lookAt(center);
+      this._syncFpsEulerFromCamera();
+      this._fpsPivotDistance = Math.max(4, Math.min(250, distance));
+    } else {
+      this.perspControls.update();
+    }
     this.requestRender();
   }
 
   resetCamera() {
     this.frameScene(this.boundsMin, this.boundsMax);
+  }
+
+  focusSelectedBlock() {
+    if (
+      this.selectedInstanceIndex === null ||
+      this.selectedInstanceIndex === undefined ||
+      !this.aliveFlags ||
+      this.selectedInstanceIndex < 0 ||
+      this.selectedInstanceIndex >= this.slotCapacity ||
+      this.aliveFlags[this.selectedInstanceIndex] !== 1
+    ) {
+      return false;
+    }
+    this.focusOnInstance(this.selectedInstanceIndex);
+    return true;
   }
 
   focusOnInstance(globalIdx) {
@@ -4442,10 +4910,23 @@ export class Viewport {
       return;
     }
 
-    const viewDir = new THREE.Vector3().subVectors(
-      this.perspCamera.position,
-      this.perspControls.target
-    );
+    const fromTarget =
+      this.cameraLookMode === "fps"
+        ? this.perspCamera.position
+            .clone()
+            .addScaledVector(
+              this.perspCamera.getWorldDirection(TMP_FWD).normalize(),
+              Math.max(4, Math.min(80, this._fpsPivotDistance))
+            )
+        : this.perspControls.target.clone();
+
+    const viewDir =
+      this.cameraLookMode === "fps"
+        ? new THREE.Vector3().subVectors(this.perspCamera.position, targetPos)
+        : new THREE.Vector3().subVectors(
+            this.perspCamera.position,
+            this.perspControls.target
+          );
     if (viewDir.lengthSq() < 1e-4) {
       viewDir.set(-0.85, 0.55, 0.95);
     }
@@ -4461,7 +4942,7 @@ export class Viewport {
       durationMs: CAMERA_FOCUS_DURATION_MS,
       fromPos: this.perspCamera.position.clone(),
       toPos,
-      fromTarget: this.perspControls.target.clone(),
+      fromTarget,
       toTarget: targetPos.clone(),
     };
     this.requestRender();
@@ -4530,37 +5011,139 @@ export class Viewport {
   }
 
   _handlePointerDown(event) {
+    // Move keyboard focus off toolbar buttons so Space/WASD fly never re-clicks buttons
+    if (
+      document.activeElement &&
+      document.activeElement !== this.renderer.domElement &&
+      typeof this.renderer.domElement.focus === "function"
+    ) {
+      this.renderer.domElement.focus({ preventScroll: true });
+    }
+
     this._activePointers.add(event.pointerId);
-    if (event.button !== 0 || this._activePointers.size > 1) {
+    if (this._activePointers.size > 1) {
+      this._pointerDown = null;
+      this._fpsDrag = null;
+      this.cancelEditStroke();
+      return;
+    }
+
+    const cm = this.controlsManager;
+
+    // 1. FPS Mouse-Look drag routing (perspective + fps mode)
+    if (
+      event.pointerType !== "touch" &&
+      this.cameraMode === "perspective" &&
+      this.cameraLookMode === "fps"
+    ) {
+      const dragAction = cm
+        ? cm.matchMouseDrag(event)
+        : event.button === 2
+          ? "camera.orbit"
+          : event.button === 1
+            ? "camera.pan"
+            : null;
+      if (dragAction === "camera.orbit" || dragAction === "camera.pan") {
+        this._cameraAnim = null;
+        this._fpsDrag = {
+          pointerId: event.pointerId,
+          action: dragAction === "camera.orbit" ? "orbit" : "pan",
+          lastX: event.clientX,
+          lastY: event.clientY,
+        };
+      }
+    } else if (event.pointerType !== "touch") {
+      // 2. Dynamic OrbitControls button/modifier routing before OrbitControls sees pointerdown
+      this._routeOrbitControlsForPointerDown(event);
+    }
+
+    // 3. Continuous hold-and-drag editing (only when edit.primary is NOT shared with a camera drag)
+    const tool = this.editConfig.tool;
+    const isStrokeTool =
+      tool === "place" || tool === "delete" || tool === "paint";
+    if (
+      event.pointerType !== "touch" &&
+      this.editConfig.active &&
+      isStrokeTool &&
+      cm &&
+      cm.canStartContinuousEditDrag(event)
+    ) {
+      this._startEditStroke(event.pointerId, tool, event.clientX, event.clientY);
       this._pointerDown = null;
       return;
     }
-    this._pointerDown = {
-      pointerId: event.pointerId,
-      x: event.clientX,
-      y: event.clientY,
-    };
+
+    // 4. Short-click candidate (supports LMB/RMB/MMB with modifiers for Primary, Quick Delete, Quick Eyedropper)
+    const clickAction = cm
+      ? cm.matchMouseClick(event, { editMode: this.editConfig.active })
+      : event.button === 0
+        ? "edit.primary"
+        : null;
+    if (clickAction) {
+      this._pointerDown = {
+        pointerId: event.pointerId,
+        button: event.button,
+        action: clickAction,
+        x: event.clientX,
+        y: event.clientY,
+      };
+    } else {
+      this._pointerDown = null;
+    }
   }
 
   _handlePointerCancel(event) {
     this._activePointers.delete(event.pointerId);
-    this._pointerDown = null;
+    if (this._pointerDown?.pointerId === event.pointerId) {
+      this._pointerDown = null;
+    }
+    if (this._fpsDrag?.pointerId === event.pointerId) {
+      this._fpsDrag = null;
+    }
+    if (this._editStroke?.pointerId === event.pointerId) {
+      this.cancelEditStroke();
+    }
   }
 
   _handlePointerUp(event) {
     this._activePointers.delete(event.pointerId);
+
+    if (this._fpsDrag?.pointerId === event.pointerId) {
+      this._fpsDrag = null;
+    }
+
+    if (this._editStroke?.pointerId === event.pointerId) {
+      this._finishEditStroke();
+      return;
+    }
+
     if (
-      event.button !== 0 ||
       !this._pointerDown ||
-      this._pointerDown.pointerId !== event.pointerId
+      this._pointerDown.pointerId !== event.pointerId ||
+      this._pointerDown.button !== event.button
     ) {
       return;
     }
-    const dx = event.clientX - this._pointerDown.x;
-    const dy = event.clientY - this._pointerDown.y;
+    const down = this._pointerDown;
+    const dx = event.clientX - down.x;
+    const dy = event.clientY - down.y;
     this._pointerDown = null;
 
     if (Math.hypot(dx, dy) >= CLICK_DRAG_THRESHOLD_PX) {
+      return;
+    }
+
+    if (down.action === "edit.quick_delete") {
+      if (this.editConfig.active) {
+        this._handleEditQuickAction("delete", event.clientX, event.clientY);
+      }
+      return;
+    }
+
+    if (down.action === "edit.quick_eyedropper") {
+      if (this.editConfig.active) {
+        this._handleEditQuickAction("eyedropper", event.clientX, event.clientY);
+      }
       return;
     }
 
@@ -4576,12 +5159,37 @@ export class Viewport {
     if (
       event.pointerType === "mouse" &&
       event.buttons === 0 &&
-      this._activePointers.size > 0
+      (this._activePointers.size > 0 || this._fpsDrag || this._editStroke)
     ) {
       this._activePointers.clear();
       this._pointerDown = null;
+      this._fpsDrag = null;
+      if (this._editStroke) {
+        this._finishEditStroke();
+      }
     }
-    if (!this.editConfig.active || this._activePointers.size > 0) {
+
+    if (this._fpsDrag && this._fpsDrag.pointerId === event.pointerId) {
+      const dx = event.clientX - this._fpsDrag.lastX;
+      const dy = event.clientY - this._fpsDrag.lastY;
+      this._fpsDrag.lastX = event.clientX;
+      this._fpsDrag.lastY = event.clientY;
+      if (dx !== 0 || dy !== 0) {
+        this._applyFpsDragDelta(this._fpsDrag.action, dx, dy);
+      }
+      return;
+    }
+
+    if (this._editStroke && this._editStroke.pointerId === event.pointerId) {
+      this._extendEditStroke(event.clientX, event.clientY);
+      return;
+    }
+
+    if (
+      !this.editConfig.active ||
+      this._activePointers.size > 0 ||
+      event.target !== this.renderer.domElement
+    ) {
       return;
     }
     this._pendingHoverEvent = { clientX: event.clientX, clientY: event.clientY };
@@ -4591,10 +5199,555 @@ export class Viewport {
         if (this._disposed) return;
         const ev = this._pendingHoverEvent;
         this._pendingHoverEvent = null;
-        if (!ev || !this.editConfig.active || this._activePointers.size > 0) {
+        if (
+          !ev ||
+          !this.editConfig.active ||
+          this._activePointers.size > 0 ||
+          this._editStroke
+        ) {
           return;
         }
         this._processHoverMove(ev.clientX, ev.clientY);
+      });
+    }
+  }
+
+  _applyFpsDragDelta(action, dx, dy) {
+    if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
+    const cm = this.controlsManager;
+    if (action === "orbit") {
+      const sens =
+        (cm ? Number(cm.getSetting("fpsLookSensitivity")) || 1 : 1) * 0.0032;
+      const invertY = cm ? Boolean(cm.getSetting("invertFpsY")) : false;
+      this._fpsEuler.y -= dx * sens;
+      this._fpsEuler.x -= dy * sens * (invertY ? -1 : 1);
+      this._fpsEuler.x = Math.max(
+        -FPS_PITCH_LIMIT,
+        Math.min(FPS_PITCH_LIMIT, this._fpsEuler.x)
+      );
+      this._fpsEuler.z = 0;
+      this.perspCamera.quaternion.setFromEuler(this._fpsEuler);
+      this.requestRender();
+      return;
+    }
+
+    if (action === "pan") {
+      const panSens = cm ? Number(cm.getSetting("panSensitivity")) || 1 : 1;
+      const flySpeed = cm ? Number(cm.getSetting("flySpeed")) || 24 : 24;
+      const scale = Math.max(0.02, flySpeed * 0.0035) * panSens;
+      this.perspCamera.getWorldDirection(TMP_FWD).normalize();
+      TMP_RIGHT.crossVectors(TMP_FWD, WORLD_UP);
+      if (TMP_RIGHT.lengthSq() < 1e-6) {
+        TMP_RIGHT.set(1, 0, 0).applyQuaternion(this.perspCamera.quaternion);
+      }
+      TMP_RIGHT.normalize();
+      TMP_UP.crossVectors(TMP_RIGHT, TMP_FWD).normalize();
+      this.perspCamera.position.addScaledVector(TMP_RIGHT, -dx * scale);
+      this.perspCamera.position.addScaledVector(TMP_UP, dy * scale);
+      this.requestRender();
+    }
+  }
+
+  _getBlockOccupiedLocalVoxels(anchor, sizeNeg, sizePos, rotIdx) {
+    const snx = Number(sizeNeg?.[0]) || 0;
+    const sny = Number(sizeNeg?.[1]) || 0;
+    const snz = Number(sizeNeg?.[2]) || 0;
+    const spx = Number(sizePos?.[0]) || 0;
+    const spy = Number(sizePos?.[1]) || 0;
+    const spz = Number(sizePos?.[2]) || 0;
+    if (snx === 0 && sny === 0 && snz === 0 && spx === 0 && spy === 0 && spz === 0) {
+      return [anchor];
+    }
+    const rm = BLR_MATRICES[rotIdx >= 0 && rotIdx < 24 ? rotIdx : 0];
+    const out = [];
+    for (let ox = -snx; ox <= spx; ox += 1) {
+      for (let oy = -sny; oy <= spy; oy += 1) {
+        for (let oz = -snz; oz <= spz; oz += 1) {
+          out.push([
+            anchor[0] + rm[0][0] * ox + rm[0][1] * oy + rm[0][2] * oz,
+            anchor[1] + rm[1][0] * ox + rm[1][1] * oy + rm[1][2] * oz,
+            anchor[2] + rm[2][0] * ox + rm[2][1] * oy + rm[2][2] * oz,
+          ]);
+        }
+      }
+    }
+    return out;
+  }
+
+  _startEditStroke(pointerId, tool, clientX, clientY) {
+    this.cancelEditStroke();
+    const activeConstruct = this.editConfig.activeConstructIndex ?? 0;
+
+    if (tool === "place") {
+      if (!this.editConfig.selectedBlock?.guid) return;
+      const target = this._raycastEditTarget(clientX, clientY, "place");
+      if (!target || !Array.isArray(target.placePosition)) return;
+
+      let planeNormal = target.faceNormal || [0, 1, 0];
+      if (this.cameraMode === "ortho2d" && this.activeSliceState?.enabled) {
+        const ax = this.activeSliceState.axis || "y";
+        planeNormal = ax === "x" ? [1, 0, 0] : ax === "z" ? [0, 0, 1] : [0, 1, 0];
+      }
+      const nAxis =
+        Math.abs(planeNormal[0]) >= Math.abs(planeNormal[1]) &&
+        Math.abs(planeNormal[0]) >= Math.abs(planeNormal[2])
+          ? 0
+          : Math.abs(planeNormal[1]) >= Math.abs(planeNormal[2])
+            ? 1
+            : 2;
+
+      const stroke = {
+        pointerId,
+        tool: "place",
+        constructIndex: activeConstruct,
+        planeOrigin: target.placePosition.slice(0, 3),
+        planeAxis: nAxis,
+        lastPlaneVoxel: target.placePosition.slice(0, 3),
+        positions: [],
+        occupiedVoxels: new Set(),
+      };
+      this._appendPlaceVoxelToStroke(stroke, target.placePosition);
+      this._editStroke = stroke;
+      this._hideEditGhostPreview();
+      this._updateEditStrokePreview();
+      return;
+    }
+
+    if (tool === "delete" || tool === "paint") {
+      const target = this._raycastEditTarget(clientX, clientY, tool);
+      const stroke = {
+        pointerId,
+        tool,
+        constructIndex:
+          target && target.constructIndex !== null && target.constructIndex !== undefined
+            ? target.constructIndex
+            : null,
+        blockMap: new Map(), // blockIndex -> globalSlotIdx
+      };
+      if (target && target.blockIndex !== null && target.globalIdx !== null) {
+        stroke.blockMap.set(target.blockIndex, target.globalIdx);
+      }
+      this._editStroke = stroke;
+      this._hideEditGhostPreview();
+      this._updateEditStrokePreview();
+    }
+  }
+
+  _appendPlaceVoxelToStroke(stroke, voxel) {
+    if (stroke.positions.length >= MAX_STROKE_BLOCKS) return false;
+    const blk = this.editConfig.selectedBlock;
+    if (!blk) return false;
+    const rotIdx = Number(this.editConfig.rotationIndex) || 0;
+    const voxels = this._getBlockOccupiedLocalVoxels(
+      voxel,
+      blk.size_neg,
+      blk.size_pos,
+      rotIdx
+    );
+    for (let i = 0; i < voxels.length; i += 1) {
+      const v = voxels[i];
+      if (stroke.occupiedVoxels.has(`${v[0]},${v[1]},${v[2]}`)) {
+        return false;
+      }
+    }
+    for (let i = 0; i < voxels.length; i += 1) {
+      const v = voxels[i];
+      stroke.occupiedVoxels.add(`${v[0]},${v[1]},${v[2]}`);
+    }
+    stroke.positions.push([voxel[0], voxel[1], voxel[2]]);
+    return true;
+  }
+
+  _intersectConstructPlane(clientX, clientY, constructIndex, planeOrigin, planeAxis) {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+
+    this.pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+    this.pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+    this.raycaster.setFromCamera(this.pointerNdc, this.activeCamera);
+
+    const xf = this._getConstructTransform(constructIndex);
+    const ray = this.raycaster.ray;
+    const origLocal = this._threePointToConstructLocal(ray.origin, xf);
+    const dirLocal = this._threeDirToConstructLocal(ray.direction, xf);
+    const denom = dirLocal[planeAxis];
+    if (Math.abs(denom) < 1e-4) return null;
+
+    const t = (planeOrigin[planeAxis] - origLocal[planeAxis]) / denom;
+    if (!Number.isFinite(t)) return null;
+    if (this.cameraMode !== "ortho2d" && (t <= 0 || t > 1500)) return null;
+
+    const hit = [
+      Math.round(origLocal[0] + t * dirLocal[0]),
+      Math.round(origLocal[1] + t * dirLocal[1]),
+      Math.round(origLocal[2] + t * dirLocal[2]),
+    ];
+    hit[planeAxis] = planeOrigin[planeAxis];
+    if (
+      !Number.isFinite(hit[0]) ||
+      !Number.isFinite(hit[1]) ||
+      !Number.isFinite(hit[2]) ||
+      Math.abs(hit[0]) > 2000 ||
+      Math.abs(hit[1]) > 2000 ||
+      Math.abs(hit[2]) > 2000
+    ) {
+      return null;
+    }
+    return hit;
+  }
+
+  _extendEditStroke(clientX, clientY) {
+    const stroke = this._editStroke;
+    if (!stroke) return;
+
+    if (stroke.tool === "place") {
+      if (stroke.positions.length >= MAX_STROKE_BLOCKS) return;
+      const voxel = this._intersectConstructPlane(
+        clientX,
+        clientY,
+        stroke.constructIndex,
+        stroke.planeOrigin,
+        stroke.planeAxis
+      );
+      if (!voxel) return;
+      const prev = stroke.lastPlaneVoxel;
+      if (
+        prev &&
+        prev[0] === voxel[0] &&
+        prev[1] === voxel[1] &&
+        prev[2] === voxel[2]
+      ) {
+        return;
+      }
+      const line = prev ? stepVoxels3D(prev, voxel, 96) : [voxel];
+      if (line.length === 0) return; // Ignore steep grazing-angle jumps
+      stroke.lastPlaneVoxel = voxel;
+      let addedAny = false;
+      for (let i = 0; i < line.length; i += 1) {
+        if (this._appendPlaceVoxelToStroke(stroke, line[i])) {
+          addedAny = true;
+        }
+      }
+      if (addedAny) {
+        this._updateEditStrokePreview();
+      }
+      return;
+    }
+
+    if (stroke.tool === "delete" || stroke.tool === "paint") {
+      if (stroke.blockMap.size >= MAX_STROKE_BLOCKS) return;
+      const target = this._raycastEditTarget(clientX, clientY, stroke.tool);
+      if (!target || target.blockIndex === null || target.globalIdx === null) {
+        return;
+      }
+      if (stroke.constructIndex === null) {
+        stroke.constructIndex = target.constructIndex;
+      } else if (target.constructIndex !== stroke.constructIndex) {
+        return;
+      }
+      if (!stroke.blockMap.has(target.blockIndex)) {
+        stroke.blockMap.set(target.blockIndex, target.globalIdx);
+        this._updateEditStrokePreview();
+      }
+    }
+  }
+
+  _updateEditStrokePreview() {
+    this._disposeEditStrokeGizmo();
+    const stroke = this._editStroke;
+    if (!stroke) return;
+
+    const group = new THREE.Group();
+
+    if (stroke.tool === "place") {
+      const count = stroke.positions.length;
+      if (count === 0) return;
+
+      const blk = this.editConfig.selectedBlock;
+      const sn =
+        Array.isArray(blk?.size_neg) && blk.size_neg.length >= 3
+          ? blk.size_neg
+          : [0, 0, 0];
+      const sp =
+        Array.isArray(blk?.size_pos) && blk.size_pos.length >= 3
+          ? blk.size_pos
+          : [0, 0, 0];
+      const localCenter = [
+        (Number(sp[0]) - Number(sn[0])) * 0.5,
+        (Number(sp[1]) - Number(sn[1])) * 0.5,
+        (Number(sp[2]) - Number(sn[2])) * 0.5,
+      ];
+      const extents =
+        Array.isArray(blk?.extents) && blk.extents.length >= 3
+          ? [
+              Math.max(1, Number(blk.extents[0]) || 1),
+              Math.max(1, Number(blk.extents[1]) || 1),
+              Math.max(1, Number(blk.extents[2]) || 1),
+            ]
+          : [1, 1, 1];
+      const rotIdx = Number(this.editConfig.rotationIndex) || 0;
+      const rotOffset = matApply(BLR_MATRICES[rotIdx], localCenter);
+      const xf = this._getConstructTransform(stroke.constructIndex);
+
+      const primaryMat = new THREE.MeshBasicMaterial({
+        color: 0x22d3ee,
+        transparent: true,
+        opacity: 0.36,
+        depthWrite: false,
+      });
+      const primaryInst = new THREE.InstancedMesh(
+        this._sharedUnitBoxGeo,
+        primaryMat,
+        count
+      );
+      primaryInst.frustumCulled = false;
+      primaryInst.renderOrder = 20;
+
+      const linePos = new Float32Array(count * 24 * 3);
+      const tmpVert = new THREE.Vector3();
+      const scaleVec = new THREE.Vector3(
+        extents[0] * 1.004,
+        extents[1] * 1.004,
+        extents[2] * 1.004
+      );
+
+      const mirror = this.editConfig.mirror;
+      const mirrorEnabled = Boolean(
+        mirror?.enabled && Number.isFinite(Number(mirror.plane))
+      );
+      const mirrorMatrices = [];
+      let mAxis = "x";
+      let mAxIdx = 0;
+      let mPlane = 0;
+      let mBlr = 0;
+      let mRotOff = [0, 0, 0];
+      let pBounds = null;
+      let mBounds = null;
+      if (mirrorEnabled) {
+        mAxis = mirror.axis === "y" || mirror.axis === "z" ? mirror.axis : "x";
+        mAxIdx = mAxis === "y" ? 1 : mAxis === "z" ? 2 : 0;
+        mPlane = Math.round(Number(mirror.plane) * 2) * 0.5;
+        mBlr = mirrorBlr(rotIdx, mAxis, "x");
+        mRotOff = matApply(BLR_MATRICES[mBlr], localCenter);
+        pBounds = this._rotatedOffsetBounds(sn, sp, rotIdx);
+        mBounds = this._rotatedOffsetBounds(sn, sp, mBlr);
+      }
+
+      let writeOff = 0;
+      for (let i = 0; i < count; i += 1) {
+        const anchor = stroke.positions[i];
+        const centerLocal = [
+          anchor[0] + rotOffset[0],
+          anchor[1] + rotOffset[1],
+          anchor[2] + rotOffset[2],
+        ];
+        const pose = this._constructLocalToThree(
+          centerLocal,
+          BLR_QUATERNIONS[rotIdx],
+          xf
+        );
+        TMP_MAT4.compose(pose.position, pose.quaternion, scaleVec);
+        primaryInst.setMatrixAt(i, TMP_MAT4);
+
+        for (let v = 0; v < UNIT_BOX_EDGE_VERTS.length; v += 3) {
+          tmpVert
+            .set(
+              UNIT_BOX_EDGE_VERTS[v],
+              UNIT_BOX_EDGE_VERTS[v + 1],
+              UNIT_BOX_EDGE_VERTS[v + 2]
+            )
+            .applyMatrix4(TMP_MAT4);
+          linePos[writeOff] = tmpVert.x;
+          linePos[writeOff + 1] = tmpVert.y;
+          linePos[writeOff + 2] = tmpVert.z;
+          writeOff += 3;
+        }
+
+        if (mirrorEnabled) {
+          const mCenterRaw = [centerLocal[0], centerLocal[1], centerLocal[2]];
+          mCenterRaw[mAxIdx] = 2 * mPlane - centerLocal[mAxIdx];
+          const mAnchor = [
+            Math.floor(mCenterRaw[0] - mRotOff[0] + 0.5),
+            Math.floor(mCenterRaw[1] - mRotOff[1] + 0.5),
+            Math.floor(mCenterRaw[2] - mRotOff[2] + 0.5),
+          ];
+          const overlapsPrimary =
+            anchor[0] + pBounds.min[0] <= mAnchor[0] + mBounds.max[0] &&
+            anchor[0] + pBounds.max[0] >= mAnchor[0] + mBounds.min[0] &&
+            anchor[1] + pBounds.min[1] <= mAnchor[1] + mBounds.max[1] &&
+            anchor[1] + pBounds.max[1] >= mAnchor[1] + mBounds.min[1] &&
+            anchor[2] + pBounds.min[2] <= mAnchor[2] + mBounds.max[2] &&
+            anchor[2] + pBounds.max[2] >= mAnchor[2] + mBounds.min[2];
+          if (!overlapsPrimary) {
+            const mPose = this._constructLocalToThree(
+              [
+                mAnchor[0] + mRotOff[0],
+                mAnchor[1] + mRotOff[1],
+                mAnchor[2] + mRotOff[2],
+              ],
+              BLR_QUATERNIONS[mBlr],
+              xf
+            );
+            const mat = new THREE.Matrix4().compose(
+              mPose.position,
+              mPose.quaternion,
+              scaleVec
+            );
+            mirrorMatrices.push(mat);
+          }
+        }
+      }
+      primaryInst.instanceMatrix.needsUpdate = true;
+      group.add(primaryInst);
+
+      const lineGeo = new THREE.BufferGeometry();
+      lineGeo.setAttribute("position", new THREE.BufferAttribute(linePos, 3));
+      const lineMat = new THREE.LineBasicMaterial({
+        color: 0x38bdf8,
+        transparent: true,
+        opacity: 0.95,
+        depthTest: false,
+      });
+      const edges = new THREE.LineSegments(lineGeo, lineMat);
+      edges.frustumCulled = false;
+      edges.renderOrder = 21;
+      group.add(edges);
+
+      if (mirrorMatrices.length > 0) {
+        const mMat = new THREE.MeshBasicMaterial({
+          color: 0xe879f9,
+          transparent: true,
+          opacity: 0.28,
+          depthWrite: false,
+        });
+        const mInst = new THREE.InstancedMesh(
+          this._sharedUnitBoxGeo,
+          mMat,
+          mirrorMatrices.length
+        );
+        mInst.frustumCulled = false;
+        mInst.renderOrder = 20;
+        for (let i = 0; i < mirrorMatrices.length; i += 1) {
+          mInst.setMatrixAt(i, mirrorMatrices[i]);
+        }
+        mInst.instanceMatrix.needsUpdate = true;
+        group.add(mInst);
+      }
+    } else if (stroke.tool === "delete" || stroke.tool === "paint") {
+      const slots = Array.from(stroke.blockMap.values()).filter(
+        (s) =>
+          Number.isInteger(s) &&
+          s >= 0 &&
+          s < this.slotCapacity &&
+          this.aliveFlags?.[s] === 1
+      );
+      if (slots.length === 0) return;
+
+      const isDelete = stroke.tool === "delete";
+      const fillHex = isDelete ? 0xf43f5e : 0xf59e0b;
+      const edgeHex = isDelete ? 0xfda4af : 0xfcd34d;
+
+      const fillMat = new THREE.MeshBasicMaterial({
+        color: fillHex,
+        transparent: true,
+        opacity: 0.34,
+        depthWrite: false,
+        depthTest: false,
+      });
+      const inst = new THREE.InstancedMesh(
+        this._sharedUnitBoxGeo,
+        fillMat,
+        slots.length
+      );
+      inst.frustumCulled = false;
+      inst.renderOrder = 20;
+
+      const linePos = new Float32Array(slots.length * 24 * 3);
+      const tmpVert = new THREE.Vector3();
+      let writeOff = 0;
+
+      for (let i = 0; i < slots.length; i += 1) {
+        const s = slots[i];
+        const i3 = s * 3;
+        const i4 = s * 4;
+        ftdToThreeCenter(
+          this.centers[i3],
+          this.centers[i3 + 1],
+          this.centers[i3 + 2],
+          TMP_POS
+        );
+        ftdToThreeQuaternion(
+          this.quaternions[i4],
+          this.quaternions[i4 + 1],
+          this.quaternions[i4 + 2],
+          this.quaternions[i4 + 3],
+          TMP_QUAT
+        );
+        TMP_SCALE.set(
+          this.extents[i3] * 1.02,
+          this.extents[i3 + 1] * 1.02,
+          this.extents[i3 + 2] * 1.02
+        );
+        TMP_MAT4.compose(TMP_POS, TMP_QUAT, TMP_SCALE);
+        inst.setMatrixAt(i, TMP_MAT4);
+
+        for (let v = 0; v < UNIT_BOX_EDGE_VERTS.length; v += 3) {
+          tmpVert
+            .set(
+              UNIT_BOX_EDGE_VERTS[v],
+              UNIT_BOX_EDGE_VERTS[v + 1],
+              UNIT_BOX_EDGE_VERTS[v + 2]
+            )
+            .applyMatrix4(TMP_MAT4);
+          linePos[writeOff] = tmpVert.x;
+          linePos[writeOff + 1] = tmpVert.y;
+          linePos[writeOff + 2] = tmpVert.z;
+          writeOff += 3;
+        }
+      }
+      inst.instanceMatrix.needsUpdate = true;
+      group.add(inst);
+
+      const lineGeo = new THREE.BufferGeometry();
+      lineGeo.setAttribute("position", new THREE.BufferAttribute(linePos, 3));
+      const lineMat = new THREE.LineBasicMaterial({
+        color: edgeHex,
+        transparent: true,
+        opacity: 0.95,
+        depthTest: false,
+      });
+      const edges = new THREE.LineSegments(lineGeo, lineMat);
+      edges.frustumCulled = false;
+      edges.renderOrder = 21;
+      group.add(edges);
+    }
+
+    this.editStrokeGroup = group;
+    this.scene.add(group);
+    this.requestRender();
+  }
+
+  _finishEditStroke() {
+    const stroke = this._editStroke;
+    this._editStroke = null;
+    this._disposeEditStrokeGizmo();
+    if (!stroke) return;
+
+    if (stroke.tool === "place" && stroke.positions.length > 0) {
+      this.onEditStroke({
+        tool: "place",
+        constructIndex: stroke.constructIndex,
+        positions: stroke.positions,
+      });
+    } else if (
+      (stroke.tool === "delete" || stroke.tool === "paint") &&
+      stroke.blockMap.size > 0 &&
+      stroke.constructIndex !== null
+    ) {
+      this.onEditStroke({
+        tool: stroke.tool,
+        constructIndex: stroke.constructIndex,
+        blockIndices: Array.from(stroke.blockMap.keys()),
       });
     }
   }
@@ -4648,7 +5801,7 @@ export class Viewport {
     }
   }
 
-  _raycastEditTarget(clientX, clientY) {
+  _raycastEditTarget(clientX, clientY, toolOverride = null) {
     const rect = this.renderer.domElement.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
 
@@ -4656,7 +5809,7 @@ export class Viewport {
     this.pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
     this.raycaster.setFromCamera(this.pointerNdc, this.activeCamera);
 
-    const tool = this.editConfig.tool;
+    const tool = toolOverride || this.editConfig.tool;
     const activeConstruct = this.editConfig.activeConstructIndex ?? 0;
     const filterToActiveConstruct =
       tool === "place" ||
@@ -4800,13 +5953,19 @@ export class Viewport {
       return null;
     }
 
+    let planeNormal = [0, 1, 0];
+    if (this.activeSliceState?.enabled) {
+      const sa = this.activeSliceState.axis || "y";
+      planeNormal = sa === "x" ? [1, 0, 0] : sa === "z" ? [0, 0, 1] : [0, 1, 0];
+    }
+
     return {
       constructIndex: activeConstruct,
       blockIndex: null,
       globalIdx: null,
       hitPosition: voxel,
       placePosition: voxel,
-      faceNormal: [0, 1, 0],
+      faceNormal: planeNormal,
       fromPlane: true,
     };
   }
@@ -4816,6 +5975,20 @@ export class Viewport {
     if (!target) return;
     this.onEditClick({
       tool: this.editConfig.tool,
+      constructIndex: target.constructIndex,
+      blockIndex: target.blockIndex,
+      globalIdx: target.globalIdx,
+      hitPosition: target.hitPosition,
+      placePosition: target.placePosition,
+      faceNormal: target.faceNormal,
+    });
+  }
+
+  _handleEditQuickAction(quickTool, clientX, clientY) {
+    const target = this._raycastEditTarget(clientX, clientY, quickTool);
+    if (!target || target.blockIndex === null) return;
+    this.onEditClick({
+      tool: quickTool,
       constructIndex: target.constructIndex,
       blockIndex: target.blockIndex,
       globalIdx: target.globalIdx,
@@ -4880,11 +6053,22 @@ export class Viewport {
     }
     this._pendingHoverEvent = null;
     this._resizeObserver.disconnect();
-    this.renderer.domElement.removeEventListener("pointerdown", this._onPointerDown);
+    this.renderer.domElement.removeEventListener(
+      "pointerdown",
+      this._onPointerDown,
+      { capture: true }
+    );
+    this.renderer.domElement.removeEventListener(
+      "mousedown",
+      this._onMouseDownPreventMiddleScroll
+    );
+    this.renderer.domElement.removeEventListener("contextmenu", this._onContextMenu);
+    this.renderer.domElement.removeEventListener("wheel", this._onWheel);
     window.removeEventListener("pointerup", this._onPointerUp);
     window.removeEventListener("pointercancel", this._onPointerCancel);
+    window.removeEventListener("pointermove", this._onPointerMove);
     window.removeEventListener("blur", this._onWindowBlur);
-    this.renderer.domElement.removeEventListener("pointermove", this._onPointerMove);
+    document.removeEventListener("visibilitychange", this._onVisibilityChange);
     this.renderer.domElement.removeEventListener("pointerleave", this._onPointerLeave);
     this._clearDynamicScene();
     if (this.selectionHighlight) {

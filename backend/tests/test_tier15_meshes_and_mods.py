@@ -423,9 +423,17 @@ def test_user_mod_discovery_override_and_stale_cache_rebuild(
         encoding="utf-8",
     )
 
-    # Symlink duplicate of extra_mod in FTD_EXTRA_MOD_DIRS must be deduplicated
+    # Symlink (or NTFS junction on Windows) duplicate of extra_mod in FTD_EXTRA_MOD_DIRS must be deduplicated
     extra_mod_link = tmp_path / "extra_mod_link"
-    extra_mod_link.symlink_to(extra_mod)
+    try:
+        extra_mod_link.symlink_to(extra_mod, target_is_directory=True)
+    except OSError:
+        if os.name == "nt":
+            import _winapi
+
+            _winapi.CreateJunction(str(extra_mod), str(extra_mod_link))
+        else:
+            raise
 
     # Seed stale v1 cache file to verify auto-rebuild
     cache_path = tmp_path / "cache" / "catalog.json"

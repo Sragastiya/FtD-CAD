@@ -310,12 +310,26 @@ def test_real_api_end_to_end(real_catalog: Catalog) -> None:
     assert client.post("/api/blueprints/load", json={"path": "/nonexistent/nope.blueprint"}).status_code == 403
 
 
+def _link_dir(link: Path, target: Path) -> None:
+    import os
+
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError:
+        if os.name == "nt":
+            import _winapi
+
+            _winapi.CreateJunction(str(target), str(link))
+        else:
+            raise
+
+
 def test_discover_blueprint_files_deduplicates_symlinks(tmp_path: Path) -> None:
     real_dir = tmp_path / "real_bps"
     real_dir.mkdir()
     (real_dir / "craft.blueprint").write_text("{}", encoding="utf-8")
     link_dir = tmp_path / "linked_bps"
-    link_dir.symlink_to(real_dir)
+    _link_dir(link_dir, real_dir)
 
     files = discover_blueprint_files((real_dir, link_dir))
     paths = [f["path"] for f in files]

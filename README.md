@@ -75,6 +75,12 @@ Open [http://127.0.0.1:8000](http://127.0.0.1:8000) in your browser.
 - Preview edits with a live Diff against the original and run the vulnerability Linter before export. Download a `.blueprint` in the browser or save a copy in a configured blueprint directory. Save Copy rejects unsafe paths and never overwrites an existing file.
 - REST endpoints: `GET /api/catalog/palette` searches the block palette. `POST /api/editor/open`, `POST /api/editor/{id}/ops`, `/undo`, `/redo`, `/diff`, and `/lint` manage a workspace; `GET /api/editor/{id}/export` downloads it; `POST /api/editor/{id}/save-copy` creates a safe copy.
 
+### Configurable CAD Controls & Camera Navigation
+
+- Click **Controls** (or press `?`) to switch presets (**FtD-Inspired** default, **CAD / Studio**, **Blender-Style**, **Classic Orbit**), tune fly/orbit/pan/zoom/FPS sensitivities, rebind keyboard (`event.code`) and mouse click/drag actions with conflict detection, or export/import control profiles as JSON (persisted locally in `localStorage` under `ftd_cad_controls_v1`).
+- **Hybrid Orbit + Fly & FPS Mouse-Look:** Fly with `WASD` + `Space`/`C` (`Shift` fast, `Alt` slow) while preserving `0%` idle GPU usage, or toggle **FPS Look** from the topbar (or `L`) to rotate the camera in place on drag.
+- **Continuous Hold-and-Drag Editing & Quick Actions:** In Edit mode, hold-and-drag with the primary tool (`LMB` in FtD-Inspired, CAD/Studio, and Blender-Style) to place blocks continuously along the active surface/slice plane or sweep-delete/paint multiple blocks in a single undoable delta batch. Short `RMB Click` quick-deletes and short `MMB Click` quick-eyedroppers regardless of the active tool. A collapsible live HUD hint bar above the slicer shows your active bindings.
+
 ### Optional environment variables
 
 - `FTD_GAME_DIR`: Override the *From The Depths* install directory.

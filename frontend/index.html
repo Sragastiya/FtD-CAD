@@ -24,7 +24,9 @@
         <select id="color-mode-select" aria-label="Viewport color mode"><option value="paint">Paint</option><option value="lod">LOD</option><option value="category">Category</option><option value="armour">Armor Class</option><option value="diff" hidden>Diff Status</option><option value="lint" hidden>Lint Severity</option></select>
         <label class="check-control" for="toggle-com"><input id="toggle-com" type="checkbox" /> <span>Center of mass</span></label>
         <label class="check-control" for="toggle-grid"><input id="toggle-grid" type="checkbox" checked /> <span>Grid</span></label>
-        <button id="btn-reset-camera" class="button button-icon" type="button" aria-label="Reset camera" title="Reset camera">⌖</button>
+        <button id="btn-fps-look" class="button button-secondary" type="button" aria-pressed="false" title="Toggle FPS mouse-look mode">FPS Look</button>
+        <button id="btn-controls" class="button button-secondary" type="button" title="Configure keyboard &amp; mouse controls">Controls</button>
+        <button id="btn-reset-camera" class="button button-icon" type="button" aria-label="Reset camera" title="Reset camera (Home)">⌖</button>
       </div>
     </header>
 
@@ -170,6 +172,10 @@
           <span class="legend-item"><i class="legend-swatch" style="background:#38c7f5"></i>Info</span>
           <span class="legend-item"><i class="legend-swatch" style="background:#5c6b80"></i>Healthy</span>
         </div>
+        <div id="controls-hud" class="controls-hud" aria-label="Active controls hint">
+          <div id="controls-hud-items" class="controls-hud-items"></div>
+          <button id="btn-controls-hud-toggle" class="controls-hud-toggle" type="button" aria-expanded="true" title="Hide or show control hints">Hide hints</button>
+        </div>
         <div id="slicer-bar" class="slicer-bar">
           <label class="check-control slicer-enable" for="slice-enabled"><input id="slice-enabled" type="checkbox" /><span>Slice</span></label>
           <select id="slice-axis-select" aria-label="Slice axis"><option value="y">Y / Deck</option><option value="x">X / Width</option><option value="z">Z / Length</option></select>
@@ -189,6 +195,44 @@
     </div>
 
     <footer id="status-bar" class="status-bar"><span id="status-text">Initializing viewer…</span><span id="status-metrics">0 blocks <span class="status-divider">/</span> Camera: perspective</span></footer>
+
+    <div id="controls-modal" class="controls-modal hidden" role="dialog" aria-modal="true" aria-labelledby="controls-modal-title">
+      <div id="controls-modal-backdrop" class="controls-modal-backdrop"></div>
+      <div class="controls-dialog">
+        <div class="controls-dialog-header">
+          <div>
+            <div class="section-kicker">INPUT &amp; CAMERA</div>
+            <h2 id="controls-modal-title">Keyboard &amp; Mouse Controls</h2>
+          </div>
+          <button id="btn-controls-close" class="button button-icon" type="button" aria-label="Close controls" title="Close controls (Esc)">×</button>
+        </div>
+        <div class="controls-dialog-toolbar">
+          <div class="controls-preset-group">
+            <label class="control-label" for="controls-preset-select">Preset</label>
+            <select id="controls-preset-select" aria-label="Control preset"></select>
+          </div>
+          <div class="controls-io-group">
+            <button id="btn-controls-reset" class="button button-secondary" type="button">Reset Preset</button>
+            <button id="btn-controls-export" class="button button-secondary" type="button">Export JSON</button>
+            <button id="btn-controls-import" class="button button-secondary" type="button">Import JSON</button>
+            <input id="controls-import-file" type="file" accept=".json,application/json" hidden />
+          </div>
+          <div id="controls-preset-desc" class="controls-preset-desc"></div>
+          <div id="controls-modal-status" class="controls-modal-status" aria-live="polite"></div>
+        </div>
+        <div class="controls-dialog-body">
+          <section class="controls-section">
+            <h3>Camera &amp; Fly Sensitivity</h3>
+            <div id="controls-settings-grid" class="controls-settings-grid"></div>
+          </section>
+          <section class="controls-section">
+            <h3>Bindings <span class="controls-section-hint">(Click a binding to capture · Esc cancels · Backspace unbinds)</span></h3>
+            <div id="controls-bindings-list" class="controls-bindings-list"></div>
+          </section>
+        </div>
+      </div>
+    </div>
+
     <script type="module" src="/src/main.js"></script>
   </body>
 </html>

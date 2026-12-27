@@ -23,6 +23,12 @@ import {
   undoEditorWorkspace,
   uploadBlueprintFile,
 } from "./api.js";
+import {
+  ACTION_META_BY_ID,
+  ControlSchemeManager,
+  isEditableTarget,
+  isModifierCode,
+} from "./controls.js";
 import { Slicer } from "./slicer.js";
 import { UIController } from "./ui.js";
 import { Viewport, rotateBlr90 } from "./viewport.js";
@@ -46,7 +52,24 @@ const dom = {
   lintLegend: $("lint-legend"),
   toggleCom: $("toggle-com"),
   toggleGrid: $("toggle-grid"),
+  btnFpsLook: $("btn-fps-look"),
+  btnControls: $("btn-controls"),
   btnResetCamera: $("btn-reset-camera"),
+  controlsHud: $("controls-hud"),
+  controlsHudItems: $("controls-hud-items"),
+  btnControlsHudToggle: $("btn-controls-hud-toggle"),
+  controlsModal: $("controls-modal"),
+  controlsModalBackdrop: $("controls-modal-backdrop"),
+  btnControlsClose: $("btn-controls-close"),
+  controlsPresetSelect: $("controls-preset-select"),
+  controlsPresetDesc: $("controls-preset-desc"),
+  controlsModalStatus: $("controls-modal-status"),
+  btnControlsReset: $("btn-controls-reset"),
+  btnControlsExport: $("btn-controls-export"),
+  btnControlsImport: $("btn-controls-import"),
+  controlsImportFile: $("controls-import-file"),
+  controlsSettingsGrid: $("controls-settings-grid"),
+  controlsBindingsList: $("controls-bindings-list"),
   diffPanel: $("diff-panel"),
   diffBaseSelect: $("diff-base-select"),
   diffTargetSelect: $("diff-target-select"),
@@ -226,13 +249,19 @@ const state = {
   editPaletteSeq: 0,
   editOpSeq: 0,
   editOpInFlight: false,
+  controlsModalOpen: false,
+  capturingActionId: null,
 };
 
+const controlsManager = new ControlSchemeManager();
 const ui = new UIController(dom);
 
 const viewport = new Viewport(dom.viewportWrap, {
+  controlsManager,
   onSelectBlock: handleSelectBlock,
   onEditClick: handleEditClick,
+  onEditStroke: handleEditStroke,
+  onCameraLookModeChange: handleCameraLookModeChange,
 });
 
 const slicer = new Slicer(
@@ -401,6 +430,317 @@ function syncModeChrome() {
 
   syncColorModeControl();
   syncEmptyOverlayCopy();
+  refreshControlsUi();
+}
+
+function refreshControlsUi() {
+  const lookMode = viewport.getCameraLookMode();
+  ui.updateFpsLookButton(lookMode, controlsManager);
+  ui.renderControlsHud(controlsManager, {
+    appMode: state.appMode,
+    cameraLookMode: lookMode,
+    editTool: state.editTool,
+  });
+  if (dom.btnResetCamera) {
+    const homeKey = controlsManager.formatAction("camera.frame_craft");
+    dom.btnResetCamera.title =
+      homeKey && homeKey !== "Unbound"
+        ? `Reset / frame camera (${homeKey})`
+        : "Reset / frame camera";
+  }
+  if (dom.btnControls) {
+    const openKey = controlsManager.formatAction("ui.open_controls");
+    dom.btnControls.title =
+      openKey && openKey !== "Unbound"
+        ? `Configure keyboard & mouse controls (${openKey})`
+        : "Configure keyboard & mouse controls";
+  }
+}
+
+function handleCameraLookModeChange(lookMode) {
+  refreshControlsUi();
+  ui.setStatusMetrics(
+    viewport.visibleCount,
+    viewport.totalCount,
+    viewport.getCameraMode(),
+    slicer.getState(),
+    lookMode
+  );
+}
+
+function setActiveEditTool(tool) {
+  const validTools = new Set([
+    "select",
+    "place",
+    "delete",
+    "eyedropper",
+    "box_fill",
+    "box_hollow",
+    "box_delete",
+    "paint",
+  ]);
+  if (!validTools.has(tool)) return;
+  state.editTool = tool;
+  if (dom.editToolSelect) {
+    dom.editToolSelect.value = tool;
+  }
+  syncViewportEditConfig();
+  refreshControlsUi();
+}
+
+function setEditMirrorState({ enabled = null, axis = null, plane = null } = {}) {
+  if (enabled !== null) {
+    state.editMirror.enabled = Boolean(enabled);
+    if (dom.editMirrorEnabled) {
+      dom.editMirrorEnabled.checked = state.editMirror.enabled;
+    }
+  }
+  if (axis === "x" || axis === "y" || axis === "z") {
+    state.editMirror.axis = axis;
+    if (dom.editMirrorAxis) {
+      dom.editMirrorAxis.value = axis;
+    }
+  }
+  if (plane !== null && Number.isFinite(Number(plane))) {
+    state.editMirror.plane = Number(plane);
+    if (dom.editMirrorPlane) {
+      dom.editMirrorPlane.value = String(state.editMirror.plane);
+    }
+  }
+  syncViewportEditConfig();
+}
+
+function resetEditRotation() {
+  state.editRotationIndex = 0;
+  syncEditChrome(false);
+  syncViewportEditConfig();
+  ui.setStatus("Rotation reset to BLR 0.", "info");
+}
+
+function toggleRenderMode() {
+  const next = state.renderMode === "box" ? "mesh" : "box";
+  if (dom.renderModeSelect) {
+    dom.renderModeSelect.value = next;
+    dom.renderModeSelect.dispatchEvent(new Event("change"));
+  } else {
+    state.renderMode = next;
+    viewport.setRenderMode(next);
+  }
+}
+
+function renderOpenControlsModal() {
+  if (!state.controlsModalOpen) return;
+  ui.renderControlsModal(controlsManager, {
+    capturingActionId: state.capturingActionId,
+    onStartCapture: startBindingCapture,
+    onUnbindAction: (actionId) => {
+      cancelBindingCapture();
+      controlsManager.setBinding(actionId, null);
+      const label = ACTION_META_BY_ID.get(actionId)?.label || actionId;
+      ui.setControlsModalStatus(`Unbound "${label}".`, "info");
+      renderOpenControlsModal();
+    },
+    onSettingChange: (key, val) => {
+      controlsManager.setSetting(key, val);
+    },
+  });
+}
+
+function openControlsModal() {
+  state.controlsModalOpen = true;
+  state.capturingActionId = null;
+  viewport.clearFlyKeys();
+  viewport.cancelEditStroke();
+  dom.controlsModal?.classList.remove("hidden");
+  ui.setControlsModalStatus("", "info");
+  renderOpenControlsModal();
+  dom.btnControlsClose?.focus();
+}
+
+function closeControlsModal() {
+  cancelBindingCapture();
+  state.controlsModalOpen = false;
+  dom.controlsModal?.classList.add("hidden");
+}
+
+let _suppressNextContextMenu = false;
+
+function cancelBindingCapture() {
+  if (!state.capturingActionId) return;
+  state.capturingActionId = null;
+  window.removeEventListener("keydown", _handleCaptureKeyDown, { capture: true });
+  window.removeEventListener("mousedown", _handleCaptureMouseDown, { capture: true });
+  renderOpenControlsModal();
+}
+
+function startBindingCapture(actionId) {
+  if (!ACTION_META_BY_ID.has(actionId)) return;
+  cancelBindingCapture();
+  state.capturingActionId = actionId;
+  const meta = ACTION_META_BY_ID.get(actionId);
+  const isMouse =
+    meta.inputType === "mouse_drag" || meta.inputType === "mouse_click";
+  ui.setControlsModalStatus(
+    isMouse
+      ? `Capturing "${meta.label}": click LMB, MMB, or RMB (hold optional Shift/Alt/Ctrl). Esc cancels, Backspace unbinds.`
+      : `Capturing "${meta.label}": press desired key${meta.inputType === "key" ? " (with optional modifiers)" : ""}. Esc cancels, Backspace unbinds.`,
+    "info"
+  );
+  renderOpenControlsModal();
+  window.addEventListener("keydown", _handleCaptureKeyDown, { capture: true });
+  window.addEventListener("mousedown", _handleCaptureMouseDown, { capture: true });
+}
+
+function _handleCaptureKeyDown(event) {
+  const actionId = state.capturingActionId;
+  if (!actionId) return;
+  const meta = ACTION_META_BY_ID.get(actionId);
+  if (!meta) {
+    cancelBindingCapture();
+    return;
+  }
+
+  event.preventDefault();
+  event.stopPropagation();
+
+  if (event.code === "Escape") {
+    cancelBindingCapture();
+    ui.setControlsModalStatus("Rebind cancelled.", "info");
+    return;
+  }
+
+  if (event.code === "Backspace") {
+    cancelBindingCapture();
+    controlsManager.setBinding(actionId, null);
+    ui.setControlsModalStatus(`Unbound "${meta.label}".`, "info");
+    renderOpenControlsModal();
+    return;
+  }
+
+  if (meta.inputType === "mouse_drag" || meta.inputType === "mouse_click") {
+    return;
+  }
+
+  if (meta.inputType === "key" && isModifierCode(event.code)) {
+    return;
+  }
+
+  const binding =
+    meta.inputType === "key_hold"
+      ? {
+          kind: "key",
+          code: event.code,
+          ctrl: false,
+          shift: false,
+          alt: false,
+          meta: false,
+        }
+      : {
+          kind: "key",
+          code: event.code,
+          ctrl: Boolean(event.ctrlKey),
+          shift: Boolean(event.shiftKey),
+          alt: Boolean(event.altKey),
+          meta: Boolean(event.metaKey),
+        };
+
+  cancelBindingCapture();
+  controlsManager.setBinding(actionId, binding);
+  const conflicts = controlsManager.getConflicts().get(actionId);
+  if (conflicts && conflicts.length > 0) {
+    const names = conflicts
+      .map((id) => ACTION_META_BY_ID.get(id)?.label || id)
+      .join(", ");
+    ui.setControlsModalStatus(
+      `Bound "${meta.label}" to ${controlsManager.formatAction(actionId)} (conflict with ${names}).`,
+      "warn"
+    );
+  } else {
+    ui.setControlsModalStatus(
+      `Bound "${meta.label}" to ${controlsManager.formatAction(actionId)}.`,
+      "ok"
+    );
+  }
+  renderOpenControlsModal();
+}
+
+function _handleCaptureMouseDown(event) {
+  const actionId = state.capturingActionId;
+  if (!actionId) return;
+  const meta = ACTION_META_BY_ID.get(actionId);
+  if (!meta) {
+    cancelBindingCapture();
+    return;
+  }
+
+  if (meta.inputType !== "mouse_drag" && meta.inputType !== "mouse_click") {
+    return;
+  }
+  if (event.button < 0 || event.button > 2) {
+    return;
+  }
+
+  event.preventDefault();
+  event.stopPropagation();
+
+  // Suppress the paired trailing click event so LMB capture cannot click buttons or backdrop underneath
+  const suppressTrailingClick = (clickEv) => {
+    clickEv.preventDefault();
+    clickEv.stopPropagation();
+  };
+  window.addEventListener("click", suppressTrailingClick, {
+    capture: true,
+    once: true,
+  });
+  setTimeout(() => {
+    window.removeEventListener("click", suppressTrailingClick, { capture: true });
+  }, 1000);
+
+  if (event.button === 2) {
+    _suppressNextContextMenu = true;
+    const clearCtxFlag = () => {
+      setTimeout(() => {
+        _suppressNextContextMenu = false;
+      }, 60);
+    };
+    window.addEventListener("mouseup", clearCtxFlag, {
+      capture: true,
+      once: true,
+    });
+    setTimeout(() => {
+      window.removeEventListener("mouseup", clearCtxFlag, { capture: true });
+      _suppressNextContextMenu = false;
+    }, 3000);
+  }
+
+  const binding = {
+    kind: "mouse",
+    gesture: meta.inputType === "mouse_drag" ? "drag" : "click",
+    button: event.button,
+    ctrl: Boolean(event.ctrlKey),
+    shift: Boolean(event.shiftKey),
+    alt: Boolean(event.altKey),
+    meta: Boolean(event.metaKey),
+  };
+
+  cancelBindingCapture();
+  controlsManager.setBinding(actionId, binding);
+  const conflicts = controlsManager.getConflicts().get(actionId);
+  if (conflicts && conflicts.length > 0) {
+    const names = conflicts
+      .map((id) => ACTION_META_BY_ID.get(id)?.label || id)
+      .join(", ");
+    ui.setControlsModalStatus(
+      `Bound "${meta.label}" to ${controlsManager.formatAction(actionId)} (conflict with ${names}).`,
+      "warn"
+    );
+  } else {
+    ui.setControlsModalStatus(
+      `Bound "${meta.label}" to ${controlsManager.formatAction(actionId)}.`,
+      "ok"
+    );
+  }
+  renderOpenControlsModal();
 }
 
 function extractMeshGuids(sceneData) {
@@ -641,7 +981,13 @@ function refreshVisibilityAndMetrics() {
     slicer.getPredicate(),
     statusFilter
   );
-  ui.setStatusMetrics(visibleCount, totalCount, viewport.getCameraMode(), sliceState);
+  ui.setStatusMetrics(
+    visibleCount,
+    totalCount,
+    viewport.getCameraMode(),
+    sliceState,
+    viewport.getCameraLookMode()
+  );
 }
 
 function handleSliceChange() {
@@ -955,7 +1301,8 @@ async function loadMeshesForScene(
       viewport.visibleCount,
       viewport.totalCount,
       viewport.getCameraMode(),
-      slicer.getState()
+      slicer.getState(),
+      viewport.getCameraLookMode()
     );
 
     if (customStatus && customStatus.text) {
@@ -2314,6 +2661,73 @@ async function handleEditClick(info) {
   }
 }
 
+async function handleEditStroke(info) {
+  if (state.appMode !== "edit" || !info) return;
+  const ws = state.activeWorkspace;
+  if (!ws?.workspace_id) {
+    ui.setStatus("Open a blueprint copy or start a New Blank craft first.", "warn");
+    return;
+  }
+
+  const mirror = getEditMirrorPayload();
+
+  if (info.tool === "place") {
+    if (!state.editSelectedBlock?.guid) {
+      ui.setStatus("Choose a block from the palette first.", "warn");
+      return;
+    }
+    const positions = Array.isArray(info.positions) ? info.positions : [];
+    if (positions.length === 0) return;
+    await executeEditorOp({
+      type: "place_blocks",
+      construct_index: Number.isInteger(info.constructIndex)
+        ? info.constructIndex
+        : state.editActiveConstructIndex,
+      blocks: positions.map((pos) => ({
+        guid: state.editSelectedBlock.guid,
+        position: pos,
+        rotation_index: state.editRotationIndex,
+        color_index: state.editColorIndex,
+      })),
+      overwrite: Boolean(state.editOverwrite),
+      mirror,
+    });
+    return;
+  }
+
+  if (info.tool === "delete") {
+    const blockIndices = Array.isArray(info.blockIndices)
+      ? info.blockIndices
+      : [];
+    if (blockIndices.length === 0 || !Number.isInteger(info.constructIndex)) {
+      return;
+    }
+    await executeEditorOp({
+      type: "delete_blocks",
+      construct_index: info.constructIndex,
+      block_indices: blockIndices,
+      mirror,
+    });
+    return;
+  }
+
+  if (info.tool === "paint") {
+    const blockIndices = Array.isArray(info.blockIndices)
+      ? info.blockIndices
+      : [];
+    if (blockIndices.length === 0 || !Number.isInteger(info.constructIndex)) {
+      return;
+    }
+    await executeEditorOp({
+      type: "paint_region",
+      construct_index: info.constructIndex,
+      color_index: state.editColorIndex,
+      block_indices: blockIndices,
+      mirror,
+    });
+  }
+}
+
 async function handleEditRefit() {
   const ws = state.activeWorkspace;
   if (!ws?.workspace_id) {
@@ -2658,7 +3072,8 @@ function wireControls() {
       viewport.visibleCount,
       viewport.totalCount,
       viewport.getCameraMode(),
-      slicer.getState()
+      slicer.getState(),
+      viewport.getCameraLookMode()
     );
     const currentScene =
       state.appMode === "diff"
@@ -2711,6 +3126,109 @@ function wireControls() {
 
   dom.btnResetCamera?.addEventListener("click", () => {
     viewport.resetCamera();
+  });
+
+  dom.btnFpsLook?.addEventListener("click", () => {
+    const mode = viewport.toggleCameraLookMode();
+    ui.setStatus(
+      mode === "fps"
+        ? "FPS Mouse-Look enabled (drag to look in place, WASD/Space/C to fly)."
+        : "Orbit camera mode enabled.",
+      "info"
+    );
+  });
+
+  dom.btnControls?.addEventListener("click", () => {
+    openControlsModal();
+  });
+
+  dom.btnControlsClose?.addEventListener("click", () => {
+    closeControlsModal();
+  });
+
+  dom.controlsModalBackdrop?.addEventListener("click", () => {
+    closeControlsModal();
+  });
+
+  dom.btnControlsHudToggle?.addEventListener("click", () => {
+    const collapsed = Boolean(controlsManager.getSetting("hudCollapsed"));
+    controlsManager.setSetting("hudCollapsed", !collapsed);
+  });
+
+  dom.controlsPresetSelect?.addEventListener("change", () => {
+    cancelBindingCapture();
+    const id = dom.controlsPresetSelect.value;
+    if (controlsManager.applyPreset(id)) {
+      ui.setControlsModalStatus(`Switched preset to "${dom.controlsPresetSelect.selectedOptions?.[0]?.textContent || id}".`, "ok");
+      renderOpenControlsModal();
+    }
+  });
+
+  dom.btnControlsReset?.addEventListener("click", () => {
+    cancelBindingCapture();
+    controlsManager.resetCurrentPreset();
+    ui.setControlsModalStatus("Reset preset bindings and sensitivities to defaults.", "ok");
+    renderOpenControlsModal();
+  });
+
+  dom.btnControlsExport?.addEventListener("click", () => {
+    const payload = JSON.stringify(controlsManager.exportConfig(), null, 2);
+    const blob = new Blob([payload], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `ftd_cad_controls_${controlsManager.preset}.json`;
+    link.rel = "noopener";
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    ui.setControlsModalStatus("Exported controls JSON.", "ok");
+  });
+
+  dom.btnControlsImport?.addEventListener("click", () => {
+    dom.controlsImportFile?.click();
+  });
+
+  dom.controlsImportFile?.addEventListener("change", async () => {
+    const file = dom.controlsImportFile.files?.[0];
+    dom.controlsImportFile.value = "";
+    if (!file) return;
+    if (file.size > 256 * 1024) {
+      ui.setControlsModalStatus(
+        "Import failed: controls JSON file exceeds 256 KB limit.",
+        "error"
+      );
+      return;
+    }
+    try {
+      const text = await file.text();
+      cancelBindingCapture();
+      controlsManager.importConfig(text);
+      ui.setControlsModalStatus(`Imported controls from "${file.name}".`, "ok");
+      renderOpenControlsModal();
+    } catch (err) {
+      ui.setControlsModalStatus(
+        `Import failed: ${err?.message || err}`,
+        "error"
+      );
+    }
+  });
+
+  window.addEventListener(
+    "contextmenu",
+    (event) => {
+      if (_suppressNextContextMenu) {
+        event.preventDefault();
+        _suppressNextContextMenu = false;
+      }
+    },
+    { capture: true }
+  );
+
+  controlsManager.subscribe(() => {
+    viewport.syncControlScheme();
+    refreshControlsUi();
   });
 
   dom.btnCloseInspector?.addEventListener("click", () => {
@@ -2869,14 +3387,8 @@ function wireControls() {
 
   dom.editToolSelect?.addEventListener("change", () => {
     state.editTool = dom.editToolSelect.value || "place";
-    if (
-      state.editTool !== "box_fill" &&
-      state.editTool !== "box_hollow" &&
-      state.editTool !== "box_delete"
-    ) {
-      // Keep any existing box selection intact for "Selected box only" material refit
-    }
     syncViewportEditConfig();
+    refreshControlsUi();
   });
 
   dom.editOverwrite?.addEventListener("change", () => {
@@ -2936,43 +3448,73 @@ function wireControls() {
   dom.btnEditDownload?.addEventListener("click", handleEditDownload);
   dom.btnEditSaveCopy?.addEventListener("click", handleEditSaveCopy);
 
-  // Edit mode keyboard shortcuts (strictly ignored when typing inside form controls)
-  window.addEventListener("keydown", (event) => {
-    if (state.appMode !== "edit") return;
-    const target = event.target;
-    if (
-      target &&
-      (target.tagName === "INPUT" ||
-        target.tagName === "TEXTAREA" ||
-        target.tagName === "SELECT" ||
-        target.isContentEditable)
-    ) {
-      return;
+  // Clear held fly keys whenever focus enters form inputs or select dropdowns
+  document.addEventListener("focusin", (event) => {
+    if (isEditableTarget(event.target)) {
+      viewport.clearFlyKeys();
     }
+  });
 
-    const key = event.key;
-    const lower = typeof key === "string" ? key.toLowerCase() : "";
-    const mod = event.ctrlKey || event.metaKey;
+  const REPEATABLE_KEY_ACTIONS = new Set([
+    "view.slice_prev",
+    "view.slice_next",
+    "edit.undo",
+    "edit.redo",
+  ]);
+  const FLY_PREVENT_DEFAULT_CODES = new Set([
+    "Space",
+    "AltLeft",
+    "AltRight",
+    "ArrowUp",
+    "ArrowDown",
+    "ArrowLeft",
+    "ArrowRight",
+    "PageUp",
+    "PageDown",
+    "Tab",
+  ]);
 
-    if (mod && !event.altKey) {
-      if (lower === "z") {
+  // Configurable global + CAD keyboard shortcuts & fly-camera tracking
+  window.addEventListener("keydown", (event) => {
+    if (state.capturingActionId) return;
+
+    if (state.controlsModalOpen) {
+      if (event.code === "Escape") {
         event.preventDefault();
-        if (event.shiftKey) {
-          handleEditRedo();
-        } else {
-          handleEditUndo();
-        }
-      } else if (lower === "y") {
-        event.preventDefault();
-        handleEditRedo();
+        closeControlsModal();
       }
       return;
     }
 
-    if (event.altKey) return;
+    if (isEditableTarget(event.target)) {
+      return;
+    }
 
-    if (key === "Escape") {
-      if (state.editBoxCornerA || state.editBoxCornerB) {
+    // Track continuous fly-camera keys (allow bare Ctrl/Meta if explicitly bound to a fly hold action,
+    // while still blocking Ctrl+C/Ctrl+Z/Ctrl+W chords from triggering non-modifier fly keys)
+    const isBoundFlyKey = controlsManager.isFlyKeyCode(event.code);
+    const allowFlyKey =
+      isBoundFlyKey &&
+      (isModifierCode(event.code) || (!event.ctrlKey && !event.metaKey));
+    if (allowFlyKey) {
+      if (FLY_PREVENT_DEFAULT_CODES.has(event.code)) {
+        event.preventDefault();
+      }
+      viewport.handleFlyKeyDown(event.code);
+      if (
+        !controlsManager.matchKeyAction(event, { appMode: state.appMode })
+      ) {
+        return;
+      }
+    }
+
+    if (event.code === "Escape") {
+      if (viewport.cancelEditStroke()) {
+        event.preventDefault();
+        ui.setStatus("Cancelled continuous edit stroke.", "info");
+        return;
+      }
+      if (state.appMode === "edit" && (state.editBoxCornerA || state.editBoxCornerB)) {
         event.preventDefault();
         state.editBoxCornerA = null;
         state.editBoxCornerB = null;
@@ -2983,19 +3525,121 @@ function wireControls() {
       return;
     }
 
-    if (lower === "r") {
+    const actionId = controlsManager.matchKeyAction(event, {
+      appMode: state.appMode,
+    });
+    if (!actionId) return;
+
+    if (event.repeat && !REPEATABLE_KEY_ACTIONS.has(actionId)) {
       event.preventDefault();
-      rotateEditSelection("y", event.shiftKey ? -1 : 1);
-    } else if (lower === "q") {
-      event.preventDefault();
-      rotateEditSelection("z", -1);
-    } else if (lower === "e") {
-      event.preventDefault();
-      rotateEditSelection("z", 1);
-    } else if (lower === "t") {
-      event.preventDefault();
-      rotateEditSelection("x", event.shiftKey ? -1 : 1);
+      return;
     }
+
+    event.preventDefault();
+
+    switch (actionId) {
+      case "camera.toggle_fps_look": {
+        const mode = viewport.toggleCameraLookMode();
+        ui.setStatus(
+          mode === "fps"
+            ? "FPS Mouse-Look enabled."
+            : "Orbit camera mode enabled.",
+          "info"
+        );
+        break;
+      }
+      case "camera.frame_craft":
+        viewport.resetCamera();
+        break;
+      case "camera.frame_selected":
+        if (!viewport.focusSelectedBlock()) {
+          ui.setStatus("Select a block first to frame it.", "info");
+        }
+        break;
+      case "view.toggle_slicer":
+        slicer.setEnabled(!slicer.getState().enabled);
+        break;
+      case "view.slice_prev":
+        slicer.step(-1);
+        break;
+      case "view.slice_next":
+        slicer.step(1);
+        break;
+      case "view.toggle_render_mode":
+        toggleRenderMode();
+        break;
+      case "ui.open_controls":
+        openControlsModal();
+        break;
+      case "tool.place":
+        setActiveEditTool("place");
+        break;
+      case "tool.delete":
+        setActiveEditTool("delete");
+        break;
+      case "tool.eyedropper":
+        setActiveEditTool("eyedropper");
+        break;
+      case "tool.box_fill":
+        setActiveEditTool("box_fill");
+        break;
+      case "tool.box_hollow":
+        setActiveEditTool("box_hollow");
+        break;
+      case "tool.box_delete":
+        setActiveEditTool("box_delete");
+        break;
+      case "tool.paint":
+        setActiveEditTool("paint");
+        break;
+      case "tool.select":
+        setActiveEditTool("select");
+        break;
+      case "edit.rotate_yaw_cw":
+        rotateEditSelection("y", 1);
+        break;
+      case "edit.rotate_yaw_ccw":
+        rotateEditSelection("y", -1);
+        break;
+      case "edit.rotate_pitch":
+        rotateEditSelection("x", 1);
+        break;
+      case "edit.rotate_roll":
+        rotateEditSelection("z", 1);
+        break;
+      case "edit.rotate_reset":
+        resetEditRotation();
+        break;
+      case "edit.toggle_mirror":
+        setEditMirrorState({ enabled: !state.editMirror.enabled });
+        ui.setStatus(
+          state.editMirror.enabled
+            ? `Mirror symmetry ON (${state.editMirror.axis.toUpperCase()} = ${state.editMirror.plane}).`
+            : "Mirror symmetry OFF.",
+          "info"
+        );
+        break;
+      case "edit.cycle_mirror_axis": {
+        const order = ["x", "y", "z"];
+        const nextAxis =
+          order[(order.indexOf(state.editMirror.axis) + 1) % order.length];
+        setEditMirrorState({ axis: nextAxis });
+        ui.setStatus(`Mirror axis set to ${nextAxis.toUpperCase()}.`, "info");
+        break;
+      }
+      case "edit.undo":
+        handleEditUndo();
+        break;
+      case "edit.redo":
+        handleEditRedo();
+        break;
+      default:
+        break;
+    }
+  });
+
+  window.addEventListener("keyup", (event) => {
+    viewport.handleFlyKeyUp(event.code);
   });
 
   dom.blueprintSearch?.addEventListener("input", () => {
@@ -3073,7 +3717,14 @@ async function init() {
   ui.renderLintFindings(null);
   ui.populateEditColorSelector(null, 0);
   syncEditChrome(false);
-  ui.setStatusMetrics(0, 0, viewport.getCameraMode(), slicer.getState());
+  refreshControlsUi();
+  ui.setStatusMetrics(
+    0,
+    0,
+    viewport.getCameraMode(),
+    slicer.getState(),
+    viewport.getCameraLookMode()
+  );
   ui.setStatus("Connecting to FtD CAD backend...", "info");
 
   const [catalogResult, listResult] = await Promise.allSettled([

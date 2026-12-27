@@ -1,3 +1,13 @@
+import {
+  ACTION_META_BY_ID,
+  CONTROL_ACTIONS,
+  CONTROL_CATEGORIES,
+  PRESET_DEFINITIONS,
+  PRESET_ORDER,
+  SETTING_LIMITS,
+  formatBinding,
+} from "./controls.js";
+
 function el(tag, props = {}, ...children) {
   const node = document.createElement(tag);
   for (const [key, value] of Object.entries(props || {})) {
@@ -2406,7 +2416,13 @@ export class UIController {
     }
   }
 
-  setStatusMetrics(visibleCount, totalCount, cameraMode, sliceState = null) {
+  setStatusMetrics(
+    visibleCount,
+    totalCount,
+    cameraMode,
+    sliceState = null,
+    cameraLookMode = "orbit"
+  ) {
     const node = this.dom.statusMetrics;
     if (!node) return;
     clear(node);
@@ -2416,17 +2432,370 @@ export class UIController {
         ? `${fmtInt(visibleCount)} / ${fmtInt(totalCount)} blocks`
         : "0 blocks";
 
-    let modeText = "Camera: perspective";
+    const lookSuffix = cameraLookMode === "fps" ? " (FPS Look)" : "";
+    let modeText = `Camera: perspective${lookSuffix}`;
     if (cameraMode === "ortho2d" && sliceState) {
       modeText = `Camera: 2D ortho (${sliceState.axis.toUpperCase()} = ${sliceState.value} m)`;
     } else if (sliceState?.enabled) {
       const modeLabel = sliceState.mode === "layer" ? "1m layer" : "3D clip";
-      modeText = `Camera: perspective · ${modeLabel} (${sliceState.axis.toUpperCase()} = ${sliceState.value} m)`;
+      modeText = `Camera: perspective${lookSuffix} · ${modeLabel} (${sliceState.axis.toUpperCase()} = ${sliceState.value} m)`;
     }
 
     node.appendChild(document.createTextNode(countText));
     node.appendChild(el("span", { className: "status-divider", text: "/" }));
     node.appendChild(document.createTextNode(modeText));
+  }
+
+  updateFpsLookButton(lookMode, controlsManager = null) {
+    const btn = this.dom.btnFpsLook;
+    if (!btn) return;
+    const isFps = lookMode === "fps";
+    btn.classList.toggle("button-toggle-active", isFps);
+    btn.setAttribute("aria-pressed", String(isFps));
+    const shortcut = controlsManager
+      ? controlsManager.formatAction("camera.toggle_fps_look")
+      : "L";
+    const keyHint = shortcut && shortcut !== "Unbound" ? ` (${shortcut})` : "";
+    btn.textContent = isFps ? "FPS Look: ON" : "FPS Look";
+    btn.title = isFps
+      ? `FPS mouse-look active — click or press${keyHint} to return to Orbit`
+      : `Toggle FPS mouse-look mode${keyHint}`;
+  }
+
+  renderControlsHud(
+    controlsManager,
+    { appMode = "inspect", cameraLookMode = "orbit", editTool = "place" } = {}
+  ) {
+    const hud = this.dom.controlsHud;
+    const itemsEl = this.dom.controlsHudItems;
+    const toggleBtn = this.dom.btnControlsHudToggle;
+    if (!hud || !itemsEl || !controlsManager) return;
+
+    const collapsed = Boolean(controlsManager.getSetting("hudCollapsed"));
+    hud.classList.toggle("collapsed", collapsed);
+    if (toggleBtn) {
+      toggleBtn.textContent = collapsed ? "Show hints" : "Hide hints";
+      toggleBtn.setAttribute("aria-expanded", String(!collapsed));
+    }
+
+    clear(itemsEl);
+    const chips = [];
+    const addChip = (keyText, desc, extraClass = "") => {
+      if (!keyText || keyText === "Unbound") return;
+      chips.push(
+        el(
+          "span",
+          { className: extraClass ? `hud-chip ${extraClass}` : "hud-chip" },
+          el("kbd", { text: keyText }),
+          el("span", { text: desc })
+        )
+      );
+    };
+
+    const orbitLabel = controlsManager.formatAction("camera.orbit");
+    const panLabel = controlsManager.formatAction("camera.pan");
+    addChip(orbitLabel, cameraLookMode === "fps" ? "Look" : "Orbit");
+    addChip(panLabel, cameraLookMode === "fps" ? "Strafe" : "Pan");
+
+    const fW = controlsManager.formatAction("camera.fly_forward");
+    const fA = controlsManager.formatAction("camera.fly_left");
+    const fS = controlsManager.formatAction("camera.fly_backward");
+    const fD = controlsManager.formatAction("camera.fly_right");
+    const fU = controlsManager.formatAction("camera.fly_up");
+    const fDn = controlsManager.formatAction("camera.fly_down");
+    const wasdCombo = [fW, fA, fS, fD].filter((k) => k && k !== "Unbound").join("");
+    const vertCombo = [fU, fDn].filter((k) => k && k !== "Unbound").join("/");
+    const flyText = [wasdCombo, vertCombo].filter(Boolean).join(" + ");
+    if (flyText) addChip(flyText, "Fly");
+
+    const fpsKey = controlsManager.formatAction("camera.toggle_fps_look");
+    addChip(
+      fpsKey,
+      cameraLookMode === "fps" ? "FPS ON" : "FPS Look",
+      cameraLookMode === "fps" ? "hud-chip-fps" : ""
+    );
+
+    if (appMode === "edit") {
+      const primaryBind = controlsManager.getBinding("edit.primary");
+      const canDrag =
+        primaryBind &&
+        (editTool === "place" || editTool === "delete" || editTool === "paint") &&
+        controlsManager.canStartContinuousEditDrag({
+          button: primaryBind.button,
+          ctrlKey: primaryBind.ctrl,
+          shiftKey: primaryBind.shift,
+          altKey: primaryBind.alt,
+          metaKey: primaryBind.meta,
+        });
+      const primaryKey = controlsManager.formatAction("edit.primary", {
+        compact: true,
+      });
+      const toolActionLabel =
+        editTool === "place"
+          ? canDrag
+            ? "Place / Drag"
+            : "Place"
+          : editTool === "delete"
+            ? canDrag
+              ? "Delete / Drag"
+              : "Delete"
+            : editTool === "paint"
+              ? canDrag
+                ? "Paint / Drag"
+                : "Paint"
+              : editTool === "select"
+                ? "Select"
+                : "Tool";
+      addChip(primaryKey, toolActionLabel);
+      addChip(
+        controlsManager.formatAction("edit.quick_delete"),
+        "Quick Del"
+      );
+      addChip(
+        controlsManager.formatAction("edit.quick_eyedropper"),
+        "Eyedrop"
+      );
+      const rotKeys = [
+        controlsManager.formatAction("edit.rotate_yaw_cw"),
+        controlsManager.formatAction("edit.rotate_pitch"),
+        controlsManager.formatAction("edit.rotate_roll"),
+      ]
+        .filter((k) => k && k !== "Unbound")
+        .join("/");
+      if (rotKeys) addChip(rotKeys, "Rotate");
+      addChip(controlsManager.formatAction("edit.toggle_mirror"), "Mirror");
+    } else {
+      addChip(controlsManager.formatAction("camera.frame_craft"), "Frame");
+      addChip(controlsManager.formatAction("view.toggle_slicer"), "Slice");
+      addChip(controlsManager.formatAction("view.toggle_render_mode"), "Mesh/Box");
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const chip of chips) {
+      frag.appendChild(chip);
+    }
+    itemsEl.appendChild(frag);
+  }
+
+  setControlsModalStatus(message, level = "info") {
+    const node = this.dom.controlsModalStatus;
+    if (!node) return;
+    node.textContent = message || "";
+    if (level === "error") {
+      node.style.color = "#ff9292";
+    } else if (level === "warn") {
+      node.style.color = "#fbbf24";
+    } else if (level === "ok") {
+      node.style.color = "#7ee0ae";
+    } else {
+      node.style.color = "var(--muted)";
+    }
+  }
+
+  renderControlsModal(
+    controlsManager,
+    {
+      capturingActionId = null,
+      onStartCapture = null,
+      onUnbindAction = null,
+      onSettingChange = null,
+    } = {}
+  ) {
+    if (!controlsManager) return;
+
+    // 1. Preset select & description
+    const presetSelect = this.dom.controlsPresetSelect;
+    if (presetSelect) {
+      if (presetSelect.options.length !== PRESET_ORDER.length) {
+        clear(presetSelect);
+        for (const id of PRESET_ORDER) {
+          const def = PRESET_DEFINITIONS[id];
+          presetSelect.appendChild(
+            el("option", { value: def.id, text: def.label })
+          );
+        }
+      }
+      presetSelect.value = controlsManager.preset;
+    }
+    if (this.dom.controlsPresetDesc) {
+      const def =
+        PRESET_DEFINITIONS[controlsManager.preset] || PRESET_DEFINITIONS.ftd;
+      this.dom.controlsPresetDesc.textContent = def.description;
+    }
+
+    // 2. Settings sliders & checkbox
+    const settingsGrid = this.dom.controlsSettingsGrid;
+    if (settingsGrid) {
+      clear(settingsGrid);
+      const frag = document.createDocumentFragment();
+      for (const [key, spec] of Object.entries(SETTING_LIMITS)) {
+        const val = Number(controlsManager.getSetting(key));
+        const valSpan = el("span", {
+          className: "controls-setting-val",
+          text:
+            key === "flySpeed"
+              ? `${Math.round(val)} m/s`
+              : `${val.toFixed(spec.step < 0.1 ? 2 : 1)}×`,
+        });
+        const slider = el("input", {
+          type: "range",
+          min: String(spec.min),
+          max: String(spec.max),
+          step: String(spec.step),
+          value: String(val),
+          "aria-label": spec.label,
+          onInput: () => {
+            const next = Number(slider.value);
+            if (!Number.isFinite(next)) return;
+            valSpan.textContent =
+              key === "flySpeed"
+                ? `${Math.round(next)} m/s`
+                : `${next.toFixed(spec.step < 0.1 ? 2 : 1)}×`;
+            if (typeof onSettingChange === "function") {
+              onSettingChange(key, next);
+            }
+          },
+        });
+        frag.appendChild(
+          el(
+            "div",
+            { className: "controls-setting-card" },
+            el(
+              "div",
+              { className: "controls-setting-head" },
+              el("span", { text: spec.label }),
+              valSpan
+            ),
+            slider
+          )
+        );
+      }
+
+      const invertCheck = el("input", {
+        type: "checkbox",
+        checked: Boolean(controlsManager.getSetting("invertFpsY")),
+        onChange: () => {
+          if (typeof onSettingChange === "function") {
+            onSettingChange("invertFpsY", invertCheck.checked);
+          }
+        },
+      });
+      frag.appendChild(
+        el(
+          "label",
+          { className: "controls-setting-card controls-setting-check" },
+          el("span", { text: "Invert FPS mouse-look Y axis" }),
+          invertCheck
+        )
+      );
+      settingsGrid.appendChild(frag);
+    }
+
+    // 3. Categorized bindings list with conflict detection
+    const listEl = this.dom.controlsBindingsList;
+    if (listEl) {
+      clear(listEl);
+      const conflicts = controlsManager.getConflicts();
+      const frag = document.createDocumentFragment();
+
+      for (const cat of CONTROL_CATEGORIES) {
+        const actions = CONTROL_ACTIONS.filter((a) => a.category === cat.id);
+        if (actions.length === 0) continue;
+
+        const block = el(
+          "div",
+          { className: "controls-category-block" },
+          el("div", { className: "controls-category-title", text: cat.label })
+        );
+
+        for (const action of actions) {
+          const primary = controlsManager.getBinding(action.id);
+          const secondary = controlsManager.getSecondaryBinding(action.id);
+          const isCapturing = capturingActionId === action.id;
+          const conflictIds = conflicts.get(action.id) || [];
+          const conflictNames = conflictIds
+            .map((id) => ACTION_META_BY_ID.get(id)?.label || id)
+            .join(", ");
+
+          const primaryText = formatBinding(primary);
+          const btnText = isCapturing
+            ? action.inputType === "mouse_drag" ||
+              action.inputType === "mouse_click"
+              ? "Click LMB/MMB/RMB…"
+              : "Press key…"
+            : secondary
+              ? `${primaryText} / ${formatBinding(secondary)}`
+              : primaryText;
+
+          const captureBtn = el("button", {
+            type: "button",
+            className: [
+              "controls-capture-btn",
+              !primary && !isCapturing ? "unbound" : "",
+              isCapturing ? "capturing" : "",
+            ]
+              .filter(Boolean)
+              .join(" "),
+            text: btnText,
+            title: isCapturing
+              ? "Press Esc to cancel or Backspace to unbind"
+              : `Rebind "${action.label}"`,
+            onClick: (ev) => {
+              ev.stopPropagation();
+              if (typeof onStartCapture === "function") {
+                onStartCapture(action.id);
+              }
+            },
+          });
+
+          const unbindBtn = el("button", {
+            type: "button",
+            className: "controls-unbind-btn",
+            text: "×",
+            title: `Unbind "${action.label}"`,
+            "aria-label": `Unbind ${action.label}`,
+            disabled: !primary && !secondary,
+            onClick: (ev) => {
+              ev.stopPropagation();
+              if (typeof onUnbindAction === "function") {
+                onUnbindAction(action.id);
+              }
+            },
+          });
+
+          block.appendChild(
+            el(
+              "div",
+              {
+                className:
+                  conflictIds.length > 0
+                    ? "controls-bind-row conflict"
+                    : "controls-bind-row",
+              },
+              el(
+                "div",
+                { className: "controls-bind-info" },
+                el("span", {
+                  className: "controls-bind-label",
+                  text: action.label,
+                }),
+                conflictIds.length > 0
+                  ? el("span", {
+                      className: "controls-bind-conflict",
+                      text: `Conflict with: ${conflictNames}`,
+                    })
+                  : null
+              ),
+              el("div", { className: "controls-bind-actions" }, captureBtn, unbindBtn)
+            )
+          );
+        }
+
+        frag.appendChild(block);
+      }
+
+      listEl.appendChild(frag);
+    }
   }
 
   populateEditSourceSelector(files, uploadedBlueprints, preferredKey = "") {
