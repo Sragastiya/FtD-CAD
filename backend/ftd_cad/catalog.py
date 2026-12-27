@@ -15,8 +15,135 @@ from typing import Any
 
 from .config import Settings
 
-CATALOG_SCHEMA_VERSION = 3
+CATALOG_SCHEMA_VERSION = 4
 SKIP_NON_CORE_MOD_NAMES: frozenset[str] = frozenset({"ExampleMod", "UI"})
+
+DECORATION_CLASS_NAMES: frozenset[str] = frozenset({
+    "Mimic",
+    "Mimic RubberBlock",
+    "DecorationPivot",
+    "HologramProjector",
+    "LightFitting",
+    "SpotLightFitting",
+    "MovingLight",
+    "SignPost",
+    "PosterHolder",
+    "VideoBlock",
+    "DisplayPanel",
+    "SoundBlock",
+    "TrailGenerator",
+    "SmokeGenerator",
+    "Podium",
+    "GuideSpawner",
+    "HelpPageSpawner",
+    "UsefulSpawnerBlock",
+    "ScentedCandleHolder",
+    "ScentedCandleHolderSafe",
+})
+
+HEART_CLASS_NAMES: frozenset[str] = frozenset({
+    "AIMainframe",
+    "HeartStone",
+    "FortressController",
+})
+
+VOLATILE_EXPLOSIVE_CLASS_NAMES: frozenset[str] = frozenset({
+    "AmmoBarrel",
+    "AdvCannonAmmoClip",
+    "AdvCannonAutoloader",
+    "AdvCannonBeltFeedAutoloader",
+    "CannonExplosiveWarhead",
+    "CannonFragWarhead",
+    "CannonIncendiaryWarhead",
+    "CannonEmpWarhead",
+    "SteamBoiler",
+    "AprilFirst",
+    "BoomBlock",
+    "FlamerTank",
+    "FlamerTankLarge",
+})
+
+VOLATILE_STORAGE_CLASS_NAMES: frozenset[str] = frozenset({
+    "Battery",
+    "FuelTank",
+})
+
+WEAPON_CLASS_NAMES: frozenset[str] = frozenset({
+    "AdvCannonFiringPiece",
+    "CannonFiringPiece",
+    "MissileControl",
+    "LaserCombiner",
+    "ShortRangeLaser",
+    "LaserMultipurpose",
+    "LaserCavity",
+    "ParticleCannonCloseRange",
+    "ParticleCannonMeleeLens",
+    "ParticleCannonScatter",
+    "ParticleCannonSniperAsymmetric",
+    "ParticleCannonSniperAsymmetricMirror",
+    "ParticleCannonSniperRearInputs",
+    "ParticleCannonSniperSymmetric",
+    "ParticleCannonVertical",
+    "PlasmaGenerator",
+    "PlasmaChamber",
+    "FlamerMainForward",
+    "FlamerMainSwivel",
+    "WorldWarCannon",
+    "WorldWarCannonCustomShells",
+    "Laser",
+    "Drill",
+})
+
+ENGINE_CLASS_NAMES: frozenset[str] = frozenset({
+    "EngineModelBlock",
+    "FuelEngineCylinderBlock",
+    "FuelEngineCrankBlock",
+    "SteamBoilerController",
+    "SteamCrankGenerator",
+    "SteamTurbineGenerator",
+    "SteamCrankPistonStandard",
+    "SteamCrankPistonSerial",
+    "SteamCrankPistonSerialMirror",
+    "SteamCrankPistonParallel",
+    "ElectricEngine",
+    "RTG",
+    "JetController",
+    "JetGenerator",
+    "JetCombuster",
+    "WarpDriveController",
+})
+
+SUBCONSTRUCT_MOUNT_CLASS_NAMES: frozenset[str] = frozenset({
+    "Turret360Precision",
+    "Turret360PrecisionSubConstructable",
+    "BallTurret",
+    "PrecisionSpinBlock",
+    "PrecisionSpinBlockSubConstructable",
+    "TelescopicPiston",
+    "TelescopicPistonSubConstructable",
+    "BallJoint",
+    "BallJointSubConstructable",
+    "Separator",
+    "AttachmentPoint",
+})
+
+NON_ARMOR_STRUCTURAL_CATEGORIES: frozenset[str] = frozenset({
+    "Core_AI",
+    "Core_APS",
+    "Core_CRAM",
+    "Core_Missile",
+    "Core_Laser",
+    "Core_Plasma",
+    "Core_Flamer",
+    "Core_SimpleWeapon",
+    "Core_FuelEngine",
+    "Core_SteamEngine",
+    "Core_Resource",
+    "Core_Constructs",
+    "Core_Misc",
+    "Core_Decorations",
+    "Core_Candle",
+})
 
 CATEGORY_LABELS: dict[str, str] = {
     "Core_ACDeco": "Armour Deco",
@@ -244,6 +371,76 @@ def _read_json_utf8(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
+def _extract_class_name(raw: dict[str, Any]) -> str:
+    code = raw.get("Code")
+    if isinstance(code, dict):
+        cls_name = code.get("ClassName")
+        if isinstance(cls_name, str):
+            return cls_name.strip()
+    return ""
+
+
+def derive_item_roles(
+    *,
+    class_name: str,
+    category: str,
+    display_name: str,
+    raw_name: str,
+    armour_class: float,
+    flags: dict[str, Any],
+) -> list[str]:
+    """Derive canonical Tier 3 vulnerability-linter roles from verified FtD item metadata."""
+    roles: set[str] = set()
+    cls = (class_name or "").strip()
+    name_lower = f"{display_name} {raw_name}".lower()
+
+    is_decoration = (
+        cls in DECORATION_CLASS_NAMES
+        or category == "Core_Candle"
+        or (category == "Core_Decorations" and cls not in ("StandardDoor", "StandardDoorMirrored"))
+        or (category == "Core_ACDeco" and cls == "")
+    )
+    if is_decoration:
+        roles.add("decoration")
+
+    if not is_decoration:
+        is_armor = (
+            (category == "Core_Structural" and cls != "LightBlock" and armour_class >= 3.0)
+            or (category == "Core_Struts" and armour_class >= 8.0)
+            or (category == "Core_ACDeco" and cls in ("Plate", "Applique", "MovingDoor"))
+            or (category == "Core_NuclearEngine" and cls == "Block" and "containment" in name_lower)
+            or (
+                bool(flags.get("structural_component"))
+                and armour_class >= 8.0
+                and category not in NON_ARMOR_STRUCTURAL_CATEGORIES
+            )
+        )
+        if is_armor:
+            roles.add("armor")
+
+    if cls in HEART_CLASS_NAMES:
+        roles.add("heart")
+
+    is_empty_storage = "(empty)" in name_lower or ", empty)" in name_lower
+    if not is_empty_storage:
+        if cls in VOLATILE_EXPLOSIVE_CLASS_NAMES:
+            roles.add("volatile")
+            roles.add("volatile_explosive")
+        elif cls in VOLATILE_STORAGE_CLASS_NAMES:
+            roles.add("volatile")
+
+    if cls in WEAPON_CLASS_NAMES:
+        roles.add("weapon")
+
+    if cls in ENGINE_CLASS_NAMES:
+        roles.add("engine")
+
+    if cls in SUBCONSTRUCT_MOUNT_CLASS_NAMES:
+        roles.add("subconstruct_mount")
+
+    return sorted(roles)
+
+
 def _extract_mesh_guid(raw: dict[str, Any]) -> str | None:
     mr = raw.get("MeshReference")
     if not isinstance(mr, dict):
@@ -377,6 +574,8 @@ class CatalogItem:
     is_dup: bool = False
     base_guid: str | None = None
     mesh_guid: str | None = None
+    class_name: str = ""
+    roles: list[str] = field(default_factory=list)
 
     @property
     def extents(self) -> tuple[float, float, float]:
@@ -414,6 +613,8 @@ class CatalogItem:
             is_dup=bool(data.get("is_dup", False)),
             base_guid=data.get("base_guid"),
             mesh_guid=str(mesh_guid) if mesh_guid else None,
+            class_name=str(data.get("class_name") or ""),
+            roles=[str(r) for r in (data.get("roles") or [])],
         )
 
 
@@ -702,6 +903,17 @@ class Catalog:
                     )
                     # Ensure a user mod base item cleanly overrides any earlier ItemDup of the same GUID.
                     raw_dups.pop(guid, None)
+                    armour_val = _safe_finite_float(raw.get("ArmourClass"), 0.0)
+                    item_flags = _extract_flags(raw.get("ExtraSettings"))
+                    item_class = _extract_class_name(raw)
+                    item_roles = derive_item_roles(
+                        class_name=item_class,
+                        category=category,
+                        display_name=display_name,
+                        raw_name=raw_name,
+                        armour_class=armour_val,
+                        flags=item_flags,
+                    )
                     items[guid] = CatalogItem(
                         guid=guid,
                         raw_name=raw_name,
@@ -714,16 +926,18 @@ class Catalog:
                         cost=cost_val,
                         weight=_safe_finite_float(raw.get("Weight"), 0.0),
                         health=_safe_finite_float(raw.get("Health"), 0.0),
-                        armour_class=_safe_finite_float(raw.get("ArmourClass"), 0.0),
+                        armour_class=armour_val,
                         size_neg=size_neg,
                         size_pos=size_pos,
                         local_center=local_center,
                         voxel_count=voxel_count,
-                        flags=_extract_flags(raw.get("ExtraSettings")),
+                        flags=item_flags,
                         attach_directions=_extract_attach_directions(raw.get("AttachDirections")),
                         is_dup=False,
                         base_guid=None,
                         mesh_guid=_extract_mesh_guid(raw),
+                        class_name=item_class,
+                        roles=item_roles,
                     )
                     if is_extra:
                         extra_mod_guids.add(guid)
@@ -824,6 +1038,17 @@ class Catalog:
 
                 own_mesh_guid = _extract_mesh_guid(raw)
                 mesh_guid = own_mesh_guid if own_mesh_guid is not None else (parent.mesh_guid if parent is not None else None)
+                dup_armour = (parent.armour_class if parent is not None else 0.0) * armour_scale
+                dup_flags = dict(parent.flags) if parent is not None else dict(DEFAULT_FLAGS)
+                dup_class = _extract_class_name(raw) or (parent.class_name if parent is not None else "")
+                dup_roles = derive_item_roles(
+                    class_name=dup_class,
+                    category=category,
+                    display_name=display_name,
+                    raw_name=raw_name,
+                    armour_class=dup_armour,
+                    flags=dup_flags,
+                )
 
                 resolved = CatalogItem(
                     guid=guid,
@@ -837,16 +1062,18 @@ class Catalog:
                     cost=(parent.cost if parent is not None else 0.0) * cwh * cost_scale,
                     weight=(parent.weight if parent is not None else 0.0) * cwh * weight_scale,
                     health=(parent.health if parent is not None else 0.0) * cwh * health_scale,
-                    armour_class=(parent.armour_class if parent is not None else 0.0) * armour_scale,
+                    armour_class=dup_armour,
                     size_neg=size_neg,
                     size_pos=size_pos,
                     local_center=local_center,
                     voxel_count=voxel_count,
-                    flags=dict(parent.flags) if parent is not None else dict(DEFAULT_FLAGS),
+                    flags=dup_flags,
                     attach_directions=dict(parent.attach_directions) if parent is not None else dict(DEFAULT_ATTACH),
                     is_dup=True,
                     base_guid=ref_guid,
                     mesh_guid=mesh_guid,
+                    class_name=dup_class,
+                    roles=dup_roles,
                 )
                 items[guid] = resolved
                 return resolved

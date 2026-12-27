@@ -12,6 +12,7 @@
       <div class="mode-tabs" role="tablist" aria-label="Workspace mode">
         <button id="app-mode-inspect" class="mode-tab active" type="button" role="tab" aria-selected="true">Inspect</button>
         <button id="app-mode-diff" class="mode-tab" type="button" role="tab" aria-selected="false">Compare (Diff)</button>
+        <button id="app-mode-lint" class="mode-tab" type="button" role="tab" aria-selected="false">Lint</button>
       </div>
       <div class="topbar-context"><span id="active-blueprint-name" class="name-badge">No blueprint loaded</span><span id="catalog-badge" class="badge badge-warn">Catalog not loaded</span></div>
       <div class="topbar-actions">
@@ -19,7 +20,7 @@
         <label class="control-label" for="render-mode-select">View</label>
         <select id="render-mode-select" aria-label="Render mode"><option value="mesh" selected>Mesh View</option><option value="box">Voxel Box</option></select>
         <label class="control-label" for="color-mode-select">Color</label>
-        <select id="color-mode-select" aria-label="Viewport color mode"><option value="paint">Paint</option><option value="lod">LOD</option><option value="category">Category</option><option value="armour">Armor Class</option><option value="diff" hidden>Diff Status</option></select>
+        <select id="color-mode-select" aria-label="Viewport color mode"><option value="paint">Paint</option><option value="lod">LOD</option><option value="category">Category</option><option value="armour">Armor Class</option><option value="diff" hidden>Diff Status</option><option value="lint" hidden>Lint Severity</option></select>
         <label class="check-control" for="toggle-com"><input id="toggle-com" type="checkbox" /> <span>Center of mass</span></label>
         <label class="check-control" for="toggle-grid"><input id="toggle-grid" type="checkbox" checked /> <span>Grid</span></label>
         <button id="btn-reset-camera" class="button button-icon" type="button" aria-label="Reset camera" title="Reset camera">⌖</button>
@@ -50,6 +51,46 @@
           </section>
           <section class="sidebar-section"><div class="section-heading"><h2>Diff Summary</h2></div><div id="diff-summary" class="stats-summary"></div></section>
           <section class="sidebar-section"><div class="section-heading"><h2>Changed Breakdown</h2></div><div id="diff-breakdown" class="category-breakdown"></div></section>
+        </div>
+        <div id="lint-panel" class="lint-panel hidden">
+          <section class="sidebar-section">
+            <div class="section-heading"><h2>Vulnerability Lint</h2></div>
+            <label class="field-label" for="lint-target-select">Blueprint</label>
+            <select id="lint-target-select" class="full-select"></select>
+            <button id="btn-run-lint" class="button button-primary lint-run" type="button">Run Vulnerability Lint</button>
+          </section>
+          <section class="sidebar-section"><div class="section-heading"><h2>Audit Scope</h2></div>
+            <div class="lint-toggle-grid">
+              <label class="check-control lint-wide" for="lint-include-surrounding"><input id="lint-include-surrounding" type="checkbox" checked><span>Include hull / barbette armor</span></label>
+              <label class="check-control" for="lint-cat-heart"><input id="lint-cat-heart" type="checkbox" checked><span>Heart (AI / Core)</span></label>
+              <label class="check-control" for="lint-cat-volatile"><input id="lint-cat-volatile" type="checkbox" checked><span>Volatile (Ammo / Fuel)</span></label>
+              <label class="check-control" for="lint-cat-weapons"><input id="lint-cat-weapons" type="checkbox"><span>Weapons</span></label>
+              <label class="check-control" for="lint-cat-engines"><input id="lint-cat-engines" type="checkbox"><span>Engines &amp; Power</span></label>
+            </div>
+            <div class="lint-toggle-grid lint-rule-grid">
+              <label class="check-control" for="lint-rule-armor"><input id="lint-rule-armor" type="checkbox" checked><span>Armor Profiles</span></label>
+              <label class="check-control" for="lint-rule-volatility"><input id="lint-rule-volatility" type="checkbox" checked><span>Volatility Proximity</span></label>
+              <label class="check-control lint-wide" for="lint-rule-structure"><input id="lint-rule-structure" type="checkbox" checked><span>Chokepoints &amp; Floating</span></label>
+            </div>
+            <label class="field-label" for="lint-click-behavior">Finding click behavior</label>
+            <select id="lint-click-behavior" class="full-select"><option value="focus3d" selected>Frame in 3D</option><option value="autoslice">Auto-Slice (2D)</option></select>
+          </section>
+          <section class="sidebar-section"><div class="section-heading"><h2>Overlay Filters</h2></div>
+            <div class="lint-toggle-grid">
+              <label class="check-control" for="lint-show-critical"><input id="lint-show-critical" type="checkbox" checked><span>Critical</span></label>
+              <label class="check-control" for="lint-show-warning"><input id="lint-show-warning" type="checkbox" checked><span>Warning</span></label>
+              <label class="check-control" for="lint-show-info"><input id="lint-show-info" type="checkbox" checked><span>Info</span></label>
+              <label class="check-control" for="lint-show-healthy"><input id="lint-show-healthy" type="checkbox" checked><span>Healthy</span></label>
+              <label class="check-control lint-wide" for="lint-ghost-healthy"><input id="lint-ghost-healthy" type="checkbox" checked><span>Ghost healthy hull</span></label>
+            </div>
+          </section>
+          <section class="sidebar-section"><div class="section-heading"><h2>Lint Summary</h2></div><div id="lint-summary" class="stats-summary"></div></section>
+          <section class="sidebar-section"><div class="section-heading"><h2>Findings</h2></div>
+            <label class="field-label" for="lint-group-filter">Rule group</label>
+            <select id="lint-group-filter" class="full-select"><option value="all">All groups</option><option value="armor">Armor</option><option value="volatility">Volatility</option><option value="structure">Structure</option></select>
+            <input id="lint-search" class="search-input" type="search" placeholder="Search findings…" aria-label="Search findings">
+            <div id="lint-findings-list" class="lint-findings-list"></div>
+          </section>
         </div>
         <section class="sidebar-section import-section inspect-section">
           <div id="drop-zone" class="drop-zone">
@@ -102,6 +143,13 @@
           <span class="legend-item"><i class="legend-swatch" style="background:#f2474d"></i>Removed</span>
           <span class="legend-item"><i class="legend-swatch" style="background:#fab829"></i>Modified</span>
           <span class="legend-item"><i class="legend-swatch" style="background:#5c6b80"></i>Unchanged</span>
+        </div>
+        <div id="lint-legend" class="armour-legend lint-legend hidden" aria-label="Lint severity legend">
+          <span class="legend-title">LINT</span>
+          <span class="legend-item"><i class="legend-swatch" style="background:#f2474d"></i>Critical</span>
+          <span class="legend-item"><i class="legend-swatch" style="background:#fab829"></i>Warning</span>
+          <span class="legend-item"><i class="legend-swatch" style="background:#38c7f5"></i>Info</span>
+          <span class="legend-item"><i class="legend-swatch" style="background:#5c6b80"></i>Healthy</span>
         </div>
         <div id="slicer-bar" class="slicer-bar">
           <label class="check-control slicer-enable" for="slice-enabled"><input id="slice-enabled" type="checkbox" /><span>Slice</span></label>

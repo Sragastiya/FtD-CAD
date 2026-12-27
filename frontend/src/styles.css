@@ -142,7 +142,7 @@ select:focus, .search-input:focus { border-color: var(--accent); }
 .diff-compare-grid > div { min-width: 0; padding: 8px; border: 1px solid var(--border); border-radius: 5px; background: #111821; overflow-wrap: anywhere; }
 .diff-legend { right: auto; left: 14px; }
 
-@media (max-width: 1380px) {
+@media (max-width: 1520px) {
   .topbar { flex-wrap: wrap; gap: 8px 14px; padding-top: 8px; padding-bottom: 8px; }
   .topbar-actions { flex-wrap: wrap; }
 }
@@ -177,4 +177,45 @@ select:focus, .search-input:focus { border-color: var(--accent); }
   .slicer-bar select { max-width: 112px; }
   #slice-mode-select { flex: 1; }
   .status-bar { font-size: 9px; }
+}
+
+
+/* Tier 3 vulnerability linter */
+.lint-panel { min-width: 0; }
+.lint-run { width: 100%; margin-top: 10px; }
+.lint-toggle-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 6px; }
+.lint-toggle-grid .check-control { min-width: 0; white-space: normal; align-items: flex-start; }
+.lint-toggle-grid .check-control input { flex: 0 0 auto; margin-top: 3px; }
+.lint-wide { grid-column: 1 / -1; }
+.lint-rule-grid { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
+.lint-findings-list { display: flex; flex-direction: column; gap: 6px; max-height: 420px; overflow-y: auto; }
+.lint-finding { width: 100%; min-width: 0; padding: 8px 9px; border: 1px solid var(--border); border-radius: 6px; color: var(--text); background: #111821; text-align: left; cursor: pointer; }
+.lint-finding:hover { border-color: #405671; background: #172230; }
+.lint-finding.active, .lint-finding[aria-current="true"] { border-color: #38bdf8; background: #102635; }
+.lint-finding-title { display: block; font-weight: 600; overflow-wrap: anywhere; }
+.lint-finding-message { display: block; margin-top: 3px; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+.lint-sev-critical, .lint-sev-warning, .lint-sev-info, .lint-sev-ok { display: inline-flex; align-items: center; width: fit-content; padding: 2px 6px; border: 1px solid currentColor; border-radius: 999px; font-size: 9px; font-weight: 750; letter-spacing: .04em; text-transform: uppercase; }
+.lint-sev-critical { color: #ff7378; background: #301a1d; }
+.lint-sev-warning { color: #f6c75f; background: #2c2414; }
+.lint-sev-info { color: #58d4fa; background: #102733; }
+.lint-sev-ok { color: #8795a8; background: #18202a; }
+.lint-legend { right: 14px; left: auto; }
+.armor-axis-row { display: grid; grid-template-columns: 88px minmax(0, 1fr); gap: 8px; padding: 7px 0; border-bottom: 1px solid #202b39; }
+.armor-axis-label { color: #b8c8d9; font-size: 10px; }
+.armor-axis-profile { min-width: 0; color: var(--text); font-size: 10px; overflow-wrap: anywhere; }
+.armor-layer-pill { display: inline-block; margin: 2px 3px 2px 0; padding: 2px 5px; border: 1px solid #344255; border-radius: 4px; color: #cbd7e5; background: #17202b; }
+.armor-layer-pill.armor { border-color: #7d6744; color: #e4c98e; }
+.armor-layer-pill.air { border-color: #24617b; color: #7dd8f5; }
+.armor-layer-pill.internal { border-color: #48566a; color: #9ba9ba; }
+.armor-layer-pill.exposed { border-color: #71343a; color: #ff8589; }
+.lint-caveat { margin: 8px 0; padding: 8px 9px; border-left: 3px solid #d09a38; border-radius: 3px; color: #d8c69e; background: #292315; font-size: 11px; }
+.lint-inspector-actions { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 10px; }
+.lint-inspector-actions .button { flex: 1 1 105px; }
+@media (max-width: 600px) {
+  .mode-tabs { max-width: 100%; }
+  .mode-tab { padding: 5px 7px; font-size: 11px; }
+  .lint-legend { right: 8px; left: 8px; }
+  .lint-findings-list { max-height: 240px; }
+  .status-bar { min-width: 0; gap: 6px; }
+  #status-text, #status-metrics { max-width: 50%; }
 }

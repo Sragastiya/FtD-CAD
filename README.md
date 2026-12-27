@@ -2,7 +2,7 @@
 
 FtD CAD is a local blueprint inspector and viewer for *From The Depths*. Tier 1 indexes your local game installation into a fast block catalog, parses `.blueprint` files (including recursive sub-constructs like turrets), renders colored multi-voxel 3D blocks and 2D X/Y/Z cross-section slices, and lets you click any block to inspect its ID, GUID, stats, flags, and attachment faces.
 
-Tier 1.5 adds Mesh View for real FtD `.obj` slopes, wedges, and transitions, with box fallback for unavailable meshes; Voxel Box View remains available. The Armor Class color mode displays an armor heatmap. Tier 2 adds blueprint diffing and visual comparison. Later roadmap tiers include Tier 3 voxel connectivity and vulnerability linting, and Tier 4 structural CAD editing and safe blueprint export.
+Tier 1.5 adds Mesh View for real FtD `.obj` slopes, wedges, and transitions, with box fallback for unavailable meshes; Voxel Box View remains available. The Armor Class color mode displays an armor heatmap. Tier 2 adds blueprint diffing and visual comparison. Tier 3 adds voxel connectivity analysis and vulnerability linting. Tier 4 remains the roadmap tier for structural CAD editing and safe blueprint export.
 
 ## Prerequisites
 
@@ -61,6 +61,13 @@ Open [http://127.0.0.1:8000](http://127.0.0.1:8000) in your browser.
 - Use the **Added**, **Removed**, **Modified**, and **Unchanged** filters to control which changes appear in the 3D view and 2D slice. **Ghost unchanged hull** makes unchanged blocks translucent so edits stand out.
 - Inspect the diff in the 3D viewport or with the existing slicer in 2D Orthographic Slice mode. Click a changed block to view its Before (A) and After (B) details side by side in the block inspector.
 
+### Tier 3: Voxel Connectivity & Vulnerability Linter
+
+- Switch to **Lint** to audit a blueprint with toggleable armor targets and rule groups. Cardinal armor profiles identify exposed, thin, and no-air-gap protection; the surrounding hull/barbette option projects armor at saved rest orientation.
+- Volatility checks report explosive storage near AI cores or engines. Structural analysis uses iterative Tarjan articulation detection for chokepoints and finds floating hull components; decorative blocks are excluded.
+- Select **Frame in 3D** or **Auto-Slice (2D)** as the finding click behavior. The inspector also offers **Focus 3D** and **Slice to layer** actions.
+- REST endpoints: `POST /api/lint` runs an audit by `path` or `blueprint_id`; `GET /api/lint/{lint_id}/block/{instance_index}` returns block details, findings, and its armor profile.
+
 ### Optional environment variables
 
 - `FTD_GAME_DIR`: Override the *From The Depths* install directory.
@@ -88,3 +95,5 @@ Press `Ctrl+C` in the terminal running the server.
 ```bash
 .venv/bin/pytest -v backend/tests
 ```
+
+The suite includes synthetic Tier 3 linter and API security coverage in `backend/tests/test_tier3_linter.py`, alongside earlier tier contracts and real game-data verification.

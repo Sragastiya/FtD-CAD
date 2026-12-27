@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -76,6 +76,12 @@ class BlockRecord:
     flags: dict[str, Any]
     attach_directions: dict[str, bool]
     mapped: bool
+    class_name: str = ""
+    roles: list[str] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.roles is None:
+            self.roles = []
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -104,6 +110,8 @@ class BlockRecord:
             "flags": self.flags,
             "attach_directions": self.attach_directions,
             "mapped": self.mapped,
+            "class_name": self.class_name,
+            "roles": list(self.roles),
         }
 
 
@@ -114,6 +122,7 @@ class LoadedBlueprint:
     blueprint_id: str
     scene: dict[str, Any]
     construct_blocks: list[list[BlockRecord]]
+    construct_world_transforms: list[tuple[Vec3, Quat]] = field(default_factory=list)
 
     def get_block(self, construct_index: int, block_index: int) -> dict[str, Any] | None:
         if construct_index < 0 or construct_index >= len(self.construct_blocks):
@@ -192,6 +201,7 @@ def parse_blueprint_data(
 
     constructs: list[dict[str, Any]] = []
     construct_blocks: list[list[BlockRecord]] = []
+    construct_world_transforms: list[tuple[Vec3, Quat]] = []
 
     centers: list[float] = []
     anchors: list[float] = []
@@ -291,6 +301,7 @@ def parse_blueprint_data(
 
         records: list[BlockRecord] = []
         construct_blocks.append(records)
+        construct_world_transforms.append((world_pos, world_rot))
 
         for b_idx in range(block_count):
             raw_bid = block_ids[b_idx]
@@ -327,6 +338,8 @@ def parse_blueprint_data(
                 armour_class = item.armour_class
                 flags = item.flags
                 attach = item.attach_directions
+                class_name = item.class_name
+                roles = list(item.roles)
             else:
                 mapped = False
                 mesh_guid = None
@@ -351,6 +364,8 @@ def parse_blueprint_data(
                 armour_class = 0.0
                 flags = dict(DEFAULT_FLAGS)
                 attach = dict(DEFAULT_ATTACH)
+                class_name = ""
+                roles = []
 
             rot_mat = blr_matrix(blr_idx)
             rotated_offset = mat_apply(rot_mat, local_center)
@@ -502,6 +517,8 @@ def parse_blueprint_data(
                     flags=flags,
                     attach_directions=attach,
                     mapped=mapped,
+                    class_name=class_name,
+                    roles=roles,
                 )
             )
 
@@ -625,7 +642,12 @@ def parse_blueprint_data(
             "block_indices": block_indices,
         },
     }
-    return LoadedBlueprint(blueprint_id=blueprint_id, scene=scene, construct_blocks=construct_blocks)
+    return LoadedBlueprint(
+        blueprint_id=blueprint_id,
+        scene=scene,
+        construct_blocks=construct_blocks,
+        construct_world_transforms=construct_world_transforms,
+    )
 
 
 def parse_blueprint_file(path: Path | str, catalog: Catalog) -> LoadedBlueprint:

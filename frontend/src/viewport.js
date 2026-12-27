@@ -3,6 +3,22 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 
 const BLOCK_INSET_SCALE = 0.985;
 const CLICK_DRAG_THRESHOLD_PX = 5;
+const MAX_RELATED_HIGHLIGHTS = 512;
+const CAMERA_FOCUS_DURATION_MS = 260;
+const UNIT_BOX_EDGE_VERTS = new Float32Array([
+  -0.5, -0.5, -0.5,  0.5, -0.5, -0.5,
+   0.5, -0.5, -0.5,  0.5,  0.5, -0.5,
+   0.5,  0.5, -0.5, -0.5,  0.5, -0.5,
+  -0.5,  0.5, -0.5, -0.5, -0.5, -0.5,
+  -0.5, -0.5,  0.5,  0.5, -0.5,  0.5,
+   0.5, -0.5,  0.5,  0.5,  0.5,  0.5,
+   0.5,  0.5,  0.5, -0.5,  0.5,  0.5,
+  -0.5,  0.5,  0.5, -0.5, -0.5,  0.5,
+  -0.5, -0.5, -0.5, -0.5, -0.5,  0.5,
+   0.5, -0.5, -0.5,  0.5, -0.5,  0.5,
+   0.5,  0.5, -0.5,  0.5,  0.5,  0.5,
+  -0.5,  0.5, -0.5, -0.5,  0.5,  0.5,
+]);
 const ZERO_MATRIX_ELEMENTS = new Float32Array([
   0, 0, 0, 0,
   0, 0, 0, 0,
@@ -130,8 +146,13 @@ export class Viewport {
     if ("zoomToCursor" in this.perspControls) {
       this.perspControls.zoomToCursor = true;
     }
+    this._onControlsStart = () => {
+      this._cameraAnim = null;
+    };
+    this.perspControls.addEventListener("start", this._onControlsStart);
     this.orthoControls = null;
     this.controls = this.perspControls;
+    this._cameraAnim = null;
 
     this._setupLights();
     this._setupSelectionHighlight();
@@ -153,6 +174,7 @@ export class Viewport {
     this.renderMode = "mesh"; // "mesh" | "box"
     this.colorMode = "paint";
     this.hasDiffStatuses = false;
+    this.hasLintSeverities = false;
     this.ghostUnchanged = true;
     this.boundsMin = null;
     this.boundsMax = null;
@@ -165,6 +187,9 @@ export class Viewport {
     this.gridVisible = true;
     this.comGroup = null;
     this.comVisible = false;
+    this.relatedHighlightGroup = null;
+    this.relatedHighlightIndices = [];
+    this.armorRayGroup = null;
 
     // Raycasting & click detection
     this.raycaster = new THREE.Raycaster();
@@ -225,6 +250,17 @@ export class Viewport {
   _animate() {
     if (this._disposed) return;
     this._rafId = requestAnimationFrame(this._animate);
+    if (this._cameraAnim && this.cameraMode === "perspective") {
+      const anim = this._cameraAnim;
+      const elapsed = performance.now() - anim.startTime;
+      const t = Math.min(1, Math.max(0, elapsed / anim.durationMs));
+      const ease = 1 - (1 - t) * (1 - t) * (1 - t);
+      this.perspCamera.position.lerpVectors(anim.fromPos, anim.toPos, ease);
+      this.perspControls.target.lerpVectors(anim.fromTarget, anim.toTarget, ease);
+      if (t >= 1) {
+        this._cameraAnim = null;
+      }
+    }
     const activeControls =
       this.cameraMode === "ortho2d" && this.orthoControls
         ? this.orthoControls
@@ -288,6 +324,17 @@ export class Viewport {
     this._syncGhostMaterials();
   }
 
+  setGhostHealthy(enabled) {
+    this.setGhostUnchanged(enabled);
+  }
+
+  _getStatusArray() {
+    if (!this.instancesData) return null;
+    if (this.hasDiffStatuses) return this.instancesData.diff_statuses;
+    if (this.hasLintSeverities) return this.instancesData.lint_severities;
+    return null;
+  }
+
   _disposeMeshGroup() {
     if (this.meshGroup) {
       this.scene.remove(this.meshGroup);
@@ -299,7 +346,311 @@ export class Viewport {
     this.globalToGroup = null;
   }
 
+  clearRelatedHighlights() {
+    this.relatedHighlightIndices = [];
+    this._disposeRelatedHighlightGroup();
+  }
+
+  _disposeRelatedHighlightGroup() {
+    if (this.relatedHighlightGroup) {
+      this.scene.remove(this.relatedHighlightGroup);
+      disposeObject3D(this.relatedHighlightGroup);
+      this.relatedHighlightGroup = null;
+    }
+  }
+
+  setRelatedHighlights(indices) {
+    this.clearRelatedHighlights();
+    if (!this.instancesData || !isArrayLike(indices) || indices.length === 0) {
+      return;
+    }
+
+    const validIndices = [];
+    const seen = new Set();
+    for (let i = 0; i < indices.length; i += 1) {
+      const idx = Number(indices[i]);
+      if (
+        !Number.isInteger(idx) ||
+        idx < 0 ||
+        idx >= this.totalCount ||
+        seen.has(idx) ||
+        idx === this.selectedInstanceIndex
+      ) {
+        continue;
+      }
+      seen.add(idx);
+      validIndices.push(idx);
+      if (validIndices.length >= MAX_RELATED_HIGHLIGHTS) break;
+    }
+
+    this.relatedHighlightIndices = validIndices;
+    this._rebuildRelatedHighlightGroup();
+  }
+
+  _rebuildRelatedHighlightGroup() {
+    this._disposeRelatedHighlightGroup();
+    if (
+      !this.instancesData ||
+      !Array.isArray(this.relatedHighlightIndices) ||
+      this.relatedHighlightIndices.length === 0
+    ) {
+      return;
+    }
+
+    const flags = this.visibleFlags;
+    const activeIndices = [];
+    for (let i = 0; i < this.relatedHighlightIndices.length; i += 1) {
+      const idx = this.relatedHighlightIndices[i];
+      if (!flags || flags[idx] === 1) {
+        activeIndices.push(idx);
+      }
+    }
+
+    if (activeIndices.length === 0) return;
+
+    const group = new THREE.Group();
+    const { centers, extents, quaternions } = this.instancesData;
+    const len = activeIndices.length;
+
+    const fillGeo = new THREE.BoxGeometry(1, 1, 1);
+    const fillMat = new THREE.MeshBasicMaterial({
+      color: 0xfab829,
+      transparent: true,
+      opacity: 0.22,
+      depthWrite: false,
+      depthTest: false,
+    });
+    const instFill = new THREE.InstancedMesh(fillGeo, fillMat, len);
+    instFill.frustumCulled = false;
+    instFill.renderOrder = 13;
+
+    const linePositions = new Float32Array(len * 24 * 3);
+    const pos = new THREE.Vector3();
+    const quat = new THREE.Quaternion();
+    const scale = new THREE.Vector3();
+    const mat = new THREE.Matrix4();
+    const tmpVert = new THREE.Vector3();
+
+    let writeOffset = 0;
+    for (let localIdx = 0; localIdx < len; localIdx += 1) {
+      const globalIdx = activeIndices[localIdx];
+      const i3 = globalIdx * 3;
+      const i4 = globalIdx * 4;
+
+      ftdToThreeCenter(centers[i3], centers[i3 + 1], centers[i3 + 2], pos);
+      ftdToThreeQuaternion(
+        quaternions[i4],
+        quaternions[i4 + 1],
+        quaternions[i4 + 2],
+        quaternions[i4 + 3],
+        quat
+      );
+      scale.set(
+        extents[i3] * 1.025,
+        extents[i3 + 1] * 1.025,
+        extents[i3 + 2] * 1.025
+      );
+      mat.compose(pos, quat, scale);
+      instFill.setMatrixAt(localIdx, mat);
+
+      for (let v = 0; v < UNIT_BOX_EDGE_VERTS.length; v += 3) {
+        tmpVert
+          .set(
+            UNIT_BOX_EDGE_VERTS[v],
+            UNIT_BOX_EDGE_VERTS[v + 1],
+            UNIT_BOX_EDGE_VERTS[v + 2]
+          )
+          .applyMatrix4(mat);
+        linePositions[writeOffset] = tmpVert.x;
+        linePositions[writeOffset + 1] = tmpVert.y;
+        linePositions[writeOffset + 2] = tmpVert.z;
+        writeOffset += 3;
+      }
+    }
+
+    instFill.instanceMatrix.needsUpdate = true;
+    group.add(instFill);
+
+    const lineGeo = new THREE.BufferGeometry();
+    lineGeo.setAttribute(
+      "position",
+      new THREE.BufferAttribute(linePositions, 3)
+    );
+    const lineMat = new THREE.LineBasicMaterial({
+      color: 0xfab829,
+      transparent: true,
+      opacity: 0.85,
+      depthTest: false,
+    });
+    const lineMesh = new THREE.LineSegments(lineGeo, lineMat);
+    lineMesh.frustumCulled = false;
+    lineMesh.renderOrder = 14;
+    group.add(lineMesh);
+
+    this.relatedHighlightGroup = group;
+    this.scene.add(group);
+  }
+
+  clearArmorRayIndicators() {
+    if (this.armorRayGroup) {
+      this.scene.remove(this.armorRayGroup);
+      disposeObject3D(this.armorRayGroup);
+      this.armorRayGroup = null;
+    }
+  }
+
+  setArmorRayIndicators(worldCenter, armorProfile, options = null) {
+    this.clearArmorRayIndicators();
+    if (
+      !Array.isArray(worldCenter) ||
+      worldCenter.length < 3 ||
+      !armorProfile ||
+      typeof armorProfile !== "object"
+    ) {
+      return;
+    }
+
+    const fx = Number(worldCenter[0]);
+    const fy = Number(worldCenter[1]);
+    const fz = Number(worldCenter[2]);
+    if (!Number.isFinite(fx) || !Number.isFinite(fy) || !Number.isFinite(fz)) {
+      return;
+    }
+
+    const minArmorM = Number.isFinite(Number(options?.min_armor_m))
+      ? Number(options.min_armor_m)
+      : 2;
+    const minArmorAc = Number.isFinite(Number(options?.min_armor_ac))
+      ? Number(options.min_armor_ac)
+      : 30;
+
+    const defaultDirs = {
+      pos_x: [1, 0, 0],
+      neg_x: [-1, 0, 0],
+      pos_y: [0, 1, 0],
+      neg_y: [0, -1, 0],
+      pos_z: [0, 0, 1],
+      neg_z: [0, 0, -1],
+    };
+
+    const entries = Object.entries(armorProfile).filter(
+      ([, ray]) => ray && typeof ray === "object"
+    );
+    if (entries.length === 0) return;
+
+    const origin = ftdToThreeCenter(fx, fy, fz);
+    const group = new THREE.Group();
+    const linePos = [];
+    const lineColors = [];
+    const upVec = new THREE.Vector3(0, 1, 0);
+    const sharedConeGeo = new THREE.ConeGeometry(0.22, 0.55, 8);
+    const tmpColor = new THREE.Color();
+
+    for (const [axisKey, ray] of entries) {
+      const rawDir =
+        Array.isArray(ray.direction) && ray.direction.length >= 3
+          ? ray.direction
+          : defaultDirs[axisKey];
+      if (!rawDir) continue;
+
+      const rx = Number(rawDir[0]);
+      const ry = Number(rawDir[1]);
+      const rz = Number(rawDir[2]);
+      // Convert FtD cardinal direction to Three.js space (-X_three = +X_ftd)
+      const dir = new THREE.Vector3(
+        Number.isFinite(rx) ? -rx : 0,
+        Number.isFinite(ry) ? ry : 0,
+        Number.isFinite(rz) ? rz : 0
+      );
+      if (dir.lengthSq() < 1e-6) continue;
+      dir.normalize();
+
+      const solidM = Number(ray.solid_armor_m ?? 0);
+      const maxAc = Number(ray.max_ac ?? 0);
+      const isExposed = Boolean(ray.exposed) || solidM <= 0;
+      const isThin =
+        !isExposed &&
+        (solidM < minArmorM || (axisKey !== "neg_y" && maxAc < minArmorAc));
+
+      let hexColor = 0x2ed973; // Armored
+      let rayLength = 3.2;
+      if (isExposed) {
+        hexColor = 0xf2474d; // Exposed (0m)
+        rayLength = 4.6;
+      } else if (isThin) {
+        hexColor = 0xfab829; // Thin (< minArmorM or < minArmorAc)
+        rayLength = 3.8;
+      }
+
+      const startPt = origin.clone().addScaledVector(dir, 0.55);
+      const endPt = origin.clone().addScaledVector(dir, rayLength);
+
+      linePos.push(
+        startPt.x, startPt.y, startPt.z,
+        endPt.x, endPt.y, endPt.z
+      );
+
+      tmpColor.setHex(hexColor, THREE.SRGBColorSpace);
+      lineColors.push(
+        tmpColor.r, tmpColor.g, tmpColor.b,
+        tmpColor.r, tmpColor.g, tmpColor.b
+      );
+
+      const coneMat = new THREE.MeshBasicMaterial({
+        color: hexColor,
+        transparent: true,
+        opacity: 0.94,
+        depthTest: false,
+      });
+      const cone = new THREE.Mesh(sharedConeGeo, coneMat);
+      cone.position.copy(endPt);
+      cone.quaternion.setFromUnitVectors(upVec, dir);
+      cone.renderOrder = 18;
+      cone.frustumCulled = false;
+      group.add(cone);
+    }
+
+    if (linePos.length === 0) {
+      sharedConeGeo.dispose();
+      return;
+    }
+
+    const lineGeo = new THREE.BufferGeometry();
+    lineGeo.setAttribute(
+      "position",
+      new THREE.Float32BufferAttribute(linePos, 3)
+    );
+    lineGeo.setAttribute(
+      "color",
+      new THREE.Float32BufferAttribute(lineColors, 3)
+    );
+    const lineMat = new THREE.LineBasicMaterial({
+      vertexColors: true,
+      transparent: true,
+      opacity: 0.95,
+      depthTest: false,
+    });
+    const lineSegments = new THREE.LineSegments(lineGeo, lineMat);
+    lineSegments.renderOrder = 17;
+    lineSegments.frustumCulled = false;
+    group.add(lineSegments);
+
+    if (
+      this.selectedInstanceIndex !== null &&
+      this.visibleFlags &&
+      this.visibleFlags[this.selectedInstanceIndex] !== 1
+    ) {
+      group.visible = false;
+    }
+
+    this.armorRayGroup = group;
+    this.scene.add(group);
+  }
+
   _clearDynamicScene() {
+    this._cameraAnim = null;
+    this.clearRelatedHighlights();
+    this.clearArmorRayIndicators();
     if (this.boxGroup) {
       this.scene.remove(this.boxGroup);
       disposeObject3D(this.boxGroup);
@@ -326,6 +677,7 @@ export class Viewport {
     this.visibleCount = 0;
     this.totalCount = 0;
     this.hasDiffStatuses = false;
+    this.hasLintSeverities = false;
     this.centerOfMassA = null;
     this.centerOfMassB = null;
   }
@@ -361,6 +713,9 @@ export class Viewport {
     if (options.colorMode) {
       this.colorMode = options.colorMode;
     }
+    if (typeof options.ghostHealthy === "boolean") {
+      this.ghostUnchanged = options.ghostHealthy;
+    }
     if (typeof options.ghostUnchanged === "boolean") {
       this.ghostUnchanged = options.ghostUnchanged;
     }
@@ -383,7 +738,14 @@ export class Viewport {
       instances.diff_statuses.length >= count
         ? instances.diff_statuses
         : null;
+    const lintSeverities =
+      isArrayLike(instances.lint_severities) &&
+      instances.lint_severities.length >= count
+        ? instances.lint_severities
+        : null;
     this.hasDiffStatuses = Boolean(diffStatuses);
+    this.hasLintSeverities = Boolean(!diffStatuses && lintSeverities);
+    const statusArray = diffStatuses || lintSeverities;
 
     this.boundsMin = Array.isArray(summary.bounds_min)
       ? summary.bounds_min.slice(0, 3)
@@ -413,9 +775,9 @@ export class Viewport {
 
       const solidIndices = [];
       const ghostIndices = [];
-      if (diffStatuses) {
+      if (statusArray) {
         for (let i = 0; i < count; i += 1) {
-          if (diffStatuses[i] === 0) {
+          if (statusArray[i] === 0) {
             ghostIndices.push(i);
           } else {
             solidIndices.push(i);
@@ -551,7 +913,7 @@ export class Viewport {
       isArrayLike(instances.mesh_indices) && instances.mesh_indices.length >= count
         ? instances.mesh_indices
         : null;
-    const diffStatuses = this.hasDiffStatuses ? instances.diff_statuses : null;
+    const statusArray = this._getStatusArray();
 
     const solidGroupedByGuid = new Map();
     const ghostGroupedByGuid = new Map();
@@ -559,7 +921,7 @@ export class Viewport {
     const ghostFallbackIndices = [];
 
     for (let i = 0; i < count; i += 1) {
-      const isGhost = Boolean(diffStatuses && diffStatuses[i] === 0);
+      const isGhost = Boolean(statusArray && statusArray[i] === 0);
       const paletteIdx = meshIndices ? meshIndices[i] : 0;
       const guid =
         paletteIdx > 0 && meshPalette ? meshPalette[paletteIdx] : null;
@@ -1001,6 +1363,13 @@ export class Viewport {
 
   _resolveColorArray(mode) {
     if (!this.instancesData) return null;
+    if (mode === "lint") {
+      return (
+        this.instancesData.lint_colors ||
+        this.instancesData.lod_colors ||
+        this.instancesData.paint_colors
+      );
+    }
     if (mode === "diff") {
       return (
         this.instancesData.diff_colors ||
@@ -1096,7 +1465,7 @@ export class Viewport {
     this._applyVisibleFlagsToGroups(this.meshGroups);
   }
 
-  applyVisibility(hiddenConstructs, slicePredicate = null, diffStatusFilter = null) {
+  applyVisibility(hiddenConstructs, slicePredicate = null, statusFilter = null) {
     if (
       (this.boxGroups.length === 0 && this.meshGroups.length === 0) ||
       !this.instancesData ||
@@ -1109,11 +1478,9 @@ export class Viewport {
     const constructIndices = this.instancesData.construct_indices;
     const flags = this.visibleFlags;
     const hasHidden = hiddenConstructs && hiddenConstructs.size > 0;
-    const diffStatuses = this.hasDiffStatuses
-      ? this.instancesData.diff_statuses
-      : null;
-    const useDiffFilter = Boolean(
-      diffStatuses && diffStatusFilter && typeof diffStatusFilter === "object"
+    const statusArray = this._getStatusArray();
+    const useStatusFilter = Boolean(
+      statusArray && statusFilter && typeof statusFilter === "object"
     );
 
     let visibleCount = 0;
@@ -1123,7 +1490,7 @@ export class Viewport {
         hasHidden && hiddenConstructs.has(constructIndices[i]);
       const sliceVisible = !slicePredicate || slicePredicate(i);
       const statusVisible =
-        !useDiffFilter || diffStatusFilter[diffStatuses[i]] !== false;
+        !useStatusFilter || statusFilter[statusArray[i]] !== false;
       if (!constructHidden && sliceVisible && statusVisible) {
         flags[i] = 1;
         visibleCount += 1;
@@ -1141,7 +1508,14 @@ export class Viewport {
     this.visibleCount = visibleCount;
 
     if (this.selectedInstanceIndex !== null) {
-      this.selectionHighlight.visible = flags[this.selectedInstanceIndex] === 1;
+      const selVisible = flags[this.selectedInstanceIndex] === 1;
+      this.selectionHighlight.visible = selVisible;
+      if (this.armorRayGroup) {
+        this.armorRayGroup.visible = selVisible;
+      }
+    }
+    if (this.relatedHighlightIndices.length > 0) {
+      this._rebuildRelatedHighlightGroup();
     }
 
     return { visibleCount, totalCount: count };
@@ -1189,6 +1563,7 @@ export class Viewport {
     if (wantOrtho) {
       const enteringOrtho = this.cameraMode !== "ortho2d";
       const axisChanged = this.activeOrthoAxis !== axis;
+      this._cameraAnim = null;
 
       if (enteringOrtho) {
         this.savedPerspState = {
@@ -1276,6 +1651,7 @@ export class Viewport {
   }
 
   frameScene(boundsMin, boundsMax) {
+    this._cameraAnim = null;
     if (Array.isArray(boundsMin) && Array.isArray(boundsMax)) {
       this.boundsMin = boundsMin.slice(0, 3);
       this.boundsMax = boundsMax.slice(0, 3);
@@ -1308,6 +1684,77 @@ export class Viewport {
 
   resetCamera() {
     this.frameScene(this.boundsMin, this.boundsMax);
+  }
+
+  focusOnInstance(globalIdx) {
+    if (
+      !this.instancesData ||
+      globalIdx === null ||
+      globalIdx === undefined ||
+      globalIdx < 0 ||
+      globalIdx >= this.totalCount
+    ) {
+      return;
+    }
+
+    this.selectInstance(globalIdx);
+
+    const i3 = globalIdx * 3;
+    const { centers, extents } = this.instancesData;
+    const targetPos = ftdToThreeCenter(
+      centers[i3],
+      centers[i3 + 1],
+      centers[i3 + 2]
+    );
+    const blockSpan = Math.max(
+      Math.abs(extents[i3] || 1),
+      Math.abs(extents[i3 + 1] || 1),
+      Math.abs(extents[i3 + 2] || 1),
+      1
+    );
+
+    if (this.cameraMode === "ortho2d" && this.orthoControls) {
+      this._cameraAnim = null;
+      const viewOffset = new THREE.Vector3().subVectors(
+        this.orthoCamera.position,
+        this.orthoControls.target
+      );
+      this.orthoControls.target.copy(targetPos);
+      this.orthoCamera.position.copy(targetPos).add(viewOffset);
+      if (this.orthoHalfHeight / Math.max(this.orthoCamera.zoom, 1e-3) > 32) {
+        this.orthoCamera.zoom = Math.max(
+          this.orthoCamera.zoom,
+          this.orthoHalfHeight / 20
+        );
+        this.orthoCamera.updateProjectionMatrix();
+      }
+      this.orthoCamera.lookAt(targetPos);
+      this.orthoControls.update();
+      return;
+    }
+
+    const viewDir = new THREE.Vector3().subVectors(
+      this.perspCamera.position,
+      this.perspControls.target
+    );
+    if (viewDir.lengthSq() < 1e-4) {
+      viewDir.set(-0.85, 0.55, 0.95);
+    }
+    viewDir.normalize();
+
+    const focusDist = Math.max(10, Math.min(28, blockSpan * 6 + 8));
+    const toPos = targetPos.clone().addScaledVector(viewDir, focusDist);
+    this.perspCamera.near = Math.min(this.perspCamera.near, 0.1);
+    this.perspCamera.updateProjectionMatrix();
+
+    this._cameraAnim = {
+      startTime: performance.now(),
+      durationMs: CAMERA_FOCUS_DURATION_MS,
+      fromPos: this.perspCamera.position.clone(),
+      toPos,
+      fromTarget: this.perspControls.target.clone(),
+      toTarget: targetPos.clone(),
+    };
   }
 
   getCameraMode() {
@@ -1427,10 +1874,12 @@ export class Viewport {
     this.raycaster.setFromCamera(this.pointerNdc, this.activeCamera);
     const hits = this.raycaster.intersectObjects(pickTargets, false);
 
-    // When unchanged hull is ghosted, prefer solid changed blocks along the ray
-    // so users can click changed internals through translucent armor, while
-    // still allowing clicks on unchanged blocks when no solid block is hit.
-    const preferSolid = Boolean(this.hasDiffStatuses && this.ghostUnchanged);
+    // When unchanged/healthy hull is ghosted, prefer solid flagged/changed blocks along the ray
+    // so users can click internals through translucent armor, while still allowing clicks
+    // on ghosted blocks when no solid block is hit.
+    const preferSolid = Boolean(
+      (this.hasDiffStatuses || this.hasLintSeverities) && this.ghostUnchanged
+    );
     let solidIdx = null;
     let fallbackGhostIdx = null;
 
@@ -1492,6 +1941,7 @@ export class Viewport {
       this.scene.remove(this.selectionHighlight);
       disposeObject3D(this.selectionHighlight);
     }
+    this.perspControls.removeEventListener("start", this._onControlsStart);
     this.perspControls.dispose();
     if (this.orthoControls) {
       this.orthoControls.dispose();

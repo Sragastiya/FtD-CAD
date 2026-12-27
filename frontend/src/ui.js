@@ -102,6 +102,61 @@ const CHANGE_REASON_LABELS = {
   color_changed: "Paint Color Changed",
 };
 
+const LINT_SEVERITY_META = {
+  critical: {
+    label: "CRITICAL",
+    short: "CRIT",
+    color: "#ff8085",
+    bg: "#301a1d",
+    border: "#633037",
+    accent: "#f2474d",
+  },
+  warning: {
+    label: "WARNING",
+    short: "WARN",
+    color: "#fbc95c",
+    bg: "#2c2414",
+    border: "#5b4720",
+    accent: "#fab829",
+  },
+  info: {
+    label: "INFO",
+    short: "INFO",
+    color: "#5fd3fa",
+    bg: "#102635",
+    border: "#24516a",
+    accent: "#38c7f5",
+  },
+  ok: {
+    label: "HEALTHY",
+    short: "OK",
+    color: "#7ee0ae",
+    bg: "#10291f",
+    border: "#1c5038",
+    accent: "#2ed973",
+  },
+};
+
+const LINT_GROUP_LABELS = {
+  armor: "Armor",
+  volatility: "Volatility",
+  structure: "Structure",
+};
+
+const ARMOR_AXIS_ORDER = [
+  { key: "pos_x", fallbackLabel: "Starboard (+X)" },
+  { key: "neg_x", fallbackLabel: "Port (-X)" },
+  { key: "pos_y", fallbackLabel: "Top (+Y)" },
+  { key: "neg_y", fallbackLabel: "Bottom (-Y)" },
+  { key: "pos_z", fallbackLabel: "Bow (+Z)" },
+  { key: "neg_z", fallbackLabel: "Stern (-Z)" },
+];
+
+function getLintSeverityMeta(severity) {
+  const key = String(severity || "ok").toLowerCase();
+  return LINT_SEVERITY_META[key] || LINT_SEVERITY_META.ok;
+}
+
 function formatChangeReason(reason) {
   if (typeof reason !== "string" || !reason.trim()) return "Changed";
   if (CHANGE_REASON_LABELS[reason]) return CHANGE_REASON_LABELS[reason];
@@ -194,6 +249,77 @@ export class UIController {
     if (this.dom.diffLegend) {
       this.dom.diffLegend.classList.toggle("hidden", !visible);
     }
+  }
+
+  setLintLegendVisible(visible) {
+    if (this.dom.lintLegend) {
+      this.dom.lintLegend.classList.toggle("hidden", !visible);
+    }
+  }
+
+  populateLintSelector(files, uploadedBlueprints, preferredKey = "") {
+    const selectEl = this.dom.lintTargetSelect;
+    if (!selectEl) return "";
+
+    const options = [];
+    const seen = new Set();
+
+    for (const entry of Array.isArray(uploadedBlueprints)
+      ? uploadedBlueprints
+      : []) {
+      if (!entry?.blueprint_id) continue;
+      const value = `id:${entry.blueprint_id}`;
+      if (seen.has(value)) continue;
+      seen.add(value);
+      options.push({
+        value,
+        label: `[Uploaded] ${entry.name || entry.blueprint_id}`,
+      });
+    }
+
+    for (const file of Array.isArray(files) ? files : []) {
+      if (!file?.path) continue;
+      const value = `path:${file.path}`;
+      if (seen.has(value)) continue;
+      seen.add(value);
+      const folderSuffix = file.folder ? ` (${file.folder})` : "";
+      options.push({
+        value,
+        label: `${file.name || "Unnamed"}${folderSuffix}`,
+      });
+    }
+
+    const validValues = new Set(options.map((o) => o.value));
+    const resolvedKey = validValues.has(preferredKey)
+      ? preferredKey
+      : options[0]?.value || "";
+
+    clear(selectEl);
+    if (options.length === 0) {
+      selectEl.appendChild(
+        el("option", {
+          value: "",
+          disabled: true,
+          selected: true,
+          text: "No blueprints available",
+        })
+      );
+      return "";
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const opt of options) {
+      frag.appendChild(
+        el("option", {
+          value: opt.value,
+          selected: opt.value === resolvedKey,
+          text: opt.label,
+        })
+      );
+    }
+    selectEl.appendChild(frag);
+    selectEl.value = resolvedKey;
+    return selectEl.value;
   }
 
   populateDiffSelectors(
@@ -1042,6 +1168,313 @@ export class UIController {
     container.appendChild(frag);
   }
 
+  renderLintSummary(lintData) {
+    const container = this.dom.lintSummary;
+    if (!container) return;
+    clear(container);
+
+    const summary = lintData?.summary;
+    if (!summary) {
+      container.appendChild(
+        el("div", {
+          style: { gridColumn: "1 / -1", color: "var(--muted)", fontSize: "12px" },
+          text: "Select a blueprint and click Run Vulnerability Lint.",
+        })
+      );
+      return;
+    }
+
+    const cards = [];
+    const addCard = (value, label, opts = {}) => {
+      cards.push(
+        el(
+          "div",
+          { className: "stat-card", style: opts.cardStyle || undefined },
+          el("strong", {
+            style: opts.valueColor ? { color: opts.valueColor } : undefined,
+            text: value,
+            title: value,
+          }),
+          el("span", { text: label, title: label })
+        )
+      );
+    };
+
+    const critCount = Number(summary.critical_count ?? 0);
+    const warnCount = Number(summary.warning_count ?? 0);
+    const infoCount = Number(summary.info_count ?? 0);
+    const flaggedBlocks = Number(summary.flagged_blocks ?? 0);
+    const healthyBlocks = Number(summary.healthy_blocks ?? 0);
+    const mainCompBlocks = Number(summary.main_component_blocks ?? 0);
+    const floatingIslands = Number(summary.floating_island_count ?? 0);
+    const chokepoints = Number(summary.chokepoint_count ?? 0);
+
+    addCard(fmtInt(critCount), "Critical", {
+      valueColor: critCount > 0 ? "#ff8085" : "#7ee0ae",
+      cardStyle:
+        critCount > 0
+          ? { borderColor: "#633037", background: "#241418" }
+          : undefined,
+    });
+    addCard(fmtInt(warnCount), "Warning", {
+      valueColor: warnCount > 0 ? "#fbc95c" : "#7ee0ae",
+      cardStyle:
+        warnCount > 0
+          ? { borderColor: "#5b4720", background: "#231d12" }
+          : undefined,
+    });
+    addCard(fmtInt(infoCount), "Info", {
+      valueColor: infoCount > 0 ? "#5fd3fa" : undefined,
+    });
+    addCard(
+      `${fmtInt(flaggedBlocks)} / ${fmtInt(healthyBlocks)}`,
+      "Flagged / Healthy blocks"
+    );
+
+    addCard(
+      fmtInt(mainCompBlocks),
+      chokepoints > 0
+        ? `Main Component (${fmtInt(chokepoints)} chokepoint${chokepoints === 1 ? "" : "s"})`
+        : "Main Component"
+    );
+    addCard(fmtInt(floatingIslands), "Floating Islands", {
+      valueColor: floatingIslands > 0 ? "#fbc95c" : "#7ee0ae",
+    });
+
+    const audited = summary.audited_counts || {};
+    const auditedText = [
+      `Heart ${fmtInt(audited.heart ?? 0)}`,
+      `Volatile ${fmtInt(audited.volatile ?? 0)}`,
+      `Weapons ${fmtInt(audited.weapons ?? 0)}`,
+      `Engines ${fmtInt(audited.engines ?? 0)}`,
+    ].join(" · ");
+    addCard(auditedText, "Audited Vital Blocks", {
+      cardStyle: { gridColumn: "1 / -1" },
+    });
+
+    const truncated = Number(summary.truncated_findings_count ?? 0);
+    if (truncated > 0) {
+      addCard(
+        `${fmtInt(summary.returned_findings)} / ${fmtInt(summary.total_findings)} findings shown`,
+        `${fmtInt(truncated)} truncated in list (all blocks colored in viewport)`,
+        {
+          cardStyle: {
+            gridColumn: "1 / -1",
+            borderColor: "#5b4720",
+            background: "#2c2414",
+          },
+          valueColor: "#fbc95c",
+        }
+      );
+    }
+
+    const frag = document.createDocumentFragment();
+    cards.forEach((card) => frag.appendChild(card));
+    container.appendChild(frag);
+  }
+
+  renderLintFindings(
+    findings,
+    {
+      groupFilter = "all",
+      searchQuery = "",
+      selectedFindingId = null,
+      onSelectFinding = null,
+    } = {}
+  ) {
+    const container = this.dom.lintFindingsList;
+    if (!container) return;
+    clear(container);
+
+    if (!Array.isArray(findings)) {
+      container.appendChild(
+        el("div", {
+          style: { color: "var(--muted)", fontSize: "12px", padding: "4px 2px" },
+          text: "Run a vulnerability lint to inspect findings.",
+        })
+      );
+      return;
+    }
+
+    const group = String(groupFilter || "all").toLowerCase();
+    const q = String(searchQuery || "").trim().toLowerCase();
+
+    const filtered = findings.filter((f) => {
+      if (!f) return false;
+      if (group !== "all" && String(f.rule_group || "").toLowerCase() !== group) {
+        return false;
+      }
+      if (q) {
+        const hay = [
+          f.title,
+          f.rule_id,
+          f.rule_group,
+          f.severity,
+          f.block_name,
+          f.construct_name,
+          f.category_label,
+          f.message,
+        ]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    if (filtered.length === 0) {
+      container.appendChild(
+        el("div", {
+          style: { color: "var(--muted)", fontSize: "12px", padding: "4px 2px" },
+          text:
+            findings.length === 0
+              ? "No vulnerabilities detected with the active rules."
+              : "No findings match the current filter.",
+        })
+      );
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const finding of filtered) {
+      const meta = getLintSeverityMeta(finding.severity);
+      const isSelected = Boolean(
+        selectedFindingId && finding.finding_id === selectedFindingId
+      );
+      const groupLabel =
+        LINT_GROUP_LABELS[finding.rule_group] || finding.rule_group || "";
+
+      const metaParts = [
+        finding.block_name || "Block",
+        finding.construct_name || null,
+        Array.isArray(finding.local_position)
+          ? fmtIntVec3(finding.local_position)
+          : null,
+      ].filter(Boolean);
+
+      if (Number.isFinite(finding.detached_count)) {
+        metaParts.push(
+          `severs ${fmtInt(finding.detached_count)} (${fmtFloat(finding.detached_pct, 1)}%)`
+        );
+      }
+
+      const handleActivate = () => {
+        if (typeof onSelectFinding === "function") {
+          onSelectFinding(finding);
+        }
+      };
+
+      const card = el(
+        "div",
+        {
+          role: "button",
+          tabIndex: 0,
+          className: isSelected ? "lint-finding active" : "lint-finding",
+          "aria-current": isSelected ? "true" : null,
+          dataset: {
+            findingId: finding.finding_id || "",
+            severity: finding.severity || "info",
+          },
+          style: {
+            display: "flex",
+            flexDirection: "column",
+            gap: "4px",
+            borderLeft: `3px solid ${meta.accent}`,
+          },
+          title: finding.message || finding.title || finding.rule_id || "",
+          onClick: handleActivate,
+          onKeydown: (event) => {
+            if (event.key === "Enter" || event.key === " ") {
+              event.preventDefault();
+              handleActivate();
+            }
+          },
+        },
+        el(
+          "div",
+          {
+            style: {
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: "6px",
+            },
+          },
+          el(
+            "div",
+            {
+              style: {
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "5px",
+                minWidth: "0",
+              },
+            },
+            el("span", {
+              className: "badge",
+              style: {
+                padding: "1px 6px",
+                fontSize: "9px",
+                color: meta.color,
+                background: meta.bg,
+                borderColor: meta.border,
+              },
+              text: meta.short,
+            }),
+            el("span", {
+              style: {
+                fontSize: "10px",
+                color: "var(--muted)",
+                fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              },
+              text: finding.rule_id || "",
+            })
+          ),
+          groupLabel
+            ? el("span", {
+                style: {
+                  fontSize: "9px",
+                  color: "#7e90a8",
+                  textTransform: "uppercase",
+                  letterSpacing: "0.06em",
+                  flex: "0 0 auto",
+                },
+                text: groupLabel,
+              })
+            : null
+        ),
+        el("div", {
+          className: "lint-finding-title",
+          style: {
+            fontSize: "12px",
+            fontWeight: isSelected ? "650" : "550",
+            color: "var(--text)",
+            lineHeight: "1.3",
+          },
+          text: finding.title || finding.rule_id || "Vulnerability finding",
+        }),
+        el("div", {
+          style: {
+            fontSize: "10px",
+            color: "var(--muted)",
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            whiteSpace: "nowrap",
+          },
+          text: metaParts.join(" · "),
+        })
+      );
+
+      frag.appendChild(card);
+    }
+
+    container.appendChild(frag);
+  }
+
   clearInspector() {
     if (this.dom.inspectorEmpty) {
       this.dom.inspectorEmpty.classList.remove("hidden");
@@ -1494,6 +1927,465 @@ export class UIController {
     const singleBlock = targetBlock || baseBlock;
     if (singleBlock) {
       for (const sec of this._buildBlockDetailSections(singleBlock)) {
+        content.appendChild(sec);
+      }
+    }
+  }
+
+  _buildArmorLayerPill(layer) {
+    const kind = String(layer?.kind || "internal").toLowerCase();
+    const thickness = fmtInt(layer?.thickness_m ?? 0);
+    const label = layer?.label || (kind === "air" ? "Air Gap" : "Internal");
+
+    if (kind === "armor") {
+      const ac = Number(layer?.max_ac ?? 0);
+      const pillStyle =
+        ac >= 48
+          ? {
+              color: "#d8b4fe",
+              background: "#26183b",
+              borderColor: "#58348a",
+            }
+          : ac >= 30
+            ? {
+                color: "#7ee0ae",
+                background: "#10291f",
+                borderColor: "#1c5038",
+              }
+            : {
+                color: "#fbc95c",
+                background: "#2c2414",
+                borderColor: "#5b4720",
+              };
+      return el("span", {
+        className: "armor-layer-pill armor",
+        style: {
+          display: "inline-flex",
+          alignItems: "center",
+          borderColor: pillStyle.borderColor,
+          background: pillStyle.background,
+          color: pillStyle.color,
+          fontSize: "10px",
+          fontWeight: "600",
+        },
+        title: `${label} (${thickness}m, AC ${fmtFloat(ac, 0)})`,
+        text: `${label} ${thickness}m`,
+      });
+    }
+
+    if (kind === "air") {
+      return el("span", {
+        className: "armor-layer-pill air",
+        style: {
+          display: "inline-flex",
+          alignItems: "center",
+          borderStyle: "dashed",
+          fontSize: "10px",
+          fontWeight: "600",
+        },
+        title: `Internal air gap (${thickness}m)`,
+        text: `Air Gap ${thickness}m`,
+      });
+    }
+
+    return el("span", {
+      className: "armor-layer-pill internal",
+      style: {
+        display: "inline-flex",
+        alignItems: "center",
+        fontSize: "10px",
+      },
+      title: `${label} (${thickness}m)`,
+      text: `${label} ${thickness}m`,
+    });
+  }
+
+  renderLintBlockDetail(
+    detail,
+    { activeFinding = null, options = null, onFocus3D = null, onSliceToLayer = null } = {}
+  ) {
+    const content = this.dom.inspectorContent;
+    if (!content) return;
+
+    if (this.dom.inspectorEmpty) {
+      this.dom.inspectorEmpty.classList.add("hidden");
+    }
+    content.classList.remove("hidden");
+    clear(content);
+
+    if (!detail) return;
+
+    const sevMeta = getLintSeverityMeta(detail.severity);
+    const block = detail.block || null;
+    const findings = Array.isArray(detail.findings) ? detail.findings : [];
+    const armorProfile =
+      detail.armor_profile || activeFinding?.armor_profile || null;
+    const roles = Array.isArray(block?.roles) ? block.roles : [];
+
+    // 1. Lint Status Header + Quick Actions
+    const headerSection = el(
+      "section",
+      { className: "inspector-section" },
+      el(
+        "div",
+        {
+          style: {
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "8px",
+            flexWrap: "wrap",
+          },
+        },
+        el("span", {
+          className: "badge",
+          style: {
+            color: sevMeta.color,
+            background: sevMeta.bg,
+            borderColor: sevMeta.border,
+          },
+          text: sevMeta.label,
+        }),
+        el("span", {
+          style: {
+            color: "var(--muted)",
+            fontSize: "11px",
+            fontVariantNumeric: "tabular-nums",
+          },
+          text: `Instance #${detail.instance_index ?? "—"}`,
+        })
+      ),
+      el(
+        "div",
+        {
+          className: "lint-inspector-actions",
+        },
+        el("button", {
+          type: "button",
+          className: "button button-secondary",
+          style: { fontSize: "11px", padding: "5px 8px" },
+          text: "Focus 3D",
+          onClick: () => {
+            if (typeof onFocus3D === "function") {
+              onFocus3D(detail);
+            }
+          },
+        }),
+        el("button", {
+          type: "button",
+          className: "button button-primary",
+          style: { fontSize: "11px", padding: "5px 8px" },
+          text: "Slice to layer",
+          onClick: () => {
+            if (typeof onSliceToLayer === "function") {
+              onSliceToLayer(detail);
+            }
+          },
+        })
+      ),
+      roles.length > 0 || block?.class_name
+        ? el(
+            "div",
+            {
+              style: {
+                display: "flex",
+                flexWrap: "wrap",
+                gap: "5px",
+                marginTop: "8px",
+              },
+            },
+            ...roles.map((role) =>
+              el("span", {
+                className: "badge",
+                style: {
+                  color: "#c5d1df",
+                  background: "#182330",
+                  borderColor: "#32445c",
+                  fontSize: "10px",
+                },
+                text: `role:${role}`,
+              })
+            ),
+            block?.class_name
+              ? el("span", {
+                  className: "badge",
+                  style: {
+                    color: "#8b9bb4",
+                    background: "#111821",
+                    borderColor: "var(--border)",
+                    fontSize: "10px",
+                  },
+                  text: block.class_name,
+                })
+              : null
+          )
+        : null
+    );
+    content.appendChild(headerSection);
+
+    // 2. Lint Findings on This Block
+    const findingsSection = el(
+      "section",
+      { className: "inspector-section" },
+      el("h3", {
+        text:
+          findings.length > 0
+            ? `Findings (${fmtInt(findings.length)})`
+            : "Findings",
+      })
+    );
+
+    if (findings.length === 0) {
+      findingsSection.appendChild(
+        el("div", {
+          style: { color: "var(--muted)", fontSize: "12px" },
+          text: "No lint findings flagged on this block.",
+        })
+      );
+    } else {
+      const listWrap = el("div", {
+        style: { display: "flex", flexDirection: "column", gap: "8px" },
+      });
+      for (const f of findings) {
+        const fMeta = getLintSeverityMeta(f.severity);
+        const isActive = Boolean(
+          activeFinding?.finding_id && f.finding_id === activeFinding.finding_id
+        );
+        const relatedCount = Array.isArray(f.related_instance_indices)
+          ? f.related_instance_indices.length
+          : 0;
+
+        listWrap.appendChild(
+          el(
+            "div",
+            {
+              className: isActive
+                ? "lint-detail-finding active"
+                : "lint-detail-finding",
+              style: {
+                padding: "8px 9px",
+                borderRadius: "6px",
+                border: `1px solid ${isActive ? "#38bdf8" : "var(--border)"}`,
+                borderLeft: `3px solid ${fMeta.accent}`,
+                background: isActive ? "#102331" : "#111821",
+                display: "flex",
+                flexDirection: "column",
+                gap: "5px",
+              },
+            },
+            el(
+              "div",
+              {
+                style: {
+                  display: "flex",
+                  alignItems: "center",
+                  gap: "6px",
+                  flexWrap: "wrap",
+                },
+              },
+              el("span", {
+                className: "badge",
+                style: {
+                  padding: "1px 6px",
+                  fontSize: "9px",
+                  color: fMeta.color,
+                  background: fMeta.bg,
+                  borderColor: fMeta.border,
+                },
+                text: fMeta.label,
+              }),
+              el("span", {
+                style: {
+                  fontSize: "10px",
+                  color: "var(--muted)",
+                  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                },
+                text: f.rule_id || "",
+              })
+            ),
+            f.title
+              ? el("div", {
+                  style: {
+                    fontSize: "12px",
+                    fontWeight: "650",
+                    color: "var(--text)",
+                  },
+                  text: f.title,
+                })
+              : null,
+            f.message
+              ? el("div", {
+                  style: {
+                    fontSize: "11px",
+                    color: "#cbd7e5",
+                    lineHeight: "1.4",
+                  },
+                  text: f.message,
+                })
+              : null,
+            Number.isFinite(f.detached_count)
+              ? el("div", {
+                  style: {
+                    fontSize: "11px",
+                    fontWeight: "600",
+                    color: "#fbc95c",
+                    padding: "4px 6px",
+                    borderRadius: "4px",
+                    background: "#261f12",
+                    border: "1px solid #5b4720",
+                  },
+                  text: `Chokepoint impact: severs ${fmtInt(f.detached_count)} blocks (${fmtFloat(f.detached_pct, 1)}% of main hull)`,
+                })
+              : null,
+            relatedCount > 0
+              ? el("div", {
+                  style: { fontSize: "10px", color: "#9eb0c7" },
+                  text: `${fmtInt(relatedCount)} related block${relatedCount === 1 ? "" : "s"} highlighted in viewport`,
+                })
+              : null,
+            f.caveat
+              ? el("div", {
+                  className: "lint-caveat",
+                  text: `Note: ${f.caveat}`,
+                })
+              : null
+          )
+        );
+      }
+      findingsSection.appendChild(listWrap);
+    }
+    content.appendChild(findingsSection);
+
+    // 3. 6-Axis Cardinal Armor Profile
+    if (armorProfile && typeof armorProfile === "object") {
+      const minArmorM = Number.isFinite(Number(options?.min_armor_m))
+        ? Number(options.min_armor_m)
+        : 2;
+      const minArmorAc = Number.isFinite(Number(options?.min_armor_ac))
+        ? Number(options.min_armor_ac)
+        : 30;
+      const axisRows = [];
+      for (const { key, fallbackLabel } of ARMOR_AXIS_ORDER) {
+        const ray = armorProfile[key];
+        if (!ray || typeof ray !== "object") continue;
+
+        const solidM = Number(ray.solid_armor_m ?? 0);
+        const airM = Number(ray.air_gap_m ?? 0);
+        const maxAc = Number(ray.max_ac ?? 0);
+        const isExposed = Boolean(ray.exposed) || solidM <= 0;
+        const isThin =
+          !isExposed &&
+          (solidM < minArmorM || (key !== "neg_y" && maxAc < minArmorAc));
+
+        const statusStyle = isExposed
+          ? { color: "#ff8085", bg: "#301a1d", border: "#633037" }
+          : isThin
+            ? { color: "#fbc95c", bg: "#2c2414", border: "#5b4720" }
+            : { color: "#7ee0ae", bg: "#10291f", border: "#1c5038" };
+
+        const summaryText = isExposed
+          ? "Exposed (0m)"
+          : `${fmtInt(solidM)}m · AC ${fmtFloat(maxAc, 0)}${airM > 0 ? ` · ${fmtInt(airM)}m air` : ""}`;
+
+        const layers = Array.isArray(ray.layers) ? ray.layers : [];
+        const pills =
+          layers.length > 0
+            ? layers.map((layer) => this._buildArmorLayerPill(layer))
+            : [
+                el("span", {
+                  className: "armor-layer-pill exposed",
+                  style: {
+                    display: "inline-flex",
+                    alignItems: "center",
+                    fontSize: "10px",
+                    fontWeight: "600",
+                  },
+                  text: "Exposed",
+                }),
+              ];
+
+        axisRows.push(
+          el(
+            "div",
+            {
+              className: "armor-axis-row",
+              style: {
+                padding: "7px 8px",
+                borderRadius: "5px",
+                border: "1px solid var(--border)",
+                background: "#111821",
+                display: "flex",
+                flexDirection: "column",
+                gap: "5px",
+              },
+              title: ray.profile_text || "",
+            },
+            el(
+              "div",
+              {
+                style: {
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: "6px",
+                },
+              },
+              el("span", {
+                style: {
+                  fontSize: "11px",
+                  fontWeight: "600",
+                  color: "var(--text)",
+                },
+                text: ray.label || fallbackLabel,
+              }),
+              el("span", {
+                className: "badge",
+                style: {
+                  padding: "1px 6px",
+                  fontSize: "10px",
+                  color: statusStyle.color,
+                  background: statusStyle.bg,
+                  borderColor: statusStyle.border,
+                },
+                text: summaryText,
+              })
+            ),
+            el(
+              "div",
+              {
+                style: {
+                  display: "flex",
+                  flexWrap: "wrap",
+                  gap: "4px",
+                },
+              },
+              ...pills
+            )
+          )
+        );
+      }
+
+      if (axisRows.length > 0) {
+        const armorSection = el(
+          "section",
+          { className: "inspector-section" },
+          el("h3", { text: "6-Axis Armor Profile" }),
+          el(
+            "div",
+            {
+              className: "armor-profile-list",
+              style: { display: "flex", flexDirection: "column", gap: "6px" },
+            },
+            ...axisRows
+          )
+        );
+        content.appendChild(armorSection);
+      }
+    }
+
+    // 4. Full Block Metadata
+    if (block) {
+      for (const sec of this._buildBlockDetailSections(block)) {
         content.appendChild(sec);
       }
     }

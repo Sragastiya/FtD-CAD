@@ -208,3 +208,73 @@ export function getDiffBlockDetail(diffId, instanceIndex) {
     method: "GET",
   });
 }
+
+export function runBlueprintLint(payload) {
+  const body = {
+    path: payload?.path ?? null,
+    blueprint_id: payload?.blueprint_id ?? null,
+    include_surrounding_armor:
+      payload?.include_surrounding_armor === undefined
+        ? true
+        : Boolean(payload.include_surrounding_armor),
+    armor_targets: Array.isArray(payload?.armor_targets)
+      ? payload.armor_targets
+      : ["heart", "volatile"],
+    enable_armor_rules:
+      payload?.enable_armor_rules === undefined
+        ? true
+        : Boolean(payload.enable_armor_rules),
+    enable_volatility_rules:
+      payload?.enable_volatility_rules === undefined
+        ? true
+        : Boolean(payload.enable_volatility_rules),
+    enable_structural_rules:
+      payload?.enable_structural_rules === undefined
+        ? true
+        : Boolean(payload.enable_structural_rules),
+  };
+
+  if (
+    payload?.min_armor_m !== undefined &&
+    payload?.min_armor_m !== null &&
+    Number.isFinite(Number(payload.min_armor_m))
+  ) {
+    body.min_armor_m = Math.round(Number(payload.min_armor_m));
+  }
+  if (
+    payload?.min_armor_ac !== undefined &&
+    payload?.min_armor_ac !== null &&
+    Number.isFinite(Number(payload.min_armor_ac))
+  ) {
+    body.min_armor_ac = Number(payload.min_armor_ac);
+  }
+  if (
+    payload?.min_chokepoint_blocks !== undefined &&
+    payload?.min_chokepoint_blocks !== null &&
+    Number.isFinite(Number(payload.min_chokepoint_blocks))
+  ) {
+    body.min_chokepoint_blocks = Math.round(
+      Number(payload.min_chokepoint_blocks)
+    );
+  }
+  if (
+    payload?.min_chokepoint_pct !== undefined &&
+    payload?.min_chokepoint_pct !== null &&
+    Number.isFinite(Number(payload.min_chokepoint_pct))
+  ) {
+    body.min_chokepoint_pct = Number(payload.min_chokepoint_pct);
+  }
+
+  return request("/api/lint", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+export function getLintBlockDetail(lintId, instanceIndex) {
+  const encodedId = encodeURIComponent(String(lintId));
+  return request(`/api/lint/${encodedId}/block/${Number(instanceIndex)}`, {
+    method: "GET",
+  });
+}

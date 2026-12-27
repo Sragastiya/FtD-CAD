@@ -199,6 +199,34 @@ export class Slicer {
     this._emit();
   }
 
+  setEnabled(enabled) {
+    const nextEnabled = Boolean(enabled);
+    if (this.state.enabled === nextEnabled) return this.getState();
+    this.state.enabled = nextEnabled;
+    this._syncUI();
+    this._emit();
+    return this.getState();
+  }
+
+  sliceToCoordinate(axis, coordinate, mode = "ortho2d") {
+    const validAxis = axis in AXIS_INDEX ? axis : this.state.axis;
+    const validMode =
+      mode === "ortho2d" || mode === "layer" || mode === "clip"
+        ? mode
+        : "ortho2d";
+    this.state.enabled = true;
+    this.state.axis = validAxis;
+    this.state.mode = validMode;
+    this.range = axisIntegerRange(this.boundsMin, this.boundsMax, validAxis);
+    const numericCoord = Number(coordinate);
+    this.state.value = Number.isFinite(numericCoord)
+      ? this._clamp(numericCoord)
+      : this._clamp(this.state.value);
+    this._syncUI();
+    this._emit();
+    return this.getState();
+  }
+
   setSceneData(boundsMin, boundsMax, instances) {
     this.boundsMin = Array.isArray(boundsMin) ? boundsMin.slice(0, 3) : null;
     this.boundsMax = Array.isArray(boundsMax) ? boundsMax.slice(0, 3) : null;

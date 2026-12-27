@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import threading
 from collections import OrderedDict
@@ -12,17 +13,19 @@ from typing import Any
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import __version__
 from .blueprint import LoadedBlueprint, parse_blueprint_data, parse_blueprint_file
 from .catalog import Catalog, load_or_build_catalog
 from .config import Settings, discover_blueprint_files
 from .diff import LoadedDiff, diff_blueprints
+from .linter import LintOptions, LoadedLint, lint_blueprint
 from .meshes import MeshTooLargeError, clear_mesh_cache, load_mesh_geometry
 
 MAX_CACHED_BLUEPRINTS = 16
 MAX_CACHED_DIFFS = 8
+MAX_CACHED_LINTS = 8
 MAX_BLUEPRINT_BYTES = 64 * 1024 * 1024  # 64 MB safety cap
 MAX_MESH_BATCH_GUIDS = 512
 ALLOWED_BLUEPRINT_EXTENSIONS = {".blueprint", ".json"}
@@ -199,6 +202,8 @@ class BlockDetailResponse(BaseModel):
     flags: BlockFlags
     attach_directions: AttachDirections
     mapped: bool
+    class_name: str = ""
+    roles: list[str] = Field(default_factory=list)
 
 
 class DiffRequest(BaseModel):
@@ -342,13 +347,147 @@ class DiffBlockDetailResponse(BaseModel):
     target_block: BlockDetailResponse | None
 
 
+class LintRequest(BaseModel):
+    path: str | None = None
+    blueprint_id: str | None = None
+    include_surrounding_armor: bool = True
+    armor_targets: list[str] = Field(default_factory=lambda: ["heart", "volatile"])
+    enable_armor_rules: bool = True
+    enable_volatility_rules: bool = True
+    enable_structural_rules: bool = True
+    min_armor_m: int = 2
+    min_armor_ac: float = 30.0
+    min_chokepoint_blocks: int = 25
+    min_chokepoint_pct: float = 5.0
+
+
+class LintOptionsResponse(BaseModel):
+    include_surrounding_armor: bool
+    armor_targets: list[str]
+    enable_armor_rules: bool
+    enable_volatility_rules: bool
+    enable_structural_rules: bool
+    min_armor_m: int
+    min_armor_ac: float
+    min_chokepoint_blocks: int
+    min_chokepoint_pct: float
+
+
+class ArmorLayer(BaseModel):
+    kind: str
+    label: str
+    thickness_m: int
+    max_ac: float
+
+
+class ArmorRayProfile(BaseModel):
+    axis: str
+    label: str
+    direction: list[int]
+    solid_armor_m: int
+    internal_blocks_m: int
+    air_gap_m: int
+    max_ac: float
+    exposed: bool
+    layers: list[ArmorLayer]
+    profile_text: str
+
+
+class LintRuleCountRow(BaseModel):
+    rule_id: str
+    rule_group: str
+    severity: str
+    count: int
+
+
+class LintAuditedCounts(BaseModel):
+    heart: int
+    volatile: int
+    weapons: int
+    engines: int
+
+
+class LintSummary(BaseModel):
+    total_blocks: int
+    total_findings: int
+    returned_findings: int
+    truncated_findings_count: int
+    critical_count: int
+    warning_count: int
+    info_count: int
+    healthy_blocks: int
+    flagged_blocks: int
+    by_rule: list[LintRuleCountRow]
+    audited_counts: LintAuditedCounts
+    main_component_blocks: int
+    floating_island_count: int
+    chokepoint_count: int
+    bounds_min: list[float]
+    bounds_max: list[float]
+    center_of_mass: list[float]
+    dimensions: list[float]
+
+
+class LintFinding(BaseModel):
+    finding_id: str
+    rule_id: str
+    rule_group: str
+    severity: str
+    severity_code: int
+    title: str
+    message: str
+    caveat: str | None
+    instance_index: int
+    construct_index: int
+    construct_name: str
+    block_index: int
+    block_name: str
+    category_label: str
+    local_position: list[int]
+    world_center: list[float]
+    related_instance_indices: list[int]
+    armor_profile: dict[str, ArmorRayProfile] | None
+    detached_count: int | None
+    detached_pct: float | None
+
+
+class LintInstancesPayload(InstancesPayload):
+    lint_severities: list[int]
+    lint_colors: list[float]
+
+
+class LintSceneResponse(BaseModel):
+    lint_id: str
+    blueprint_id: str
+    name: str
+    source_path: str | None
+    game_version: str | None
+    options: LintOptionsResponse
+    summary: LintSummary
+    findings: list[LintFinding]
+    constructs: list[ConstructEntry]
+    instances: LintInstancesPayload
+
+
+class LintBlockDetailResponse(BaseModel):
+    lint_id: str
+    instance_index: int
+    severity: str
+    severity_code: int
+    block: BlockDetailResponse
+    findings: list[LintFinding]
+    armor_profile: dict[str, ArmorRayProfile] | None
+
+
 class AppState:
     def __init__(self, settings: Settings, catalog: Catalog | None = None) -> None:
         self.settings = settings
         self._lock = threading.Lock()
         self._catalog: Catalog | None = catalog
+        self._catalog_generation: int = 0
         self._blueprints: OrderedDict[str, LoadedBlueprint] = OrderedDict()
         self._diffs: OrderedDict[str, LoadedDiff] = OrderedDict()
+        self._lints: OrderedDict[str, LoadedLint] = OrderedDict()
 
     def get_catalog(self) -> Catalog:
         with self._lock:
@@ -356,18 +495,28 @@ class AppState:
                 self._catalog = load_or_build_catalog(self.settings, force_rebuild=False)
             return self._catalog
 
+    def get_catalog_with_generation(self) -> tuple[Catalog, int]:
+        with self._lock:
+            if self._catalog is None:
+                self._catalog = load_or_build_catalog(self.settings, force_rebuild=False)
+            return self._catalog, self._catalog_generation
+
     def rebuild_catalog(self) -> Catalog:
         new_catalog = load_or_build_catalog(self.settings, force_rebuild=True)
         with self._lock:
             self._catalog = new_catalog
-            # Invalidate cached blueprints, diffs, and meshes after swapping catalog under lock
+            self._catalog_generation += 1
+            # Invalidate cached blueprints, diffs, lints, and meshes after swapping catalog under lock
             self._blueprints.clear()
             self._diffs.clear()
+            self._lints.clear()
             clear_mesh_cache()
             return self._catalog
 
-    def cache_blueprint(self, loaded: LoadedBlueprint) -> None:
+    def cache_blueprint(self, loaded: LoadedBlueprint, *, generation: int | None = None) -> None:
         with self._lock:
+            if generation is not None and generation != self._catalog_generation:
+                return
             self._blueprints[loaded.blueprint_id] = loaded
             self._blueprints.move_to_end(loaded.blueprint_id)
             while len(self._blueprints) > MAX_CACHED_BLUEPRINTS:
@@ -380,8 +529,10 @@ class AppState:
                 self._blueprints.move_to_end(blueprint_id)
             return loaded
 
-    def cache_diff(self, loaded: LoadedDiff) -> None:
+    def cache_diff(self, loaded: LoadedDiff, *, generation: int | None = None) -> None:
         with self._lock:
+            if generation is not None and generation != self._catalog_generation:
+                return
             self._diffs[loaded.diff_id] = loaded
             self._diffs.move_to_end(loaded.diff_id)
             while len(self._diffs) > MAX_CACHED_DIFFS:
@@ -392,6 +543,22 @@ class AppState:
             loaded = self._diffs.get(diff_id)
             if loaded is not None:
                 self._diffs.move_to_end(diff_id)
+            return loaded
+
+    def cache_lint(self, loaded: LoadedLint, *, generation: int | None = None) -> None:
+        with self._lock:
+            if generation is not None and generation != self._catalog_generation:
+                return
+            self._lints[loaded.lint_id] = loaded
+            self._lints.move_to_end(loaded.lint_id)
+            while len(self._lints) > MAX_CACHED_LINTS:
+                self._lints.popitem(last=False)
+
+    def get_lint(self, lint_id: str) -> LoadedLint | None:
+        with self._lock:
+            loaded = self._lints.get(lint_id)
+            if loaded is not None:
+                self._lints.move_to_end(lint_id)
             return loaded
 
     def is_allowed_blueprint_path(self, target: Path) -> bool:
@@ -666,6 +833,64 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
             raise HTTPException(
                 status_code=404,
                 detail=f"Diff block not found: diff={diff_id}, instance={instance_index}",
+            )
+        return detail
+
+    @app.post("/api/lint", response_model=LintSceneResponse)
+    def compute_lint(payload: LintRequest) -> dict[str, Any]:
+        has_path = payload.path is not None
+        has_id = payload.blueprint_id is not None
+        if has_path == has_id:
+            raise HTTPException(
+                status_code=400,
+                detail="Provide exactly one of path or blueprint_id.",
+            )
+        if not math.isfinite(payload.min_armor_ac) or not math.isfinite(payload.min_chokepoint_pct):
+            raise HTTPException(
+                status_code=400,
+                detail="Numeric lint thresholds must be finite numbers.",
+            )
+        if has_path:
+            assert payload.path is not None
+            loaded = _load_blueprint_from_path(state, payload.path)
+        else:
+            assert payload.blueprint_id is not None
+            if not payload.blueprint_id.strip():
+                raise HTTPException(status_code=400, detail="blueprint_id must not be empty.")
+            loaded = state.get_blueprint(payload.blueprint_id)
+            if loaded is None:
+                raise HTTPException(status_code=404, detail=f"Blueprint not loaded: {payload.blueprint_id}")
+        options = LintOptions(
+            include_surrounding_armor=payload.include_surrounding_armor,
+            armor_targets=tuple(payload.armor_targets),
+            enable_armor_rules=payload.enable_armor_rules,
+            enable_volatility_rules=payload.enable_volatility_rules,
+            enable_structural_rules=payload.enable_structural_rules,
+            min_armor_m=payload.min_armor_m,
+            min_armor_ac=payload.min_armor_ac,
+            min_chokepoint_blocks=payload.min_chokepoint_blocks,
+            min_chokepoint_pct=payload.min_chokepoint_pct,
+        )
+        try:
+            cat, gen = state.get_catalog_with_generation()
+            loaded_lint = lint_blueprint(loaded, cat, options)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=f"Lint failed: {exc}") from exc
+        state.cache_lint(loaded_lint, generation=gen)
+        return loaded_lint.scene
+
+    @app.get("/api/lint/{lint_id}/block/{instance_index}", response_model=LintBlockDetailResponse)
+    def get_lint_block_detail(lint_id: str, instance_index: int) -> dict[str, Any]:
+        loaded_lint = state.get_lint(lint_id)
+        if loaded_lint is None:
+            raise HTTPException(status_code=404, detail=f"Lint report not found: {lint_id}")
+        detail = loaded_lint.get_block(instance_index)
+        if detail is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Lint block not found: lint={lint_id}, instance={instance_index}",
             )
         return detail
 
