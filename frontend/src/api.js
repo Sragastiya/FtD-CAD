@@ -325,7 +325,20 @@ export function openEditorWorkspace(payload = {}) {
   });
 }
 
-export function applyEditorOp(workspaceId, op, includeInstances = true) {
+export function getEditorWorkspace(workspaceId, includeInstances = true) {
+  const encodedId = encodeURIComponent(String(workspaceId));
+  const qs = includeInstances ? "" : "?include_instances=false";
+  return request(`/api/editor/${encodedId}${qs}`, {
+    method: "GET",
+  });
+}
+
+export function applyEditorOp(
+  workspaceId,
+  op,
+  includeInstances = true,
+  responseMode = "delta"
+) {
   const encodedId = encodeURIComponent(String(workspaceId));
   return request(`/api/editor/${encodedId}/ops`, {
     method: "POST",
@@ -333,28 +346,39 @@ export function applyEditorOp(workspaceId, op, includeInstances = true) {
     body: JSON.stringify({
       op,
       include_instances: Boolean(includeInstances),
+      response_mode: responseMode === "full" ? "full" : "delta",
     }),
   });
 }
 
-export function undoEditorWorkspace(workspaceId, includeInstances = true) {
+export function undoEditorWorkspace(
+  workspaceId,
+  includeInstances = true,
+  responseMode = "delta"
+) {
   const encodedId = encodeURIComponent(String(workspaceId));
   return request(`/api/editor/${encodedId}/undo`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       include_instances: Boolean(includeInstances),
+      response_mode: responseMode === "full" ? "full" : "delta",
     }),
   });
 }
 
-export function redoEditorWorkspace(workspaceId, includeInstances = true) {
+export function redoEditorWorkspace(
+  workspaceId,
+  includeInstances = true,
+  responseMode = "delta"
+) {
   const encodedId = encodeURIComponent(String(workspaceId));
   return request(`/api/editor/${encodedId}/redo`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       include_instances: Boolean(includeInstances),
+      response_mode: responseMode === "full" ? "full" : "delta",
     }),
   });
 }

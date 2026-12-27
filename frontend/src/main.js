@@ -9,6 +9,7 @@ import {
   getCatalogStatus,
   getDiffBlockDetail,
   getEditorExportUrl,
+  getEditorWorkspace,
   getLintBlockDetail,
   lintEditorWorkspace,
   listBlueprints,
@@ -932,7 +933,10 @@ async function loadMeshesForScene(
 ) {
   const displayName = sceneLabel || sceneData.name || "Scene";
   const blockCountNum =
-    sceneData.instances?.count ?? sceneData.summary?.total_blocks ?? 0;
+    sceneData.summary?.total_blocks ??
+    viewport.totalCount ??
+    sceneData.instances?.count ??
+    0;
   const totalBlocks = blockCountNum.toLocaleString();
   const requestedCount = meshGuids.length;
 
@@ -947,7 +951,12 @@ async function loadMeshesForScene(
       : 0;
 
     viewport.setMeshes(meshes);
-    refreshVisibilityAndMetrics();
+    ui.setStatusMetrics(
+      viewport.visibleCount,
+      viewport.totalCount,
+      viewport.getCameraMode(),
+      slicer.getState()
+    );
 
     if (customStatus && customStatus.text) {
       const meshNote =
@@ -971,6 +980,7 @@ async function loadMeshesForScene(
     }
   } catch (err) {
     if (activeSeq !== state.activeSceneSeq) return;
+    viewport.ensureBoxFallback();
     ui.setStatus(
       `Loaded "${displayName}" (${totalBlocks} blocks) · Mesh fetch unavailable (showing box view): ${err?.message || err}`,
       "warn"
@@ -1027,14 +1037,22 @@ function displayInspectScene(sceneData, resetHidden = false) {
 
   syncColorModeControl();
 
-  viewport.loadScene(sceneData, {
+  const sliceState = slicer.getState();
+  const loadMetrics = viewport.loadScene(sceneData, {
     renderMode: state.renderMode,
     colorMode: state.colorMode,
     gridVisible: dom.toggleGrid ? dom.toggleGrid.checked : true,
     comVisible: dom.toggleCom ? dom.toggleCom.checked : false,
+    hiddenConstructs: state.hiddenConstructs,
+    sliceState,
   });
 
-  refreshVisibilityAndMetrics();
+  ui.setStatusMetrics(
+    loadMetrics.visibleCount,
+    loadMetrics.totalCount,
+    viewport.getCameraMode(),
+    sliceState
+  );
 
   const totalBlocks = sceneData.summary?.total_blocks?.toLocaleString() ?? "0";
   const meshGuids = extractMeshGuids(sceneData);
@@ -1098,15 +1116,24 @@ function displayDiffScene(diffData, resetHidden = false) {
 
   syncColorModeControl();
 
-  viewport.loadScene(diffData, {
+  const sliceState = slicer.getState();
+  const loadMetrics = viewport.loadScene(diffData, {
     renderMode: state.renderMode,
     colorMode: state.colorMode,
     ghostUnchanged: state.ghostUnchanged,
     gridVisible: dom.toggleGrid ? dom.toggleGrid.checked : true,
     comVisible: dom.toggleCom ? dom.toggleCom.checked : false,
+    hiddenConstructs: state.hiddenDiffConstructs,
+    sliceState,
+    statusFilter: state.diffFilters,
   });
 
-  refreshVisibilityAndMetrics();
+  ui.setStatusMetrics(
+    loadMetrics.visibleCount,
+    loadMetrics.totalCount,
+    viewport.getCameraMode(),
+    sliceState
+  );
 
   const s = diffData.summary || {};
   const deltaSummary = `+${(s.added_blocks ?? 0).toLocaleString()} / -${(s.removed_blocks ?? 0).toLocaleString()} / ~${(s.modified_blocks ?? 0).toLocaleString()}`;
@@ -1172,15 +1199,24 @@ function displayLintScene(lintData, resetHidden = false) {
 
   syncColorModeControl();
 
-  viewport.loadScene(lintData, {
+  const sliceState = slicer.getState();
+  const loadMetrics = viewport.loadScene(lintData, {
     renderMode: state.renderMode,
     colorMode: state.colorMode,
     ghostHealthy: state.ghostHealthy,
     gridVisible: dom.toggleGrid ? dom.toggleGrid.checked : true,
     comVisible: dom.toggleCom ? dom.toggleCom.checked : false,
+    hiddenConstructs: state.hiddenLintConstructs,
+    sliceState,
+    statusFilter: state.lintFilters,
   });
 
-  refreshVisibilityAndMetrics();
+  ui.setStatusMetrics(
+    loadMetrics.visibleCount,
+    loadMetrics.totalCount,
+    viewport.getCameraMode(),
+    sliceState
+  );
 
   const s = lintData.summary || {};
   const lintSummaryText = `${(s.critical_count ?? 0).toLocaleString()} crit / ${(s.warning_count ?? 0).toLocaleString()} warn / ${(s.info_count ?? 0).toLocaleString()} info`;
@@ -1258,16 +1294,24 @@ function displayEditScene(
 
   syncColorModeControl();
 
-  viewport.loadScene(sceneData, {
+  const sliceState = slicer.getState();
+  const loadMetrics = viewport.loadScene(sceneData, {
     renderMode: state.renderMode,
     colorMode: state.colorMode,
     gridVisible: dom.toggleGrid ? dom.toggleGrid.checked : true,
     comVisible: dom.toggleCom ? dom.toggleCom.checked : false,
     preserveCamera,
+    hiddenConstructs: state.hiddenEditConstructs,
+    sliceState,
   });
 
   syncViewportEditConfig();
-  refreshVisibilityAndMetrics();
+  ui.setStatusMetrics(
+    loadMetrics.visibleCount,
+    loadMetrics.totalCount,
+    viewport.getCameraMode(),
+    sliceState
+  );
 
   const totalBlocks = sceneData.summary?.total_blocks?.toLocaleString() ?? "0";
   const meshGuids = extractMeshGuids(sceneData);
@@ -1296,7 +1340,7 @@ function applyWorkspaceResponse(
   wsData,
   { preserveCamera = true, resetHidden = false, forceFilename = false } = {}
 ) {
-  state.activeWorkspace = wsData;
+  state.activeWorkspace = wsData ? { ...wsData, _deltaDirtyScene: false } : null;
   const constructs = wsData?.scene?.constructs || [];
   state.editActiveConstructIndex = ui.populateEditConstructSelector(
     constructs,
@@ -1311,6 +1355,141 @@ function applyWorkspaceResponse(
   if (state.appMode === "edit") {
     displayEditScene(wsData, { preserveCamera, resetHidden });
   }
+}
+
+async function applyWorkspaceDeltaResponse(wsData, opSeq, epoch) {
+  const prevWs = state.activeWorkspace;
+  const prevScene = prevWs?.scene || null;
+  const patch = wsData?.patch || null;
+  const summary = wsData?.summary || prevScene?.summary || null;
+  const constructs = Array.isArray(wsData?.constructs)
+    ? wsData.constructs
+    : prevScene?.constructs || [];
+
+  // Fetch any newly referenced meshes before applying the GPU patch
+  const newMeshGuids = Array.isArray(patch?.new_mesh_guids)
+    ? patch.new_mesh_guids.filter((g) => typeof g === "string" && g.length > 0)
+    : [];
+  if (newMeshGuids.length > 0) {
+    try {
+      const meshRes = await fetchMeshBatch(newMeshGuids);
+      if (opSeq !== state.editOpSeq || epoch !== state.catalogEpoch) return false;
+      if (meshRes?.meshes && Object.keys(meshRes.meshes).length > 0) {
+        viewport.addMeshGeometries(meshRes.meshes);
+      }
+    } catch {
+      // Non-fatal: viewport falls back to box bucket for any uncached mesh GUID.
+    }
+    const existingSet = new Set(state.activeMeshGuids);
+    for (const g of newMeshGuids) {
+      if (!existingSet.has(g)) {
+        existingSet.add(g);
+        state.activeMeshGuids.push(g);
+      }
+    }
+  }
+
+  const nextBpId = `${wsData.workspace_id}_r${wsData.revision ?? 0}`;
+  const mergedScene = prevScene
+    ? {
+        ...prevScene,
+        blueprint_id: nextBpId,
+        name: wsData.name || prevScene.name,
+        summary: summary || prevScene.summary,
+        constructs,
+      }
+    : {
+        blueprint_id: nextBpId,
+        name: wsData.name || "Workspace",
+        summary: summary || {},
+        constructs,
+        palette: [],
+      };
+
+  const offEditMode = state.appMode !== "edit";
+  state.activeWorkspace = {
+    ...wsData,
+    scene: mergedScene,
+    _deltaDirtyScene: !offEditMode,
+    _needsFullReload: offEditMode || Boolean(prevWs?._needsFullReload),
+  };
+
+  state.editActiveConstructIndex = ui.populateEditConstructSelector(
+    constructs,
+    state.editActiveConstructIndex
+  );
+  syncEditChrome(false);
+
+  if (offEditMode) {
+    return true;
+  }
+
+  ui.renderConstructTree(
+    constructs,
+    state.hiddenEditConstructs,
+    handleToggleConstruct
+  );
+  let sliceValueClamped = false;
+  if (summary?.bounds_min && summary?.bounds_max) {
+    sliceValueClamped = Boolean(
+      slicer.updateBoundsOnly(summary.bounds_min, summary.bounds_max)
+    );
+  }
+
+  const prevSelectedSlot = viewport.selectedInstanceIndex;
+  const metrics = viewport.applyScenePatch(patch, summary, constructs);
+  if (sliceValueClamped && slicer.getState().enabled) {
+    const sliceState = slicer.getState();
+    viewport.setSliceCameraMode(sliceState);
+    const refreshed = viewport.applyVisibility(
+      state.hiddenEditConstructs,
+      slicer.getPredicate(),
+      null
+    );
+    metrics.visibleCount = refreshed.visibleCount;
+    metrics.totalCount = refreshed.totalCount;
+  }
+  syncViewportEditConfig();
+
+  // Keep right-hand Inspector synchronized if the selected block was removed or mutated
+  if (prevSelectedSlot !== null) {
+    if (viewport.selectedInstanceIndex === null) {
+      ui.clearInspector();
+      dom.workspace?.classList.remove("inspector-open");
+    } else if (
+      Array.isArray(patch?.updated?.instance_indices) &&
+      patch.updated.instance_indices.includes(prevSelectedSlot)
+    ) {
+      const cIdx = viewport.constructIndices?.[prevSelectedSlot];
+      const bIdx = viewport.blockIndices?.[prevSelectedSlot];
+      if (Number.isInteger(cIdx) && Number.isInteger(bIdx)) {
+        handleSelectBlock({
+          instanceIndex: prevSelectedSlot,
+          constructIndex: cIdx,
+          blockIndex: bIdx,
+        });
+      }
+    }
+  }
+  ui.setStatusMetrics(
+    metrics.visibleCount,
+    metrics.totalCount,
+    viewport.getCameraMode(),
+    slicer.getState()
+  );
+
+  const totalBlocks = (
+    summary?.total_blocks ?? metrics.totalCount ?? 0
+  ).toLocaleString();
+  const opLabel = wsData.last_op?.label || null;
+  const skipped = Number(wsData.last_op?.skipped ?? 0);
+  const skippedSuffix =
+    skipped > 0 ? ` (${skipped.toLocaleString()} skipped due to collision)` : "";
+  const statusBase = opLabel
+    ? `${opLabel}${skippedSuffix} · ${totalBlocks} blocks`
+    : `Editing "${wsData.name || mergedScene.name || "Workspace"}" (${totalBlocks} blocks)`;
+  ui.setStatus(statusBase, skipped > 0 ? "warn" : "ok");
+  return true;
 }
 
 function applyLoadedScene(sceneData) {
@@ -1337,6 +1516,10 @@ function setAppMode(mode) {
   }
 
   if (state.appMode === "edit" && nextMode !== "edit") {
+    if (state.activeWorkspace?._deltaDirtyScene && state.activeWorkspace.scene) {
+      state.activeWorkspace.scene.instances = viewport.exportInstancesSnapshot();
+      state.activeWorkspace._deltaDirtyScene = false;
+    }
     viewport.setEditConfig({ active: false });
   }
 
@@ -1392,11 +1575,31 @@ function setAppMode(mode) {
       loadEditPalette();
     }
     if (state.activeWorkspace) {
-      applyWorkspaceResponse(state.activeWorkspace, {
-        preserveCamera: false,
-        resetHidden: false,
-        forceFilename: false,
-      });
+      if (state.activeWorkspace._needsFullReload) {
+        const wsId = state.activeWorkspace.workspace_id;
+        const epoch = state.catalogEpoch;
+        ui.setStatus("Syncing editor workspace...", "info");
+        getEditorWorkspace(wsId, true)
+          .then((freshWs) => {
+            if (state.catalogEpoch !== epoch) return;
+            if (state.activeWorkspace?.workspace_id !== wsId) return;
+            applyWorkspaceResponse(freshWs, {
+              preserveCamera: false,
+              resetHidden: false,
+              forceFilename: false,
+            });
+          })
+          .catch((err) => {
+            if (state.catalogEpoch !== epoch) return;
+            ui.setStatus(`Workspace sync failed: ${err?.message || err}`, "error");
+          });
+      } else {
+        applyWorkspaceResponse(state.activeWorkspace, {
+          preserveCamera: false,
+          resetHidden: false,
+          forceFilename: false,
+        });
+      }
     } else {
       displayEditScene(null, { preserveCamera: false, resetHidden: false });
       ui.setStatus(
@@ -1824,13 +2027,17 @@ async function executeEditorOp(op) {
   state.editOpInFlight = true;
 
   try {
-    const wsData = await applyEditorOp(ws.workspace_id, op, true);
+    const wsData = await applyEditorOp(ws.workspace_id, op, true, "delta");
     if (seq !== state.editOpSeq || epoch !== state.catalogEpoch) return null;
-    applyWorkspaceResponse(wsData, {
-      preserveCamera: true,
-      resetHidden: false,
-      forceFilename: false,
-    });
+    if (wsData?.response_mode === "delta" && wsData.patch) {
+      await applyWorkspaceDeltaResponse(wsData, seq, epoch);
+    } else {
+      applyWorkspaceResponse(wsData, {
+        preserveCamera: true,
+        resetHidden: false,
+        forceFilename: false,
+      });
+    }
     return wsData;
   } catch (err) {
     if (seq !== state.editOpSeq || epoch !== state.catalogEpoch) return null;
@@ -1855,13 +2062,17 @@ async function handleEditUndo() {
   if (dom.btnEditUndo) dom.btnEditUndo.disabled = true;
 
   try {
-    const wsData = await undoEditorWorkspace(ws.workspace_id, true);
+    const wsData = await undoEditorWorkspace(ws.workspace_id, true, "delta");
     if (seq !== state.editOpSeq || epoch !== state.catalogEpoch) return;
-    applyWorkspaceResponse(wsData, {
-      preserveCamera: true,
-      resetHidden: false,
-      forceFilename: false,
-    });
+    if (wsData?.response_mode === "delta" && wsData.patch) {
+      await applyWorkspaceDeltaResponse(wsData, seq, epoch);
+    } else {
+      applyWorkspaceResponse(wsData, {
+        preserveCamera: true,
+        resetHidden: false,
+        forceFilename: false,
+      });
+    }
   } catch (err) {
     if (seq !== state.editOpSeq || epoch !== state.catalogEpoch) return;
     ui.setStatus(`Undo failed: ${err?.message || err}`, "error");
@@ -1885,13 +2096,17 @@ async function handleEditRedo() {
   if (dom.btnEditRedo) dom.btnEditRedo.disabled = true;
 
   try {
-    const wsData = await redoEditorWorkspace(ws.workspace_id, true);
+    const wsData = await redoEditorWorkspace(ws.workspace_id, true, "delta");
     if (seq !== state.editOpSeq || epoch !== state.catalogEpoch) return;
-    applyWorkspaceResponse(wsData, {
-      preserveCamera: true,
-      resetHidden: false,
-      forceFilename: false,
-    });
+    if (wsData?.response_mode === "delta" && wsData.patch) {
+      await applyWorkspaceDeltaResponse(wsData, seq, epoch);
+    } else {
+      applyWorkspaceResponse(wsData, {
+        preserveCamera: true,
+        resetHidden: false,
+        forceFilename: false,
+      });
+    }
   } catch (err) {
     if (seq !== state.editOpSeq || epoch !== state.catalogEpoch) return;
     ui.setStatus(`Redo failed: ${err?.message || err}`, "error");
@@ -2439,7 +2654,12 @@ function wireControls() {
   dom.renderModeSelect?.addEventListener("change", () => {
     state.renderMode = dom.renderModeSelect.value === "box" ? "box" : "mesh";
     viewport.setRenderMode(state.renderMode);
-    refreshVisibilityAndMetrics();
+    ui.setStatusMetrics(
+      viewport.visibleCount,
+      viewport.totalCount,
+      viewport.getCameraMode(),
+      slicer.getState()
+    );
     const currentScene =
       state.appMode === "diff"
         ? state.activeDiff

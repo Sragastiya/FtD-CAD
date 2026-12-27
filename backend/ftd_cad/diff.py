@@ -967,6 +967,8 @@ def diff_blueprints(
                 "name": c_name,
                 "diff_status": node.status,
                 "block_count": diff_block_count,
+                "world_position": [_round4(v) for v in node.diff_world_pos],
+                "world_rotation": [_round4(v) for v in node.diff_world_rot],
             }
         )
 

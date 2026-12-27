@@ -10,7 +10,7 @@ import re
 import threading
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
 from fastapi import Body, FastAPI, File, HTTPException, Response, UploadFile
@@ -62,6 +62,7 @@ class MeshGeometryResponse(BaseModel):
     indices: list[int]
     vertex_count: int
     triangle_count: int
+    is_closed_manifold: bool = False
 
 
 class MeshBatchRequest(BaseModel):
@@ -151,6 +152,8 @@ class InstancesPayload(BaseModel):
     mesh_indices: list[int]
     construct_indices: list[int]
     block_indices: list[int]
+    instance_indices: list[int] | None = None
+    occluded_flags: list[int] | None = None
 
 
 class BlueprintSceneResponse(BaseModel):
@@ -326,6 +329,8 @@ class DiffConstructEntry(BaseModel):
     name: str
     diff_status: str
     block_count: int
+    world_position: list[float] | None = None
+    world_rotation: list[float] | None = None
 
 
 class DiffInstancesPayload(InstancesPayload):
@@ -528,10 +533,12 @@ class EditorOpenRequest(BaseModel):
 class EditorOpRequest(BaseModel):
     op: dict[str, Any]
     include_instances: bool = True
+    response_mode: Literal["full", "delta"] = "full"
 
 
 class EditorUndoRedoRequest(BaseModel):
     include_instances: bool = True
+    response_mode: Literal["full", "delta"] = "full"
 
 
 class EditorDiffRequest(BaseModel):
@@ -581,7 +588,11 @@ class EditorWorkspaceResponse(BaseModel):
     undo_depth: int
     redo_depth: int
     last_op: EditorLastOp | None = None
-    scene: BlueprintSceneResponse
+    response_mode: Literal["full", "delta"] = "full"
+    scene: BlueprintSceneResponse | None = None
+    summary: BlueprintSummary | None = None
+    constructs: list[ConstructEntry] | None = None
+    patch: dict[str, Any] | None = None
 
 
 class AppState:
@@ -635,13 +646,36 @@ class AppState:
             if loaded is not None:
                 self._blueprints.move_to_end(blueprint_id)
                 return loaded
-            # Also resolve active Tier 4 workspace blueprints so Select / Eyedropper work without evicting uploads.
-            for ws in self._workspaces.values():
-                if ws.current_loaded.blueprint_id == blueprint_id:
-                    return ws.current_loaded
-                if ws.original_loaded.blueprint_id == blueprint_id:
-                    return ws.original_loaded
-            return None
+            workspaces = list(self._workspaces.values())
+        # Resolve active Tier 4 workspace blueprints outside AppState._lock so lazy parse never blocks other requests.
+        for ws in workspaces:
+            if ws.current_blueprint_id == blueprint_id or ws.owns_current_blueprint_id(blueprint_id):
+                return ws.current_loaded
+            if ws.original_loaded.blueprint_id == blueprint_id:
+                return ws.original_loaded
+        return None
+
+    def get_block_detail(
+        self,
+        blueprint_id: str,
+        construct_index: int,
+        block_index: int,
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Fast O(1) block lookup (checks live workspace slots before cached LoadedBlueprints)."""
+        with self._lock:
+            workspaces = list(self._workspaces.values())
+            loaded = self._blueprints.get(blueprint_id)
+            if loaded is not None:
+                self._blueprints.move_to_end(blueprint_id)
+        for ws in workspaces:
+            if ws.owns_current_blueprint_id(blueprint_id):
+                return True, ws.get_block(construct_index, block_index)
+        if loaded is not None:
+            return True, loaded.get_block(construct_index, block_index)
+        for ws in workspaces:
+            if ws.original_loaded.blueprint_id == blueprint_id:
+                return True, ws.original_loaded.get_block(construct_index, block_index)
+        return False, None
 
     def cache_diff(self, loaded: LoadedDiff, *, generation: int | None = None) -> None:
         with self._lock:
@@ -840,7 +874,7 @@ def _load_blueprint_from_path(state: AppState, raw_path: str) -> LoadedBlueprint
         loaded = parse_blueprint_file(target, cat)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except (ValueError, TypeError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+    except (ValueError, TypeError, OverflowError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise HTTPException(status_code=400, detail=f"Invalid blueprint file: {exc}") from exc
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"Failed to read blueprint: {exc}") from exc
@@ -958,7 +992,7 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
             )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except (ValueError, TypeError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        except (ValueError, TypeError, OverflowError, json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise HTTPException(status_code=400, detail=f"Invalid uploaded blueprint: {exc}") from exc
         state.cache_blueprint(loaded, generation=gen)
         return loaded.scene
@@ -975,7 +1009,10 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
         if mesh is None or not mesh.obj_path:
             raise HTTPException(status_code=404, detail=f"Mesh not found or unresolved: {mesh_guid}")
         try:
-            return load_mesh_geometry(mesh)
+            geo = load_mesh_geometry(mesh)
+            if "is_closed_manifold" not in geo:
+                return {**geo, "is_closed_manifold": False}
+            return geo
         except MeshTooLargeError as exc:
             raise HTTPException(status_code=413, detail=str(exc)) from exc
         except FileNotFoundError as exc:
@@ -1010,7 +1047,10 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
                 missing_out.append(guid)
                 continue
             try:
-                meshes_out[guid] = load_mesh_geometry(mesh)
+                geo = load_mesh_geometry(mesh)
+                if "is_closed_manifold" not in geo:
+                    geo = {**geo, "is_closed_manifold": False}
+                meshes_out[guid] = geo
             except (FileNotFoundError, OSError):
                 missing_out.append(guid)
         return {"meshes": meshes_out, "missing": missing_out}
@@ -1020,10 +1060,9 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
         response_model=BlockDetailResponse,
     )
     def get_block_detail(blueprint_id: str, construct_index: int, block_index: int) -> dict[str, Any]:
-        loaded = state.get_blueprint(blueprint_id)
-        if loaded is None:
+        found_bp, detail = state.get_block_detail(blueprint_id, construct_index, block_index)
+        if not found_bp:
             raise HTTPException(status_code=404, detail=f"Blueprint not loaded: {blueprint_id}")
-        detail = loaded.get_block(construct_index, block_index)
         if detail is None:
             raise HTTPException(
                 status_code=404,
@@ -1189,7 +1228,7 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
                 if loaded is None:
                     raise HTTPException(status_code=404, detail=f"Blueprint not loaded: {payload.blueprint_id}")
                 workspace = BlueprintWorkspace.from_loaded(loaded, cat, name=payload.name)
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, OverflowError) as exc:
             raise HTTPException(status_code=400, detail=f"Failed to open editor workspace: {exc}") from exc
 
         if not state.cache_workspace(workspace, generation=gen):
@@ -1199,16 +1238,26 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
             )
         return workspace.to_response(include_instances=payload.include_instances)
 
+    @app.get("/api/editor/{workspace_id}", response_model=EditorWorkspaceResponse)
+    def editor_get_workspace(workspace_id: str, include_instances: bool = True) -> dict[str, Any]:
+        workspace = state.get_workspace(workspace_id)
+        if workspace is None:
+            raise HTTPException(status_code=404, detail=f"Editor workspace not found: {workspace_id}")
+        return workspace.to_response(include_instances=include_instances)
+
     @app.post("/api/editor/{workspace_id}/ops", response_model=EditorWorkspaceResponse)
     def editor_apply_op(workspace_id: str, payload: EditorOpRequest) -> dict[str, Any]:
         workspace = state.get_workspace(workspace_id)
         if workspace is None:
             raise HTTPException(status_code=404, detail=f"Editor workspace not found: {workspace_id}")
         try:
-            last_op = workspace.apply_operation(payload.op)
+            return workspace.apply_operation_response(
+                payload.op,
+                include_instances=payload.include_instances,
+                response_mode=payload.response_mode,
+            )
         except (ValueError, IndexError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return workspace.to_response(include_instances=payload.include_instances, last_op=last_op)
 
     @app.post("/api/editor/{workspace_id}/undo", response_model=EditorWorkspaceResponse)
     def editor_undo(
@@ -1219,10 +1268,12 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
         if workspace is None:
             raise HTTPException(status_code=404, detail=f"Editor workspace not found: {workspace_id}")
         try:
-            last_op = workspace.undo()
+            return workspace.undo_response(
+                include_instances=payload.include_instances,
+                response_mode=payload.response_mode,
+            )
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return workspace.to_response(include_instances=payload.include_instances, last_op=last_op)
 
     @app.post("/api/editor/{workspace_id}/redo", response_model=EditorWorkspaceResponse)
     def editor_redo(
@@ -1233,10 +1284,12 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
         if workspace is None:
             raise HTTPException(status_code=404, detail=f"Editor workspace not found: {workspace_id}")
         try:
-            last_op = workspace.redo()
+            return workspace.redo_response(
+                include_instances=payload.include_instances,
+                response_mode=payload.response_mode,
+            )
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return workspace.to_response(include_instances=payload.include_instances, last_op=last_op)
 
     @app.post("/api/editor/{workspace_id}/diff", response_model=DiffSceneResponse)
     def editor_diff(

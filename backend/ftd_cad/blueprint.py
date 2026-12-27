@@ -6,18 +6,19 @@ import copy
 import hashlib
 import json
 import math
+from array import array
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, overload
 
 from .catalog import Catalog, DEFAULT_ATTACH, DEFAULT_FLAGS, DEFAULT_LOD_COLOR
 from .rotations import (
+    BLR_MATRICES,
+    BLR_QUATERNIONS,
     Quat,
     Vec3,
-    blr_matrix,
-    blr_quaternion,
     combine_transform,
-    mat_apply,
     parse_quat,
     parse_vec3,
     quat_mul,
@@ -121,12 +122,210 @@ class BlockRecord:
 
 
 @dataclass(slots=True)
+class _ItemDescriptor:
+    """Shared per-item immutable metadata for compact SoA storage and fast parsing."""
+
+    block_id: int
+    guid: str | None
+    mapped: bool
+    mesh_guid: str | None
+    mesh_idx: int
+    display_name: str
+    raw_name: str
+    category: str
+    category_label: str
+    material_group: str
+    cat_rgb: tuple[float, float, float]
+    lod_rgb: tuple[float, float, float]
+    armour_rgb: tuple[float, float, float]
+    size_neg_t: tuple[int, int, int]
+    size_pos_t: tuple[int, int, int]
+    local_center_t: tuple[float, float, float]
+    ext_x: float
+    ext_y: float
+    ext_z: float
+    voxel_count: int
+    cost: float
+    weight: float
+    health: float
+    armour_class: float
+    cost_r: float
+    weight_r: float
+    health_r: float
+    ac_r: float
+    flags: dict[str, Any]
+    attach_directions: dict[str, bool]
+    class_name: str
+    roles_t: tuple[str, ...]
+    mirror_lateral_guid: str | None
+    mirror_vertical_guid: str | None
+    is_full_opaque_box: bool
+    is_decoration: bool
+    is_unit_cube: bool
+
+
+class ConstructBlockList(Sequence[BlockRecord]):
+    """Compact Structure-of-Arrays sequence yielding `BlockRecord` on demand."""
+
+    __slots__ = (
+        "construct_index",
+        "construct_name",
+        "item_palette",
+        "block_ids",
+        "local_px",
+        "local_py",
+        "local_pz",
+        "world_cx",
+        "world_cy",
+        "world_cz",
+        "rotation_indices",
+        "color_indices",
+        "item_palette_indices",
+    )
+
+    def __init__(
+        self,
+        construct_index: int,
+        construct_name: str,
+        item_palette: list[_ItemDescriptor],
+        block_ids: array,
+        local_px: array,
+        local_py: array,
+        local_pz: array,
+        world_cx: array,
+        world_cy: array,
+        world_cz: array,
+        rotation_indices: array,
+        color_indices: array,
+        item_palette_indices: array,
+    ) -> None:
+        self.construct_index = construct_index
+        self.construct_name = construct_name
+        self.item_palette = item_palette
+        self.block_ids = block_ids
+        self.local_px = local_px
+        self.local_py = local_py
+        self.local_pz = local_pz
+        self.world_cx = world_cx
+        self.world_cy = world_cy
+        self.world_cz = world_cz
+        self.rotation_indices = rotation_indices
+        self.color_indices = color_indices
+        self.item_palette_indices = item_palette_indices
+
+    def __len__(self) -> int:
+        return len(self.block_ids)
+
+    def _record_at(self, idx: int) -> BlockRecord:
+        desc = self.item_palette[self.item_palette_indices[idx]]
+        return BlockRecord(
+            construct_index=self.construct_index,
+            construct_name=self.construct_name,
+            block_index=idx,
+            block_id=int(self.block_ids[idx]),
+            guid=desc.guid,
+            mesh_guid=desc.mesh_guid,
+            display_name=desc.display_name,
+            raw_name=desc.raw_name,
+            category=desc.category,
+            category_label=desc.category_label,
+            material_group=desc.material_group,
+            local_position=[int(self.local_px[idx]), int(self.local_py[idx]), int(self.local_pz[idx])],
+            world_center=[
+                round(self.world_cx[idx], 4),
+                round(self.world_cy[idx], 4),
+                round(self.world_cz[idx], 4),
+            ],
+            rotation_index=int(self.rotation_indices[idx]),
+            color_index=int(self.color_indices[idx]),
+            size_neg=list(desc.size_neg_t),
+            size_pos=list(desc.size_pos_t),
+            voxel_count=desc.voxel_count,
+            cost=desc.cost_r,
+            weight=desc.weight_r,
+            health=desc.health_r,
+            armour_class=desc.ac_r,
+            flags=desc.flags,
+            attach_directions=desc.attach_directions,
+            mapped=desc.mapped,
+            class_name=desc.class_name,
+            roles=list(desc.roles_t),
+            mirror_lateral_guid=desc.mirror_lateral_guid,
+            mirror_vertical_guid=desc.mirror_vertical_guid,
+        )
+
+    @overload
+    def __getitem__(self, idx: int) -> BlockRecord: ...
+
+    @overload
+    def __getitem__(self, idx: slice) -> list[BlockRecord]: ...
+
+    def __getitem__(self, idx: int | slice) -> BlockRecord | list[BlockRecord]:
+        n = len(self.block_ids)
+        if isinstance(idx, slice):
+            return [self._record_at(i) for i in range(*idx.indices(n))]
+        if idx < 0:
+            idx += n
+        if idx < 0 or idx >= n:
+            raise IndexError(f"Block index out of range: {idx}")
+        return self._record_at(idx)
+
+    def __iter__(self) -> Iterator[BlockRecord]:
+        n = len(self.block_ids)
+        for i in range(n):
+            yield self._record_at(i)
+
+    def to_dict(self, idx: int) -> dict[str, Any]:
+        n = len(self.block_ids)
+        if idx < 0:
+            idx += n
+        if idx < 0 or idx >= n:
+            raise IndexError(f"Block index out of range: {idx}")
+        desc = self.item_palette[self.item_palette_indices[idx]]
+        return {
+            "construct_index": self.construct_index,
+            "construct_name": self.construct_name,
+            "block_index": idx,
+            "block_id": int(self.block_ids[idx]),
+            "guid": desc.guid,
+            "mesh_guid": desc.mesh_guid,
+            "display_name": desc.display_name,
+            "raw_name": desc.raw_name,
+            "category": desc.category,
+            "category_label": desc.category_label,
+            "material_group": desc.material_group,
+            "local_position": [int(self.local_px[idx]), int(self.local_py[idx]), int(self.local_pz[idx])],
+            "world_center": [
+                round(self.world_cx[idx], 4),
+                round(self.world_cy[idx], 4),
+                round(self.world_cz[idx], 4),
+            ],
+            "rotation_index": int(self.rotation_indices[idx]),
+            "color_index": int(self.color_indices[idx]),
+            "size_neg": list(desc.size_neg_t),
+            "size_pos": list(desc.size_pos_t),
+            "voxel_count": desc.voxel_count,
+            "cost": desc.cost_r,
+            "weight": desc.weight_r,
+            "health": desc.health_r,
+            "armour_class": desc.ac_r,
+            "flags": desc.flags,
+            "attach_directions": desc.attach_directions,
+            "mapped": desc.mapped,
+            "class_name": desc.class_name,
+            "roles": list(desc.roles_t),
+            "mirror_lateral_guid": desc.mirror_lateral_guid,
+            "mirror_vertical_guid": desc.mirror_vertical_guid,
+        }
+
+
+@dataclass(slots=True)
 class LoadedBlueprint:
     """Parsed blueprint scene response paired with per-construct block records."""
 
     blueprint_id: str
     scene: dict[str, Any]
-    construct_blocks: list[list[BlockRecord]]
+    construct_blocks: list[ConstructBlockList | list[BlockRecord]]
     construct_world_transforms: list[tuple[Vec3, Quat]] = field(default_factory=list)
     raw_data: dict[str, Any] | None = None
 
@@ -136,6 +335,8 @@ class LoadedBlueprint:
         blocks = self.construct_blocks[construct_index]
         if block_index < 0 or block_index >= len(blocks):
             return None
+        if isinstance(blocks, ConstructBlockList):
+            return blocks.to_dict(block_index)
         return blocks[block_index].to_dict()
 
 
@@ -208,7 +409,7 @@ def parse_blueprint_data(
     game_version_str = str(game_version) if game_version is not None else None
 
     constructs: list[dict[str, Any]] = []
-    construct_blocks: list[list[BlockRecord]] = []
+    construct_blocks: list[ConstructBlockList | list[BlockRecord]] = []
     construct_world_transforms: list[tuple[Vec3, Quat]] = []
 
     centers: list[float] = []
@@ -224,6 +425,138 @@ def parse_blueprint_data(
     mesh_indices: list[int] = []
     construct_indices: list[int] = []
     block_indices: list[int] = []
+    occluded_flags: list[int] = []
+
+    desc_cache: dict[int, _ItemDescriptor] = {}
+    unmapped_cat_rgb = (UNMAPPED_CATEGORY_COLOR[0], UNMAPPED_CATEGORY_COLOR[1], UNMAPPED_CATEGORY_COLOR[2])
+    unmapped_lod_rgb = (UNMAPPED_LOD_COLOR[0], UNMAPPED_LOD_COLOR[1], UNMAPPED_LOD_COLOR[2])
+    zero_armour_rgb = armour_color_for(0.0)
+    blr_mats = BLR_MATRICES
+    blr_quats = BLR_QUATERNIONS
+    cat_get = catalog.get
+    cat_get_mesh = catalog.get_mesh
+
+    def _get_item_desc(block_id: int) -> _ItemDescriptor:
+        desc = desc_cache.get(block_id)
+        if desc is not None:
+            return desc
+        guid = item_dict.get(str(block_id))
+        item = cat_get(guid) if guid else None
+        if item is not None:
+            mesh_guid = item.mesh_guid
+            mesh_idx = 0
+            if mesh_guid:
+                mesh_rec = cat_get_mesh(mesh_guid)
+                if mesh_rec is not None and mesh_rec.obj_path:
+                    existing_idx = mesh_palette_map.get(mesh_guid)
+                    if existing_idx is None:
+                        existing_idx = len(mesh_palette)
+                        mesh_palette.append(mesh_guid)
+                        mesh_palette_map[mesh_guid] = existing_idx
+                    mesh_idx = existing_idx
+            sn = item.size_neg
+            sp = item.size_pos
+            sn_t = (int(sn[0]), int(sn[1]), int(sn[2]))
+            sp_t = (int(sp[0]), int(sp[1]), int(sp[2]))
+            lc = item.local_center
+            lc_t = (float(lc[0]), float(lc[1]), float(lc[2]))
+            ext_x, ext_y, ext_z = item.extents
+            cat_c = item.category_color
+            lod_c = item.lod_color
+            cost = float(item.cost)
+            weight = float(item.weight)
+            health = float(item.health)
+            ac = float(item.armour_class)
+            roles_t = tuple(item.roles)
+            desc = _ItemDescriptor(
+                block_id=block_id,
+                guid=guid,
+                mapped=True,
+                mesh_guid=mesh_guid,
+                mesh_idx=mesh_idx,
+                display_name=item.display_name,
+                raw_name=item.raw_name,
+                category=item.category,
+                category_label=item.category_label,
+                material_group=item.material_group,
+                cat_rgb=(float(cat_c[0]), float(cat_c[1]), float(cat_c[2])),
+                lod_rgb=(float(lod_c[0]), float(lod_c[1]), float(lod_c[2])),
+                armour_rgb=armour_color_for(ac),
+                size_neg_t=sn_t,
+                size_pos_t=sp_t,
+                local_center_t=lc_t,
+                ext_x=ext_x,
+                ext_y=ext_y,
+                ext_z=ext_z,
+                voxel_count=int(item.voxel_count),
+                cost=cost,
+                weight=weight,
+                health=health,
+                armour_class=ac,
+                cost_r=round(cost, 4),
+                weight_r=round(weight, 4),
+                health_r=round(health, 4),
+                ac_r=round(ac, 4),
+                flags=item.flags,
+                attach_directions=item.attach_directions,
+                class_name=item.class_name,
+                roles_t=roles_t,
+                mirror_lateral_guid=item.mirror_lateral_guid,
+                mirror_vertical_guid=item.mirror_vertical_guid,
+                is_full_opaque_box=bool(item.is_full_opaque_box),
+                is_decoration=(
+                    ("decoration" in roles_t)
+                    or ("mimic" in item.display_name.lower())
+                    or ("mimic" in item.raw_name.lower())
+                ),
+                is_unit_cube=(
+                    sn_t == (0, 0, 0) and sp_t == (0, 0, 0)
+                ),
+            )
+        else:
+            if guid:
+                unmapped_guids.add(guid)
+            desc = _ItemDescriptor(
+                block_id=block_id,
+                guid=guid,
+                mapped=False,
+                mesh_guid=None,
+                mesh_idx=0,
+                display_name=f"Unmapped ({guid[:8]})" if guid else f"Unmapped (ID {block_id})",
+                raw_name=guid or f"id_{block_id}",
+                category=UNMAPPED_CATEGORY,
+                category_label=UNMAPPED_CATEGORY,
+                material_group=UNMAPPED_CATEGORY,
+                cat_rgb=unmapped_cat_rgb,
+                lod_rgb=unmapped_lod_rgb,
+                armour_rgb=zero_armour_rgb,
+                size_neg_t=(0, 0, 0),
+                size_pos_t=(0, 0, 0),
+                local_center_t=(0.0, 0.0, 0.0),
+                ext_x=1.0,
+                ext_y=1.0,
+                ext_z=1.0,
+                voxel_count=1,
+                cost=0.0,
+                weight=0.0,
+                health=0.0,
+                armour_class=0.0,
+                cost_r=0.0,
+                weight_r=0.0,
+                health_r=0.0,
+                ac_r=0.0,
+                flags=dict(DEFAULT_FLAGS),
+                attach_directions=dict(DEFAULT_ATTACH),
+                class_name="",
+                roles_t=(),
+                mirror_lateral_guid=None,
+                mirror_vertical_guid=None,
+                is_full_opaque_box=False,
+                is_decoration=False,
+                is_unit_cube=True,
+            )
+        desc_cache[block_id] = desc
+        return desc
 
     total_blocks = 0
     calculated_cost = 0.0
@@ -307,145 +640,223 @@ def parse_blueprint_data(
             }
         )
 
-        records: list[BlockRecord] = []
-        construct_blocks.append(records)
+        item_palette: list[_ItemDescriptor] = []
+        item_palette_map: dict[int, int] = {}
+        soa_block_ids = array("q")
+        soa_px = array("q")
+        soa_py = array("q")
+        soa_pz = array("q")
+        soa_cx = array("d")
+        soa_cy = array("d")
+        soa_cz = array("d")
+        soa_rot = array("i")
+        soa_col = array("i")
+        soa_pi = array("i")
+        construct_blocks.append(
+            ConstructBlockList(
+                c_idx,
+                c_name,
+                item_palette,
+                soa_block_ids,
+                soa_px,
+                soa_py,
+                soa_pz,
+                soa_cx,
+                soa_cy,
+                soa_cz,
+                soa_rot,
+                soa_col,
+                soa_pi,
+            )
+        )
         construct_world_transforms.append((world_pos, world_rot))
+
+        premul_palette: list[tuple[float, float, float, float] | None] = []
+        for col_entry in node_palette:
+            alpha = max(0.0, min(1.0, float(col_entry[3])))
+            if alpha > 0.001:
+                premul_palette.append((col_entry[0] * alpha, col_entry[1] * alpha, col_entry[2] * alpha, 1.0 - alpha))
+            else:
+                premul_palette.append(None)
+        pal_len = len(premul_palette)
+        blp_len = len(blp_list)
+        blr_len = len(blr_list)
+        bci_len = len(bci_list)
+        is_identity_transform = is_root or (world_pos == IDENTITY_POS and world_rot == IDENTITY_ROT)
+        wp0, wp1, wp2 = world_pos
+        opaque_voxels: set[tuple[int, int, int]] = set()
+        ov_add = opaque_voxels.add
+        c_centers = centers.extend
+        c_anchors = anchors.extend
+        c_extents = extents.extend
+        c_quats = quaternions.extend
+        c_paint = paint_colors.extend
+        c_lod = lod_colors.extend
+        c_cat = category_colors.extend
+        c_armour = armour_colors.extend
+        c_mesh_idx = mesh_indices.append
+        c_cidx = construct_indices.append
+        c_bidx = block_indices.append
+        bid_append = soa_block_ids.append
+        px_append = soa_px.append
+        py_append = soa_py.append
+        pz_append = soa_pz.append
+        cx_append = soa_cx.append
+        cy_append = soa_cy.append
+        cz_append = soa_cz.append
+        rot_append = soa_rot.append
+        col_append = soa_col.append
+        pi_append = soa_pi.append
 
         for b_idx in range(block_count):
             raw_bid = block_ids[b_idx]
             if raw_bid is None:
                 raise ValueError(f"Construct {c_idx} has null BlockId at index {b_idx}")
             block_id = int(raw_bid)
-            guid = item_dict.get(str(block_id))
-            item = catalog.get(guid) if guid else None
+            desc = desc_cache.get(block_id)
+            if desc is None:
+                desc = _get_item_desc(block_id)
+            if not desc.mapped:
+                unmapped_count += 1
 
-            local_pos_int = _parse_int_pos(blp_list[b_idx]) if b_idx < len(blp_list) else [0, 0, 0]
-            raw_blr = blr_list[b_idx] if b_idx < len(blr_list) else 0
-            raw_bci = bci_list[b_idx] if b_idx < len(bci_list) else 0
+            p_idx = item_palette_map.get(block_id)
+            if p_idx is None:
+                p_idx = len(item_palette)
+                item_palette.append(desc)
+                item_palette_map[block_id] = p_idx
+
+            if b_idx < blp_len:
+                raw_pos = blp_list[b_idx]
+                if type(raw_pos) is str:
+                    parts = raw_pos.split(",")
+                    if len(parts) == 3:
+                        try:
+                            lx = int(parts[0])
+                            ly = int(parts[1])
+                            lz = int(parts[2])
+                        except ValueError:
+                            fx, fy, fz = parse_vec3(raw_pos)
+                            lx, ly, lz = int(round(fx)), int(round(fy)), int(round(fz))
+                    else:
+                        fx, fy, fz = parse_vec3(raw_pos)
+                        lx, ly, lz = int(round(fx)), int(round(fy)), int(round(fz))
+                else:
+                    fx, fy, fz = parse_vec3(raw_pos)
+                    lx, ly, lz = int(round(fx)), int(round(fy)), int(round(fz))
+            else:
+                lx = ly = lz = 0
+
+            raw_blr = blr_list[b_idx] if b_idx < blr_len else 0
+            raw_bci = bci_list[b_idx] if b_idx < bci_len else 0
             blr_idx = int(raw_blr) if raw_blr is not None else 0
             color_idx = int(raw_bci) if raw_bci is not None else 0
+            safe_blr = blr_idx if 0 <= blr_idx < 24 else 0
 
-            if item is not None:
-                mapped = True
-                mesh_guid = item.mesh_guid
-                display_name = item.display_name
-                raw_name = item.raw_name
-                category = item.category
-                category_label = item.category_label
-                material_group = item.material_group
-                cat_rgb = item.category_color
-                lod_rgb = item.lod_color[:3]
-                size_neg = item.size_neg
-                size_pos = item.size_pos
-                local_center = item.local_center
-                ext_x, ext_y, ext_z = item.extents
-                voxel_count = item.voxel_count
-                cost = item.cost
-                weight = item.weight
-                health = item.health
-                armour_class = item.armour_class
-                flags = item.flags
-                attach = item.attach_directions
-                class_name = item.class_name
-                roles = list(item.roles)
-                mirror_lateral_guid = item.mirror_lateral_guid
-                mirror_vertical_guid = item.mirror_vertical_guid
+            rot_mat = blr_mats[safe_blr]
+            if desc.is_unit_cube:
+                blcx = float(lx)
+                blcy = float(ly)
+                blcz = float(lz)
+                if desc.is_full_opaque_box and not desc.is_decoration:
+                    ov_add((lx, ly, lz))
             else:
-                mapped = False
-                mesh_guid = None
-                unmapped_count += 1
-                if guid:
-                    unmapped_guids.add(guid)
-                display_name = f"Unmapped ({guid[:8]})" if guid else f"Unmapped (ID {block_id})"
-                raw_name = guid or f"id_{block_id}"
-                category = UNMAPPED_CATEGORY
-                category_label = UNMAPPED_CATEGORY
-                material_group = UNMAPPED_CATEGORY
-                cat_rgb = UNMAPPED_CATEGORY_COLOR
-                lod_rgb = UNMAPPED_LOD_COLOR
-                size_neg = [0, 0, 0]
-                size_pos = [0, 0, 0]
-                local_center = [0.0, 0.0, 0.0]
-                ext_x, ext_y, ext_z = 1.0, 1.0, 1.0
-                voxel_count = 1
-                cost = 0.0
-                weight = 0.0
-                health = 0.0
-                armour_class = 0.0
-                flags = dict(DEFAULT_FLAGS)
-                attach = dict(DEFAULT_ATTACH)
-                class_name = ""
-                roles = []
-                mirror_lateral_guid = None
-                mirror_vertical_guid = None
+                lcx, lcy, lcz = desc.local_center_t
+                if lcx == 0.0 and lcy == 0.0 and lcz == 0.0:
+                    blcx = float(lx)
+                    blcy = float(ly)
+                    blcz = float(lz)
+                else:
+                    m0, m1, m2 = rot_mat
+                    blcx = lx + (m0[0] * lcx + m0[1] * lcy + m0[2] * lcz)
+                    blcy = ly + (m1[0] * lcx + m1[1] * lcy + m1[2] * lcz)
+                    blcz = lz + (m2[0] * lcx + m2[1] * lcy + m2[2] * lcz)
+                if desc.is_full_opaque_box and not desc.is_decoration:
+                    snx, sny, snz = desc.size_neg_t
+                    spx, spy, spz = desc.size_pos_t
+                    m0, m1, m2 = rot_mat
+                    m00, m01, m02 = m0
+                    m10, m11, m12 = m1
+                    m20, m21, m22 = m2
+                    for ox in range(-snx, spx + 1):
+                        mx0 = lx + m00 * ox
+                        my0 = ly + m10 * ox
+                        mz0 = lz + m20 * ox
+                        for oy in range(-sny, spy + 1):
+                            mx1 = mx0 + m01 * oy
+                            my1 = my0 + m11 * oy
+                            mz1 = mz0 + m21 * oy
+                            for oz in range(-snz, spz + 1):
+                                ov_add((mx1 + m02 * oz, my1 + m12 * oz, mz1 + m22 * oz))
 
-            rot_mat = blr_matrix(blr_idx)
-            rotated_offset = mat_apply(rot_mat, local_center)
-            block_local_anchor = (
-                float(local_pos_int[0]),
-                float(local_pos_int[1]),
-                float(local_pos_int[2]),
-            )
-            block_local_center = (
-                local_pos_int[0] + rotated_offset[0],
-                local_pos_int[1] + rotated_offset[1],
-                local_pos_int[2] + rotated_offset[2],
-            )
-            if is_root:
-                anchor_x, anchor_y, anchor_z = block_local_anchor
-                wx, wy, wz = block_local_center
-                w_quat = blr_quaternion(blr_idx)
+            ext_x = desc.ext_x
+            ext_y = desc.ext_y
+            ext_z = desc.ext_z
+            if is_identity_transform:
+                anchor_x = float(lx)
+                anchor_y = float(ly)
+                anchor_z = float(lz)
+                wx = blcx
+                wy = blcy
+                wz = blcz
+                w_quat = blr_quats[safe_blr]
+                if desc.is_unit_cube:
+                    ax = ay = az = 0.5
+                else:
+                    hx, hy, hz = ext_x * 0.5, ext_y * 0.5, ext_z * 0.5
+                    m0, m1, m2 = rot_mat
+                    ax = abs(m0[0]) * hx + abs(m0[1]) * hy + abs(m0[2]) * hz
+                    ay = abs(m1[0]) * hx + abs(m1[1]) * hy + abs(m1[2]) * hz
+                    az = abs(m2[0]) * hx + abs(m2[1]) * hy + abs(m2[2]) * hz
             else:
-                rot_world_anchor = quat_rotate(world_rot, block_local_anchor)
-                anchor_x = world_pos[0] + rot_world_anchor[0]
-                anchor_y = world_pos[1] + rot_world_anchor[1]
-                anchor_z = world_pos[2] + rot_world_anchor[2]
-                rot_world_offset = quat_rotate(world_rot, block_local_center)
-                wx = world_pos[0] + rot_world_offset[0]
-                wy = world_pos[1] + rot_world_offset[1]
-                wz = world_pos[2] + rot_world_offset[2]
-                w_quat = quat_mul(world_rot, blr_quaternion(blr_idx))
+                rwa = quat_rotate(world_rot, (float(lx), float(ly), float(lz)))
+                anchor_x = wp0 + rwa[0]
+                anchor_y = wp1 + rwa[1]
+                anchor_z = wp2 + rwa[2]
+                rwo = quat_rotate(world_rot, (blcx, blcy, blcz))
+                wx = wp0 + rwo[0]
+                wy = wp1 + rwo[1]
+                wz = wp2 + rwo[2]
+                w_quat = quat_mul(world_rot, blr_quats[safe_blr])
+                hx, hy, hz = ext_x * 0.5, ext_y * 0.5, ext_z * 0.5
+                qx, qy, qz, qw = w_quat
+                xx, yy, zz = qx * qx, qy * qy, qz * qz
+                xy, xz, yz = qx * qy, qx * qz, qy * qz
+                xw, yw, zw = qx * qw, qy * qw, qz * qw
+                ax = abs(1.0 - 2.0 * (yy + zz)) * hx + abs(2.0 * (xy - zw)) * hy + abs(2.0 * (xz + yw)) * hz
+                ay = abs(2.0 * (xy + zw)) * hx + abs(1.0 - 2.0 * (xx + zz)) * hy + abs(2.0 * (yz - xw)) * hz
+                az = abs(2.0 * (xz - yw)) * hx + abs(2.0 * (yz + xw)) * hy + abs(1.0 - 2.0 * (xx + yy)) * hz
 
-            # Blend paint color over LoD base color by palette alpha (0 = unpainted LoD fallback).
-            if 0 <= color_idx < len(node_palette) and node_palette[color_idx][3] > 0.001:
-                col_entry = node_palette[color_idx]
-                alpha = max(0.0, min(1.0, float(col_entry[3])))
-                paint_rgb = [
-                    lod_rgb[0] * (1.0 - alpha) + col_entry[0] * alpha,
-                    lod_rgb[1] * (1.0 - alpha) + col_entry[1] * alpha,
-                    lod_rgb[2] * (1.0 - alpha) + col_entry[2] * alpha,
-                ]
+            lod_r, lod_g, lod_b = desc.lod_rgb
+            if 0 <= color_idx < pal_len:
+                pe = premul_palette[color_idx]
+                if pe is not None:
+                    inv_a = pe[3]
+                    pr = lod_r * inv_a + pe[0]
+                    pg = lod_g * inv_a + pe[1]
+                    pb = lod_b * inv_a + pe[2]
+                else:
+                    pr, pg, pb = lod_r, lod_g, lod_b
             else:
-                paint_rgb = lod_rgb
+                pr, pg, pb = lod_r, lod_g, lod_b
 
-            armour_rgb = armour_color_for(armour_class)
-            mesh_idx = 0
-            if mesh_guid:
-                mesh_rec = catalog.get_mesh(mesh_guid)
-                if mesh_rec is not None and mesh_rec.obj_path:
-                    existing_idx = mesh_palette_map.get(mesh_guid)
-                    if existing_idx is None:
-                        existing_idx = len(mesh_palette)
-                        mesh_palette.append(mesh_guid)
-                        mesh_palette_map[mesh_guid] = existing_idx
-                    mesh_idx = existing_idx
+            c_centers((wx, wy, wz))
+            c_anchors((anchor_x, anchor_y, anchor_z))
+            c_extents((ext_x, ext_y, ext_z))
+            c_quats(w_quat)
+            c_paint((pr, pg, pb))
+            c_lod(desc.lod_rgb)
+            c_cat(desc.cat_rgb)
+            c_armour(desc.armour_rgb)
+            c_mesh_idx(desc.mesh_idx)
+            c_cidx(c_idx)
+            c_bidx(b_idx)
 
-            centers.extend((wx, wy, wz))
-            anchors.extend((anchor_x, anchor_y, anchor_z))
-            extents.extend((ext_x, ext_y, ext_z))
-            quaternions.extend(w_quat)
-            paint_colors.extend((paint_rgb[0], paint_rgb[1], paint_rgb[2]))
-            lod_colors.extend((lod_rgb[0], lod_rgb[1], lod_rgb[2]))
-            category_colors.extend((cat_rgb[0], cat_rgb[1], cat_rgb[2]))
-            armour_colors.extend(armour_rgb)
-            mesh_indices.append(mesh_idx)
-            construct_indices.append(c_idx)
-            block_indices.append(b_idx)
-
+            cost = desc.cost
+            weight = desc.weight
             total_blocks += 1
             calculated_cost += cost
             total_weight += weight
-            total_volume_voxels += voxel_count
+            total_volume_voxels += desc.voxel_count
             com_wx += wx * weight
             com_wy += wy * weight
             com_wz += wz * weight
@@ -453,15 +864,6 @@ def parse_blueprint_data(
             geom_wy += wy
             geom_wz += wz
 
-            # Compute exact AABB contribution of the oriented box
-            hx, hy, hz = ext_x * 0.5, ext_y * 0.5, ext_z * 0.5
-            qx, qy, qz, qw = w_quat
-            xx, yy, zz = qx * qx, qy * qy, qz * qz
-            xy, xz, yz = qx * qy, qx * qz, qy * qz
-            xw, yw, zw = qx * qw, qy * qw, qz * qw
-            ax = abs(1.0 - 2.0 * (yy + zz)) * hx + abs(2.0 * (xy - zw)) * hy + abs(2.0 * (xz + yw)) * hz
-            ay = abs(2.0 * (xy + zw)) * hx + abs(1.0 - 2.0 * (xx + zz)) * hy + abs(2.0 * (yz - xw)) * hz
-            az = abs(2.0 * (xz - yw)) * hx + abs(2.0 * (yz + xw)) * hy + abs(1.0 - 2.0 * (xx + yy)) * hz
             if wx - ax < min_x:
                 min_x = wx - ax
             if wy - ay < min_y:
@@ -475,11 +877,12 @@ def parse_blueprint_data(
             if wz + az > max_z:
                 max_z = wz + az
 
+            category = desc.category
             cat_entry = by_category.get(category)
             if cat_entry is None:
                 by_category[category] = {
                     "name": category,
-                    "label": category_label,
+                    "label": desc.category_label,
                     "block_count": 1,
                     "cost": cost,
                     "weight": weight,
@@ -489,6 +892,7 @@ def parse_blueprint_data(
                 cat_entry["cost"] += cost
                 cat_entry["weight"] += weight
 
+            material_group = desc.material_group
             mat_entry = by_material.get(material_group)
             if mat_entry is None:
                 by_material[material_group] = {
@@ -502,39 +906,81 @@ def parse_blueprint_data(
                 mat_entry["cost"] += cost
                 mat_entry["weight"] += weight
 
-            records.append(
-                BlockRecord(
-                    construct_index=c_idx,
-                    construct_name=c_name,
-                    block_index=b_idx,
-                    block_id=block_id,
-                    guid=guid,
-                    mesh_guid=mesh_guid,
-                    display_name=display_name,
-                    raw_name=raw_name,
-                    category=category,
-                    category_label=category_label,
-                    material_group=material_group,
-                    local_position=local_pos_int,
-                    world_center=[_round4(wx), _round4(wy), _round4(wz)],
-                    rotation_index=blr_idx,
-                    color_index=color_idx,
-                    size_neg=list(size_neg),
-                    size_pos=list(size_pos),
-                    voxel_count=voxel_count,
-                    cost=_round4(cost),
-                    weight=_round4(weight),
-                    health=_round4(health),
-                    armour_class=_round4(armour_class),
-                    flags=flags,
-                    attach_directions=attach,
-                    mapped=mapped,
-                    class_name=class_name,
-                    roles=roles,
-                    mirror_lateral_guid=mirror_lateral_guid,
-                    mirror_vertical_guid=mirror_vertical_guid,
-                )
-            )
+            try:
+                bid_append(block_id)
+                px_append(lx)
+                py_append(ly)
+                pz_append(lz)
+                cx_append(wx)
+                cy_append(wy)
+                cz_append(wz)
+                rot_append(safe_blr)
+                col_append(color_idx if -2147483648 <= color_idx <= 2147483647 else 0)
+                pi_append(p_idx)
+            except OverflowError as exc:
+                raise ValueError(f"Blueprint integer coordinate or ID out of range: {exc}") from exc
+
+        # Conservative 6-neighbor opaque-box occlusion pass for this construct.
+        if not opaque_voxels:
+            occluded_flags.extend([0] * block_count)
+        else:
+            c_occ = [0] * block_count
+            ov_contains = opaque_voxels.__contains__
+            for i in range(block_count):
+                desc = item_palette[soa_pi[i]]
+                if desc.is_decoration:
+                    continue
+                bx = soa_px[i]
+                by = soa_py[i]
+                bz = soa_pz[i]
+                if desc.is_unit_cube:
+                    if (
+                        ov_contains((bx + 1, by, bz))
+                        and ov_contains((bx - 1, by, bz))
+                        and ov_contains((bx, by + 1, bz))
+                        and ov_contains((bx, by - 1, bz))
+                        and ov_contains((bx, by, bz + 1))
+                        and ov_contains((bx, by, bz - 1))
+                    ):
+                        c_occ[i] = 1
+                else:
+                    r_idx = soa_rot[i]
+                    m0, m1, m2 = blr_mats[r_idx if 0 <= r_idx < 24 else 0]
+                    m00, m01, m02 = m0
+                    m10, m11, m12 = m1
+                    m20, m21, m22 = m2
+                    snx, sny, snz = desc.size_neg_t
+                    spx, spy, spz = desc.size_pos_t
+                    all_occ = True
+                    for ox in range(-snx, spx + 1):
+                        mx0 = bx + m00 * ox
+                        my0 = by + m10 * ox
+                        mz0 = bz + m20 * ox
+                        for oy in range(-sny, spy + 1):
+                            mx1 = mx0 + m01 * oy
+                            my1 = my0 + m11 * oy
+                            mz1 = mz0 + m21 * oy
+                            for oz in range(-snz, spz + 1):
+                                vx = mx1 + m02 * oz
+                                vy = my1 + m12 * oz
+                                vz = mz1 + m22 * oz
+                                if not (
+                                    ov_contains((vx + 1, vy, vz))
+                                    and ov_contains((vx - 1, vy, vz))
+                                    and ov_contains((vx, vy + 1, vz))
+                                    and ov_contains((vx, vy - 1, vz))
+                                    and ov_contains((vx, vy, vz + 1))
+                                    and ov_contains((vx, vy, vz - 1))
+                                ):
+                                    all_occ = False
+                                    break
+                            if not all_occ:
+                                break
+                        if not all_occ:
+                            break
+                    if all_occ:
+                        c_occ[i] = 1
+            occluded_flags.extend(c_occ)
 
         for sc in node.get("SCs") or []:
             if not isinstance(sc, dict):
@@ -654,6 +1100,7 @@ def parse_blueprint_data(
             "mesh_indices": mesh_indices,
             "construct_indices": construct_indices,
             "block_indices": block_indices,
+            "occluded_flags": occluded_flags,
         },
     }
     stored_raw = (copy.deepcopy(raw) if copy_raw else raw) if keep_raw else None

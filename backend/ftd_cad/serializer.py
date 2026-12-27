@@ -230,8 +230,9 @@ def _recalculate_totals_and_cost(
     root_bp: dict[str, Any],
     item_dict: dict[str, Any],
     catalog: Catalog,
+    cloned_node_ids: set[int] | None = None,
 ) -> tuple[int, float]:
-    """Recursively update `TotalBlockCount` on all constructs and sum total block material cost."""
+    """Recursively update `TotalBlockCount` on cloned nodes and sum total block material cost."""
     total_cost = 0.0
 
     def walk(node: dict[str, Any]) -> int:
@@ -253,14 +254,18 @@ def _recalculate_totals_and_cost(
                 continue
             subtree_total += walk(sc)
 
-        node["TotalBlockCount"] = subtree_total
+        if cloned_node_ids is None or id(node) in cloned_node_ids:
+            node["TotalBlockCount"] = subtree_total
         return subtree_total
 
     total_blocks = walk(root_bp)
     return total_blocks, round(total_cost, 4)
 
 
-def _clone_raw_for_construct_mutation(raw: dict[str, Any], construct_index: int) -> tuple[dict[str, Any], dict[str, Any]]:
+def _clone_raw_for_construct_mutation(
+    raw: dict[str, Any],
+    construct_index: int,
+) -> tuple[dict[str, Any], dict[str, Any], set[int]]:
     """Shallow-copy root, ItemDictionary, and ONLY the ancestor/target path for `construct_index`."""
     if not isinstance(raw, dict) or not isinstance(raw.get("Blueprint"), dict):
         raise ValueError("Invalid blueprint JSON: missing top-level 'Blueprint' object")
@@ -278,12 +283,14 @@ def _clone_raw_for_construct_mutation(raw: dict[str, Any], construct_index: int)
 
     cursor = 0
     target_node: dict[str, Any] | None = None
+    cloned_node_ids: set[int] = set()
 
     def clone_path(node: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         nonlocal cursor, target_node
         if cursor == construct_index:
             cursor += 1
             cloned = dict(node)
+            cloned_node_ids.add(id(cloned))
             target_node = cloned
             return cloned, True
         cursor += 1
@@ -305,6 +312,7 @@ def _clone_raw_for_construct_mutation(raw: dict[str, Any], construct_index: int)
         if found_here:
             cloned = dict(node)
             cloned["SCs"] = new_scs
+            cloned_node_ids.add(id(cloned))
             return cloned, True
         return node, False
 
@@ -312,7 +320,7 @@ def _clone_raw_for_construct_mutation(raw: dict[str, Any], construct_index: int)
     if not found or target_node is None:
         raise IndexError(f"Construct index {construct_index} out of range (construct count: {cursor})")
     updated["Blueprint"] = cloned_bp
-    return updated, target_node
+    return updated, target_node, cloned_node_ids
 
 
 def _remap_bei_stream(old_bei: list[Any], old_to_new_index: dict[int, int], new_count: int) -> list[Any]:
@@ -346,7 +354,7 @@ def apply_construct_mutations_to_raw(
     old_to_new_index: dict[int, int],
 ) -> dict[str, Any]:
     """Apply block mutations to one construct without mutating `raw`, preserving untouched data."""
-    updated, node = _clone_raw_for_construct_mutation(raw, construct_index)
+    updated, node, cloned_node_ids = _clone_raw_for_construct_mutation(raw, construct_index)
     item_dict: dict[str, Any] = updated["ItemDictionary"]
 
     guid_to_id: dict[str, int] = {}
@@ -537,7 +545,12 @@ def apply_construct_mutations_to_raw(
         node["MinCords"] = "0,0,0"
         node["MaxCords"] = "0,0,0"
 
-    total_blocks, total_cost = _recalculate_totals_and_cost(updated["Blueprint"], item_dict, catalog)
+    total_blocks, total_cost = _recalculate_totals_and_cost(
+        updated["Blueprint"],
+        item_dict,
+        catalog,
+        cloned_node_ids=cloned_node_ids,
+    )
     updated["SavedTotalBlockCount"] = total_blocks
     updated["SavedMaterialCost"] = total_cost
     return updated

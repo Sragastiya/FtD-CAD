@@ -98,15 +98,24 @@ export class Slicer {
     this.boundsMax = null;
     this.instanceBounds = null;
     this.range = { min: -50, max: 50 };
+    this._pendingSliceRaf = null;
 
     this._bindEvents();
     this._syncUI();
+  }
+
+  _cancelPendingEmit() {
+    if (this._pendingSliceRaf !== null) {
+      cancelAnimationFrame(this._pendingSliceRaf);
+      this._pendingSliceRaf = null;
+    }
   }
 
   _bindEvents() {
     const { enabled, axis, mode, slider, prevBtn, nextBtn } = this.els;
 
     enabled?.addEventListener("change", () => {
+      this._cancelPendingEmit();
       this.state.enabled = Boolean(enabled.checked);
       this._syncUI();
       this._emit();
@@ -115,6 +124,7 @@ export class Slicer {
     axis?.addEventListener("change", () => {
       const nextAxis = axis.value;
       if (!(nextAxis in AXIS_INDEX)) return;
+      this._cancelPendingEmit();
       this.state.axis = nextAxis;
       this._updateRangeForAxis(true);
       this._syncUI();
@@ -123,6 +133,7 @@ export class Slicer {
 
     mode?.addEventListener("change", () => {
       const nextMode = mode.value;
+      this._cancelPendingEmit();
       this.state.mode = nextMode;
       if (this.boundsMin && !this.state.enabled) {
         this.state.enabled = true;
@@ -138,8 +149,15 @@ export class Slicer {
       if (this.boundsMin && !this.state.enabled) {
         this.state.enabled = true;
       }
+      // Update numeric label & button disabled states immediately for crisp feedback
       this._syncUI();
-      this._emit();
+      // Coalesce heavy scene visibility/GPU updates to animation frames
+      if (this._pendingSliceRaf === null) {
+        this._pendingSliceRaf = requestAnimationFrame(() => {
+          this._pendingSliceRaf = null;
+          this._emit();
+        });
+      }
     });
 
     prevBtn?.addEventListener("click", () => {
@@ -191,6 +209,7 @@ export class Slicer {
     const nextVal = this._clamp(this.state.value + delta);
     const autoEnabled = Boolean(this.boundsMin && !this.state.enabled);
     if (nextVal === this.state.value && !autoEnabled) return;
+    this._cancelPendingEmit();
     this.state.value = nextVal;
     if (autoEnabled) {
       this.state.enabled = true;
@@ -202,6 +221,7 @@ export class Slicer {
   setEnabled(enabled) {
     const nextEnabled = Boolean(enabled);
     if (this.state.enabled === nextEnabled) return this.getState();
+    this._cancelPendingEmit();
     this.state.enabled = nextEnabled;
     this._syncUI();
     this._emit();
@@ -209,6 +229,7 @@ export class Slicer {
   }
 
   sliceToCoordinate(axis, coordinate, mode = "ortho2d", { silent = false } = {}) {
+    this._cancelPendingEmit();
     const validAxis = axis in AXIS_INDEX ? axis : this.state.axis;
     const validMode =
       mode === "ortho2d" || mode === "layer" || mode === "clip"
@@ -230,11 +251,25 @@ export class Slicer {
   }
 
   setSceneData(boundsMin, boundsMax, instances) {
+    this._cancelPendingEmit();
     this.boundsMin = Array.isArray(boundsMin) ? boundsMin.slice(0, 3) : null;
     this.boundsMax = Array.isArray(boundsMax) ? boundsMax.slice(0, 3) : null;
     this.instanceBounds = computeInstanceBounds(instances);
     this._updateRangeForAxis(true);
     this._syncUI();
+  }
+
+  updateBoundsOnly(boundsMin, boundsMax) {
+    const prevValue = this.state.value;
+    this.boundsMin = Array.isArray(boundsMin) ? boundsMin.slice(0, 3) : this.boundsMin;
+    this.boundsMax = Array.isArray(boundsMax) ? boundsMax.slice(0, 3) : this.boundsMax;
+    this._updateRangeForAxis(false);
+    this._syncUI();
+    return this.state.value !== prevValue;
+  }
+
+  dispose() {
+    this._cancelPendingEmit();
   }
 
   getState() {

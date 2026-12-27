@@ -15,8 +15,24 @@ from typing import Any
 
 from .config import Settings
 
-CATALOG_SCHEMA_VERSION = 5
+CATALOG_SCHEMA_VERSION = 6
 SKIP_NON_CORE_MOD_NAMES: frozenset[str] = frozenset({"ExampleMod", "UI"})
+OPAQUE_EXCLUDED_CLASS_NAMES: frozenset[str] = frozenset({"LightBlock", "EraArmour", "Glass"})
+OPAQUE_EXCLUDED_NAME_SUBSTRINGS: tuple[str, ...] = ("glass", "window", "porthole", "mimic", "hologram")
+OPAQUE_FALLBACK_EXCLUDED_SUBSTRINGS: tuple[str, ...] = (
+    "slope",
+    "wedge",
+    "corner",
+    "triangle",
+    "offset",
+    "transition",
+    "pole",
+    "duct",
+    "strut",
+    "plate",
+    "glass",
+    "beam slope",
+)
 NON_CANONICAL_REFIT_TARGET_NAMES: frozenset[str] = frozenset({
     "morph wood block",
     "light block",
@@ -619,6 +635,7 @@ class CatalogItem:
     mirror_lateral_guid: str | None = None
     mirror_vertical_guid: str | None = None
     shape_key: str | None = None
+    is_full_opaque_box: bool = False
 
     @property
     def extents(self) -> tuple[float, float, float]:
@@ -661,6 +678,7 @@ class CatalogItem:
             mirror_lateral_guid=str(data["mirror_lateral_guid"]) if data.get("mirror_lateral_guid") else None,
             mirror_vertical_guid=str(data["mirror_vertical_guid"]) if data.get("mirror_vertical_guid") else None,
             shape_key=str(data["shape_key"]) if data.get("shape_key") else None,
+            is_full_opaque_box=bool(data.get("is_full_opaque_box", False)),
         )
 
 
@@ -1256,6 +1274,47 @@ class Catalog:
 
         for dup_guid in raw_dups:
             resolve_dup(dup_guid)
+
+        # Compute conservative full opaque box flags after resolving meshes and ItemDup overrides.
+        from .meshes import check_mesh_full_opaque_box
+
+        opaque_mesh_cache: dict[tuple[str, tuple[int, int, int], tuple[int, int, int]], bool] = {}
+        for item in items.values():
+            if (
+                "decoration" in item.roles
+                or item.material_group == "Glass"
+                or item.class_name in OPAQUE_EXCLUDED_CLASS_NAMES
+            ):
+                item.is_full_opaque_box = False
+                continue
+            name_low = f"{item.display_name} {item.raw_name}".lower()
+            if any(tok in name_low for tok in OPAQUE_EXCLUDED_NAME_SUBSTRINGS):
+                item.is_full_opaque_box = False
+                continue
+            sx = item.size_neg[0] + item.size_pos[0] + 1
+            sy = item.size_neg[1] + item.size_pos[1] + 1
+            sz = item.size_neg[2] + item.size_pos[2] + 1
+            if item.voxel_count != sx * sy * sz:
+                item.is_full_opaque_box = False
+                continue
+            mesh_rec = meshes.get(item.mesh_guid) if item.mesh_guid else None
+            if mesh_rec is not None and mesh_rec.obj_path and os.path.isfile(mesh_rec.obj_path):
+                cache_key = (
+                    mesh_rec.guid,
+                    (item.size_neg[0], item.size_neg[1], item.size_neg[2]),
+                    (item.size_pos[0], item.size_pos[1], item.size_pos[2]),
+                )
+                cached = opaque_mesh_cache.get(cache_key)
+                if cached is None:
+                    cached = check_mesh_full_opaque_box(mesh_rec, item.size_neg, item.size_pos)
+                    opaque_mesh_cache[cache_key] = cached
+                item.is_full_opaque_box = cached
+            else:
+                item.is_full_opaque_box = (
+                    item.category == "Core_Structural"
+                    and bool(item.flags.get("structural_component"))
+                    and not any(tok in name_low for tok in OPAQUE_FALLBACK_EXCLUDED_SUBSTRINGS)
+                )
 
         base_count = sum(1 for item in items.values() if not item.is_dup)
         dup_count = sum(1 for item in items.values() if item.is_dup)

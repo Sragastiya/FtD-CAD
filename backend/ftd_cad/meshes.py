@@ -8,7 +8,7 @@ import stat
 import threading
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from .catalog import MeshRecord
 
@@ -326,6 +326,40 @@ def parse_obj_text(
                 i2 = add_flat_vertex(p2, fn)
                 indices.extend((i0, i1, i2))
 
+    is_closed_manifold = False
+    if len(indices) >= 12:
+        half_edges: dict[tuple[tuple[int, int, int], tuple[int, int, int]], int] = {}
+        signed_vol_6 = 0.0
+        dup_edge = False
+        for t in range(0, len(indices), 3):
+            o0 = indices[t] * 3
+            o1 = indices[t + 1] * 3
+            o2 = indices[t + 2] * 3
+            x0, y0, z0 = positions[o0], positions[o0 + 1], positions[o0 + 2]
+            x1, y1, z1 = positions[o1], positions[o1 + 1], positions[o1 + 2]
+            x2, y2, z2 = positions[o2], positions[o2 + 1], positions[o2 + 2]
+            signed_vol_6 += (
+                x0 * (y1 * z2 - z1 * y2)
+                + y0 * (z1 * x2 - x1 * z2)
+                + z0 * (x1 * y2 - y1 * x2)
+            )
+            q0 = (round(x0 * 10000), round(y0 * 10000), round(z0 * 10000))
+            q1 = (round(x1 * 10000), round(y1 * 10000), round(z1 * 10000))
+            q2 = (round(x2 * 10000), round(y2 * 10000), round(z2 * 10000))
+            if q0 == q1 or q1 == q2 or q2 == q0:
+                continue
+            for edge in ((q0, q1), (q1, q2), (q2, q0)):
+                if edge in half_edges:
+                    dup_edge = True
+                    break
+                half_edges[edge] = 1
+            if dup_edge:
+                break
+        if not dup_edge and half_edges and signed_vol_6 > 1e-5:
+            is_closed_manifold = all(
+                half_edges.get((b, a)) == 1 for (a, b) in half_edges
+            )
+
     return {
         "mesh_guid": mesh_guid,
         "name": name,
@@ -334,7 +368,157 @@ def parse_obj_text(
         "indices": indices,
         "vertex_count": len(positions) // 3,
         "triangle_count": len(indices) // 3,
+        "is_closed_manifold": is_closed_manifold,
     }
+
+
+def check_mesh_full_opaque_box(
+    mesh: MeshRecord,
+    size_neg: Sequence[int],
+    size_pos: Sequence[int],
+) -> bool:
+    """Return True iff the mesh covers >= 98% of all 6 outer faces of its Three.js local AABB.
+
+    Accounts for the Three.js X-reflection (`x_three = -x_ftd`):
+      x in [-size_pos[0] - 0.5, size_neg[0] + 0.5]
+      y in [-size_neg[1] - 0.5, size_pos[1] + 0.5]
+      z in [-size_neg[2] - 0.5, size_pos[2] + 0.5]
+    """
+    try:
+        geometry = load_mesh_geometry(mesh)
+    except (FileNotFoundError, OSError, MeshTooLargeError, ValueError):
+        return False
+
+    positions = geometry.get("positions")
+    indices = geometry.get("indices")
+    if not positions or not indices or len(indices) < 12:
+        return False
+
+    x_min = -float(size_pos[0]) - 0.5
+    x_max = float(size_neg[0]) + 0.5
+    y_min = -float(size_neg[1]) - 0.5
+    y_max = float(size_pos[1]) + 0.5
+    z_min = -float(size_neg[2]) - 0.5
+    z_max = float(size_pos[2]) + 0.5
+
+    if not (
+        math.isfinite(x_min)
+        and math.isfinite(x_max)
+        and math.isfinite(y_min)
+        and math.isfinite(y_max)
+        and math.isfinite(z_min)
+        and math.isfinite(z_max)
+    ):
+        return False
+
+    dx = x_max - x_min
+    dy = y_max - y_min
+    dz = z_max - z_min
+    if dx <= 0.0 or dy <= 0.0 or dz <= 0.0:
+        return False
+
+    bound_tol = 0.05
+    b_xmin, b_xmax = x_min - bound_tol, x_max + bound_tol
+    b_ymin, b_ymax = y_min - bound_tol, y_max + bound_tol
+    b_zmin, b_zmax = z_min - bound_tol, z_max + bound_tol
+    for vi in range(0, len(positions), 3):
+        vx = positions[vi]
+        vy = positions[vi + 1]
+        vz = positions[vi + 2]
+        if (
+            vx < b_xmin
+            or vx > b_xmax
+            or vy < b_ymin
+            or vy > b_ymax
+            or vz < b_zmin
+            or vz > b_zmax
+        ):
+            return False
+
+    plane_tol = 0.03
+    area_neg_x = 0.0
+    area_pos_x = 0.0
+    area_neg_y = 0.0
+    area_pos_y = 0.0
+    area_neg_z = 0.0
+    area_pos_z = 0.0
+
+    for t in range(0, len(indices), 3):
+        o0 = indices[t] * 3
+        o1 = indices[t + 1] * 3
+        o2 = indices[t + 2] * 3
+        x0, y0, z0 = positions[o0], positions[o0 + 1], positions[o0 + 2]
+        x1, y1, z1 = positions[o1], positions[o1 + 1], positions[o1 + 2]
+        x2, y2, z2 = positions[o2], positions[o2 + 1], positions[o2 + 2]
+
+        e1x, e1y, e1z = x1 - x0, y1 - y0, z1 - z0
+        e2x, e2y, e2z = x2 - x0, y2 - y0, z2 - z0
+        cx = e1y * e2z - e1z * e2y
+        cy = e1z * e2x - e1x * e2z
+        cz = e1x * e2y - e1y * e2x
+        double_area = math.sqrt(cx * cx + cy * cy + cz * cz)
+        if double_area <= 1e-9:
+            continue
+        area = 0.5 * double_area
+        inv_da = 1.0 / double_area
+        nx = cx * inv_da
+        ny = cy * inv_da
+        nz = cz * inv_da
+
+        if (
+            abs(x0 - x_min) <= plane_tol
+            and abs(x1 - x_min) <= plane_tol
+            and abs(x2 - x_min) <= plane_tol
+            and nx < -0.9
+        ):
+            area_neg_x += area
+        elif (
+            abs(x0 - x_max) <= plane_tol
+            and abs(x1 - x_max) <= plane_tol
+            and abs(x2 - x_max) <= plane_tol
+            and nx > 0.9
+        ):
+            area_pos_x += area
+        elif (
+            abs(y0 - y_min) <= plane_tol
+            and abs(y1 - y_min) <= plane_tol
+            and abs(y2 - y_min) <= plane_tol
+            and ny < -0.9
+        ):
+            area_neg_y += area
+        elif (
+            abs(y0 - y_max) <= plane_tol
+            and abs(y1 - y_max) <= plane_tol
+            and abs(y2 - y_max) <= plane_tol
+            and ny > 0.9
+        ):
+            area_pos_y += area
+        elif (
+            abs(z0 - z_min) <= plane_tol
+            and abs(z1 - z_min) <= plane_tol
+            and abs(z2 - z_min) <= plane_tol
+            and nz < -0.9
+        ):
+            area_neg_z += area
+        elif (
+            abs(z0 - z_max) <= plane_tol
+            and abs(z1 - z_max) <= plane_tol
+            and abs(z2 - z_max) <= plane_tol
+            and nz > 0.9
+        ):
+            area_pos_z += area
+
+    min_area_x = 0.98 * (dy * dz)
+    min_area_y = 0.98 * (dx * dz)
+    min_area_z = 0.98 * (dx * dy)
+    return (
+        area_neg_x >= min_area_x
+        and area_pos_x >= min_area_x
+        and area_neg_y >= min_area_y
+        and area_pos_y >= min_area_y
+        and area_neg_z >= min_area_z
+        and area_pos_z >= min_area_z
+    )
 
 
 def load_mesh_geometry(mesh: MeshRecord) -> dict[str, Any]:

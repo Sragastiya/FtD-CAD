@@ -288,13 +288,15 @@ def blr_quaternion(blr: int) -> Quat:
 
 
 def _finite_vec3(values: tuple[float, float, float], default: Vec3) -> Vec3:
-    if all(math.isfinite(v) for v in values):
+    x, y, z = values
+    if math.isfinite(x) and math.isfinite(y) and math.isfinite(z):
         return values
     return default
 
 
 def _finite_quat(values: tuple[float, float, float, float], default: Quat) -> Quat:
-    if all(math.isfinite(v) for v in values):
+    x, y, z, w = values
+    if math.isfinite(x) and math.isfinite(y) and math.isfinite(z) and math.isfinite(w):
         return quat_normalize(values)
     return default
 
