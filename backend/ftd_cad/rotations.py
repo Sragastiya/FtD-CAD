@@ -201,6 +201,76 @@ def combine_transform(
 
 
 BLR_QUATERNIONS: tuple[Quat, ...] = tuple(quat_from_matrix(m) for m in BLR_MATRICES)
+_BLR_MAT_TO_INDEX: dict[Mat3, int] = {m: idx for idx, m in enumerate(BLR_MATRICES)}
+
+
+def _mat_mul_int(a: Mat3, b: Mat3) -> Mat3:
+    return (
+        (
+            a[0][0] * b[0][0] + a[0][1] * b[1][0] + a[0][2] * b[2][0],
+            a[0][0] * b[0][1] + a[0][1] * b[1][1] + a[0][2] * b[2][1],
+            a[0][0] * b[0][2] + a[0][1] * b[1][2] + a[0][2] * b[2][2],
+        ),
+        (
+            a[1][0] * b[0][0] + a[1][1] * b[1][0] + a[1][2] * b[2][0],
+            a[1][0] * b[0][1] + a[1][1] * b[1][1] + a[1][2] * b[2][1],
+            a[1][0] * b[0][2] + a[1][1] * b[1][2] + a[1][2] * b[2][2],
+        ),
+        (
+            a[2][0] * b[0][0] + a[2][1] * b[1][0] + a[2][2] * b[2][0],
+            a[2][0] * b[0][1] + a[2][1] * b[1][1] + a[2][2] * b[2][1],
+            a[2][0] * b[0][2] + a[2][1] * b[1][2] + a[2][2] * b[2][2],
+        ),
+    )
+
+
+_REFLECTION_MATS: dict[str, Mat3] = {
+    "x": ((-1, 0, 0), (0, 1, 0), (0, 0, 1)),
+    "y": ((1, 0, 0), (0, -1, 0), (0, 0, 1)),
+    "z": ((1, 0, 0), (0, 1, 0), (0, 0, -1)),
+}
+
+_ROT90_MATS: dict[str, Mat3] = {
+    # +90 deg around +X (Y -> Z, Z -> -Y in left-handed Unity space)
+    "x": ((1, 0, 0), (0, 0, -1), (0, 1, 0)),
+    # +90 deg around +Y (Z -> X, X -> -Z; matches BLR 0 -> 1 -> 2 -> 3)
+    "y": ((0, 0, 1), (0, 1, 0), (-1, 0, 0)),
+    # +90 deg around +Z (X -> Y, Y -> -X)
+    "z": ((0, -1, 0), (1, 0, 0), (0, 0, 1)),
+}
+
+_MIRROR_TABLES: dict[tuple[str, str], tuple[int, ...]] = {
+    (w_ax, l_ax): tuple(
+        _BLR_MAT_TO_INDEX[_mat_mul_int(_REFLECTION_MATS[w_ax], _mat_mul_int(m, _REFLECTION_MATS[l_ax]))]
+        for m in BLR_MATRICES
+    )
+    for w_ax in ("x", "y", "z")
+    for l_ax in ("x", "y", "z")
+}
+
+
+def mirror_blr(blr: int, world_axis: str, local_mirror_axis: str = "x") -> int:
+    """Return the exact BLR index (`0..23`) of `M_world @ R(blr) @ M_local`."""
+    idx = blr if 0 <= blr < 24 else 0
+    w_ax = world_axis.lower() if isinstance(world_axis, str) else "x"
+    l_ax = local_mirror_axis.lower() if isinstance(local_mirror_axis, str) else "x"
+    table = _MIRROR_TABLES.get((w_ax, l_ax))
+    if table is None:
+        raise ValueError(f"Invalid mirror axes: world={world_axis!r}, local={local_mirror_axis!r}")
+    return table[idx]
+
+
+def rotate_blr_90(blr: int, axis: str, steps: int = 1) -> int:
+    """Rotate BLR index (`0..23`) by `steps * 90` degrees around world `axis` (`x`, `y`, `z`)."""
+    ax = axis.lower() if isinstance(axis, str) else "y"
+    step_mat = _ROT90_MATS.get(ax)
+    if step_mat is None:
+        raise ValueError(f"Invalid rotation axis: {axis!r}")
+    cur = blr_matrix(blr)
+    count = int(steps) % 4
+    for _ in range(count):
+        cur = _mat_mul_int(step_mat, cur)
+    return _BLR_MAT_TO_INDEX[cur]
 
 
 def blr_matrix(blr: int) -> Mat3:

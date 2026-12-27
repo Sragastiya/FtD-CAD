@@ -142,7 +142,7 @@ select:focus, .search-input:focus { border-color: var(--accent); }
 .diff-compare-grid > div { min-width: 0; padding: 8px; border: 1px solid var(--border); border-radius: 5px; background: #111821; overflow-wrap: anywhere; }
 .diff-legend { right: auto; left: 14px; }
 
-@media (max-width: 1520px) {
+@media (max-width: 1680px) {
   .topbar { flex-wrap: wrap; gap: 8px 14px; padding-top: 8px; padding-bottom: 8px; }
   .topbar-actions { flex-wrap: wrap; }
 }
@@ -219,3 +219,22 @@ select:focus, .search-input:focus { border-color: var(--accent); }
   .status-bar { min-width: 0; gap: 6px; }
   #status-text, #status-metrics { max-width: 50%; }
 }
+
+/* Tier 4 structural CAD editor */
+.edit-panel { min-width: 0; }
+.edit-panel .sidebar-section { padding: 12px; }
+.edit-actions-row, .edit-rot-row, .edit-mirror-row { display: flex; align-items: center; gap: 6px; margin-top: 9px; min-width: 0; }
+.edit-actions-row { flex-wrap: wrap; }
+.edit-actions-row .button { flex: 1 1 105px; min-width: 0; }
+.edit-rot-row { flex-wrap: wrap; }
+.edit-rot-row #edit-rotation-label { flex: 1 1 100%; color: #b8c8d9; font-size: 11px; }
+.edit-mirror-row > * { flex: 1 1 0; min-width: 0; }
+.edit-mirror-row input { height: 28px; padding: 0 8px; border: 1px solid var(--border); border-radius: 5px; color: var(--text); background: var(--panel-2); font: inherit; }
+.edit-check { display: flex; margin-top: 9px; white-space: normal; }
+.edit-status-pill { padding: 2px 8px; border: 1px solid #24617b; border-radius: 999px; color: #7dd8f5; background: #102635; font-size: 10px; white-space: nowrap; }
+.edit-block-list { display: flex; flex-direction: column; gap: 5px; max-height: 220px; margin-top: 8px; overflow-y: auto; scrollbar-width: thin; }
+.edit-palette-item { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; padding: 7px 8px; border: 1px solid var(--border); border-radius: 5px; color: var(--text); background: #111821; text-align: left; overflow-wrap: anywhere; cursor: pointer; }
+.edit-palette-item:hover { border-color: #405671; background: #172230; }
+.edit-palette-item.active { border-color: #38bdf8; background: #102635; }
+.edit-wide-button { width: 100%; margin-top: 8px; }
+@media (max-width: 600px) { .mode-tabs { display: flex; flex-wrap: wrap; } .mode-tab { flex: 1 1 auto; } }

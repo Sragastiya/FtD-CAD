@@ -2428,4 +2428,435 @@ export class UIController {
     node.appendChild(el("span", { className: "status-divider", text: "/" }));
     node.appendChild(document.createTextNode(modeText));
   }
+
+  populateEditSourceSelector(files, uploadedBlueprints, preferredKey = "") {
+    const selectEl = this.dom.editSourceSelect;
+    if (!selectEl) return "";
+
+    const options = [];
+    const seen = new Set();
+
+    for (const entry of Array.isArray(uploadedBlueprints)
+      ? uploadedBlueprints
+      : []) {
+      if (!entry?.blueprint_id) continue;
+      const value = `id:${entry.blueprint_id}`;
+      if (seen.has(value)) continue;
+      seen.add(value);
+      options.push({
+        value,
+        label: `[Uploaded] ${entry.name || entry.blueprint_id}`,
+      });
+    }
+
+    for (const file of Array.isArray(files) ? files : []) {
+      if (!file?.path) continue;
+      const value = `path:${file.path}`;
+      if (seen.has(value)) continue;
+      seen.add(value);
+      const folderSuffix = file.folder ? ` (${file.folder})` : "";
+      options.push({
+        value,
+        label: `${file.name || "Unnamed"}${folderSuffix}`,
+      });
+    }
+
+    const validValues = new Set(options.map((o) => o.value));
+    const resolvedKey = validValues.has(preferredKey)
+      ? preferredKey
+      : options[0]?.value || "";
+
+    clear(selectEl);
+    if (options.length === 0) {
+      selectEl.appendChild(
+        el("option", {
+          value: "",
+          disabled: true,
+          selected: true,
+          text: "No blueprints available",
+        })
+      );
+      return "";
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const opt of options) {
+      frag.appendChild(
+        el("option", {
+          value: opt.value,
+          selected: opt.value === resolvedKey,
+          text: opt.label,
+        })
+      );
+    }
+    selectEl.appendChild(frag);
+    selectEl.value = resolvedKey;
+    return selectEl.value;
+  }
+
+  populateEditConstructSelector(constructs, activeConstructIndex = 0) {
+    const selectEl = this.dom.editConstructSelect;
+    if (!selectEl) return 0;
+
+    const list = Array.isArray(constructs) ? constructs : [];
+    clear(selectEl);
+
+    if (list.length === 0) {
+      selectEl.appendChild(
+        el("option", {
+          value: "0",
+          selected: true,
+          text: "Main Hull (0)",
+        })
+      );
+      selectEl.value = "0";
+      return 0;
+    }
+
+    const byIndex = new Map();
+    for (const c of list) {
+      byIndex.set(c.index, c);
+    }
+
+    const depthOf = (c) => {
+      let depth = 0;
+      let curr = c;
+      const seen = new Set();
+      while (
+        curr &&
+        curr.parent_index !== null &&
+        curr.parent_index !== undefined &&
+        !seen.has(curr.index)
+      ) {
+        seen.add(curr.index);
+        curr = byIndex.get(curr.parent_index);
+        depth += 1;
+      }
+      return depth;
+    };
+
+    const targetIdx = byIndex.has(activeConstructIndex)
+      ? activeConstructIndex
+      : list[0].index;
+
+    const frag = document.createDocumentFragment();
+    for (const c of list) {
+      const depth = depthOf(c);
+      const prefix = depth > 0 ? `${"· ".repeat(Math.min(depth, 4))}↳ ` : "";
+      const label = `${prefix}${c.name || `Construct #${c.index}`} (${fmtInt(c.block_count ?? 0)})`;
+      frag.appendChild(
+        el("option", {
+          value: String(c.index),
+          selected: c.index === targetIdx,
+          text: label,
+        })
+      );
+    }
+    selectEl.appendChild(frag);
+    selectEl.value = String(targetIdx);
+    return targetIdx;
+  }
+
+  populateEditColorSelector(palette, selectedColorIndex = 0) {
+    const selectEl = this.dom.editColorSelect;
+    if (!selectEl) return 0;
+
+    const entries =
+      Array.isArray(palette) && palette.length > 0 ? palette : null;
+    const count = entries ? Math.max(entries.length, 32) : 32;
+    const clampedIdx = Math.max(
+      0,
+      Math.min(count - 1, Number.isInteger(selectedColorIndex) ? selectedColorIndex : 0)
+    );
+
+    const toHex = (rgb) => {
+      if (!Array.isArray(rgb) || rgb.length < 3) return null;
+      const r = Math.round(Math.max(0, Math.min(1, Number(rgb[0]) || 0)) * 255);
+      const g = Math.round(Math.max(0, Math.min(1, Number(rgb[1]) || 0)) * 255);
+      const b = Math.round(Math.max(0, Math.min(1, Number(rgb[2]) || 0)) * 255);
+      return `#${[r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("")}`;
+    };
+
+    clear(selectEl);
+    const frag = document.createDocumentFragment();
+    let activeHex = null;
+    for (let i = 0; i < count; i += 1) {
+      const rgba = entries && i < entries.length ? entries[i] : null;
+      const hex = toHex(rgba);
+      const alpha = rgba && rgba.length >= 4 ? Number(rgba[3]) : 1;
+      if (i === clampedIdx && hex) {
+        activeHex = hex;
+      }
+      const suffix =
+        hex && alpha > 0.01 ? ` (${hex.toUpperCase()})` : " (Default)";
+      frag.appendChild(
+        el("option", {
+          value: String(i),
+          selected: i === clampedIdx,
+          text: `Color #${i}${suffix}`,
+        })
+      );
+    }
+    selectEl.appendChild(frag);
+    selectEl.value = String(clampedIdx);
+    if (activeHex) {
+      selectEl.style.borderLeft = `6px solid ${activeHex}`;
+    } else {
+      selectEl.style.borderLeft = "";
+    }
+    return clampedIdx;
+  }
+
+  populateEditPaletteCategories(categories) {
+    const selectEl = this.dom.editBlockCategory;
+    if (!selectEl) return "";
+
+    const prev = selectEl.value || "";
+    const list = Array.isArray(categories) ? categories : [];
+    const valid = new Set(list.map((c) => c?.name).filter(Boolean));
+    const resolved = valid.has(prev) ? prev : "";
+
+    clear(selectEl);
+    const frag = document.createDocumentFragment();
+    frag.appendChild(
+      el("option", {
+        value: "",
+        selected: resolved === "",
+        text: "All Categories",
+      })
+    );
+    for (const cat of list) {
+      if (!cat?.name) continue;
+      frag.appendChild(
+        el("option", {
+          value: cat.name,
+          selected: cat.name === resolved,
+          text: cat.label || cat.name,
+        })
+      );
+    }
+    selectEl.appendChild(frag);
+    selectEl.value = resolved;
+    return selectEl.value;
+  }
+
+  populateEditRefitMaterials(materials) {
+    const fromEl = this.dom.editRefitFrom;
+    const toEl = this.dom.editRefitTo;
+    const list = Array.isArray(materials) ? materials.filter(Boolean) : [];
+    if (!fromEl && !toEl) return { from: "", to: "" };
+
+    const valid = new Set(list);
+    const defaultFrom = list.includes("Wood") ? "Wood" : list[0] || "";
+    const defaultTo = list.includes("Metal")
+      ? "Metal"
+      : list.find((m) => m !== defaultFrom) || defaultFrom;
+
+    const prevFrom = fromEl?.value || "";
+    const prevTo = toEl?.value || "";
+    const resolvedFrom = valid.has(prevFrom) ? prevFrom : defaultFrom;
+    const resolvedTo = valid.has(prevTo) ? prevTo : defaultTo;
+
+    const fill = (selectEl, selected) => {
+      if (!selectEl) return "";
+      clear(selectEl);
+      if (list.length === 0) {
+        selectEl.appendChild(
+          el("option", {
+            value: "",
+            disabled: true,
+            selected: true,
+            text: "No materials",
+          })
+        );
+        return "";
+      }
+      const frag = document.createDocumentFragment();
+      for (const mat of list) {
+        frag.appendChild(
+          el("option", {
+            value: mat,
+            selected: mat === selected,
+            text: mat,
+          })
+        );
+      }
+      selectEl.appendChild(frag);
+      selectEl.value = selected;
+      return selectEl.value;
+    };
+
+    return {
+      from: fill(fromEl, resolvedFrom),
+      to: fill(toEl, resolvedTo),
+    };
+  }
+
+  renderEditBlockPalette(items, { selectedGuid = null, onSelectItem = null } = {}) {
+    const container = this.dom.editBlockList;
+    if (!container) return;
+    clear(container);
+
+    const list = Array.isArray(items) ? items : [];
+    if (list.length === 0) {
+      container.appendChild(
+        el("div", {
+          style: { color: "var(--muted)", fontSize: "12px", padding: "6px 4px" },
+          text: "No blocks match your search.",
+        })
+      );
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const item of list) {
+      if (!item?.guid) continue;
+      const isSelected = Boolean(selectedGuid && item.guid === selectedGuid);
+      const ex = Array.isArray(item.extents) && item.extents.length >= 3
+        ? item.extents
+        : [1, 1, 1];
+      const sizeText = `${Math.round(ex[0])}×${Math.round(ex[1])}×${Math.round(ex[2])}m`;
+      const metaParts = [
+        item.material_group || item.category_label || item.category || "",
+        Number.isFinite(Number(item.armour_class)) && Number(item.armour_class) > 0
+          ? `AC ${fmtFloat(Number(item.armour_class), 0)}`
+          : null,
+        sizeText,
+        Number.isFinite(Number(item.cost))
+          ? `${fmtFloat(Number(item.cost), 0)} mat`
+          : null,
+      ].filter(Boolean);
+
+      const lod = Array.isArray(item.lod_color) && item.lod_color.length >= 3
+        ? item.lod_color
+        : [0.5, 0.56, 0.65];
+      const swatchColor = `rgb(${Math.round(Math.max(0, Math.min(1, lod[0])) * 255)}, ${Math.round(Math.max(0, Math.min(1, lod[1])) * 255)}, ${Math.round(Math.max(0, Math.min(1, lod[2])) * 255)})`;
+
+      const row = el(
+        "div",
+        {
+          role: "button",
+          tabIndex: 0,
+          className: isSelected ? "edit-palette-item active" : "edit-palette-item",
+          title: `${item.display_name || item.guid} (${item.guid})`,
+          onClick: () => {
+            if (typeof onSelectItem === "function") {
+              onSelectItem(item);
+            }
+          },
+          onKeydown: (event) => {
+            if (event.key === "Enter" || event.key === " ") {
+              event.preventDefault();
+              if (typeof onSelectItem === "function") {
+                onSelectItem(item);
+              }
+            }
+          },
+        },
+        el("span", {
+          className: "edit-palette-swatch",
+          style: {
+            width: "10px",
+            height: "10px",
+            borderRadius: "3px",
+            background: swatchColor,
+            border: "1px solid rgba(255,255,255,0.22)",
+            flex: "0 0 auto",
+          },
+        }),
+        el(
+          "div",
+          { style: { minWidth: "0", flex: "1" } },
+          el("div", {
+            className: "edit-palette-name",
+            style: {
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+              fontWeight: isSelected ? "650" : "500",
+              fontSize: "12px",
+            },
+            text: item.display_name || item.guid,
+          }),
+          el("div", {
+            className: "edit-palette-meta",
+            style: {
+              fontSize: "10px",
+              color: "var(--muted)",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+            },
+            text: metaParts.join(" · "),
+          })
+        )
+      );
+      frag.appendChild(row);
+    }
+    container.appendChild(frag);
+  }
+
+  updateEditWorkspaceChrome(
+    wsData,
+    {
+      rotationIndex = 0,
+      boxCornerA = null,
+      boxCornerB = null,
+      forceFilename = false,
+    } = {}
+  ) {
+    const pill = this.dom.editStatusPill;
+    if (pill) {
+      pill.className = "badge edit-status-pill";
+      if (!wsData) {
+        pill.textContent = "No workspace";
+      } else if (wsData.dirty) {
+        const edits = Number(wsData.undo_depth ?? wsData.revision ?? 1);
+        pill.textContent =
+          edits === 1 ? "1 edit" : `${fmtInt(edits)} edits`;
+        pill.classList.add("badge-warn");
+      } else {
+        pill.textContent = "Clean";
+        pill.classList.add("badge-ok");
+      }
+    }
+
+    if (this.dom.btnEditUndo) {
+      this.dom.btnEditUndo.disabled = !wsData?.can_undo;
+    }
+    if (this.dom.btnEditRedo) {
+      this.dom.btnEditRedo.disabled = !wsData?.can_redo;
+    }
+
+    const hasWs = Boolean(wsData);
+    if (this.dom.btnEditRefit) this.dom.btnEditRefit.disabled = !hasWs;
+    if (this.dom.btnEditPreviewDiff) {
+      this.dom.btnEditPreviewDiff.disabled = !hasWs;
+    }
+    if (this.dom.btnEditPreviewLint) {
+      this.dom.btnEditPreviewLint.disabled = !hasWs;
+    }
+    if (this.dom.btnEditDownload) this.dom.btnEditDownload.disabled = !hasWs;
+    if (this.dom.btnEditSaveCopy) this.dom.btnEditSaveCopy.disabled = !hasWs;
+
+    if (this.dom.editRotationLabel) {
+      const boxSuffix = boxCornerA
+        ? boxCornerB
+          ? ` · Box ${fmtIntVec3(boxCornerA)}..${fmtIntVec3(boxCornerB)}`
+          : ` · Corner A ${fmtIntVec3(boxCornerA)}`
+        : "";
+      this.dom.editRotationLabel.textContent = `BLR ${rotationIndex}${boxSuffix}`;
+      this.dom.editRotationLabel.title = `Active rotation index BLR ${rotationIndex}${boxSuffix}`;
+    }
+
+    if (this.dom.editExportFilename && wsData) {
+      if (forceFilename || !this.dom.editExportFilename.value.trim()) {
+        const rawName = String(wsData.name || "blueprint").trim();
+        const safeBase =
+          rawName.replace(/[\\/:*?"<>|]+/g, "_").replace(/\.blueprint$/i, "") ||
+          "blueprint";
+        this.dom.editExportFilename.value = `${safeBase}_edited.blueprint`;
+      }
+    }
+  }
 }

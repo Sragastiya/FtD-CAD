@@ -2,7 +2,7 @@
 
 FtD CAD is a local blueprint inspector and viewer for *From The Depths*. Tier 1 indexes your local game installation into a fast block catalog, parses `.blueprint` files (including recursive sub-constructs like turrets), renders colored multi-voxel 3D blocks and 2D X/Y/Z cross-section slices, and lets you click any block to inspect its ID, GUID, stats, flags, and attachment faces.
 
-Tier 1.5 adds Mesh View for real FtD `.obj` slopes, wedges, and transitions, with box fallback for unavailable meshes; Voxel Box View remains available. The Armor Class color mode displays an armor heatmap. Tier 2 adds blueprint diffing and visual comparison. Tier 3 adds voxel connectivity analysis and vulnerability linting. Tier 4 remains the roadmap tier for structural CAD editing and safe blueprint export.
+Tier 1.5 adds Mesh View for real FtD `.obj` slopes, wedges, and transitions, with box fallback for unavailable meshes; Voxel Box View remains available. The Armor Class color mode displays an armor heatmap. Tier 2 adds blueprint diffing and visual comparison. Tier 3 adds voxel connectivity analysis and vulnerability linting. Tier 4 adds structural CAD editing and safe blueprint export, while preserving untouched blueprint data and protecting existing saves.
 
 ## Prerequisites
 
@@ -68,6 +68,13 @@ Open [http://127.0.0.1:8000](http://127.0.0.1:8000) in your browser.
 - Select **Frame in 3D** or **Auto-Slice (2D)** as the finding click behavior. The inspector also offers **Focus 3D** and **Slice to layer** actions.
 - REST endpoints: `POST /api/lint` runs an audit by `path` or `blueprint_id`; `GET /api/lint/{lint_id}/block/{instance_index}` returns block details, findings, and its armor profile.
 
+### Tier 4: Structural CAD Editor & Safe Export
+
+- Open a working copy of a library or uploaded blueprint, or start a blank craft. Edit the Main Hull and Sub-Constructs independently with placement, deletion, box fill, painting, and rotation controls in the 3D viewport and 2D slices.
+- Blueprint serialization preserves opaque `BlockData` payloads through block-index changes. Palette search, X/Y/Z symmetry, bulk material refit, and undo/redo support structural edits; material refit matches the same structural shape across materials.
+- Preview edits with a live Diff against the original and run the vulnerability Linter before export. Download a `.blueprint` in the browser or save a copy in a configured blueprint directory. Save Copy rejects unsafe paths and never overwrites an existing file.
+- REST endpoints: `GET /api/catalog/palette` searches the block palette. `POST /api/editor/open`, `POST /api/editor/{id}/ops`, `/undo`, `/redo`, `/diff`, and `/lint` manage a workspace; `GET /api/editor/{id}/export` downloads it; `POST /api/editor/{id}/save-copy` creates a safe copy.
+
 ### Optional environment variables
 
 - `FTD_GAME_DIR`: Override the *From The Depths* install directory.
@@ -96,4 +103,4 @@ Press `Ctrl+C` in the terminal running the server.
 .venv/bin/pytest -v backend/tests
 ```
 
-The suite includes synthetic Tier 3 linter and API security coverage in `backend/tests/test_tier3_linter.py`, alongside earlier tier contracts and real game-data verification.
+The suite includes synthetic Tier 3 linter and API security coverage in `backend/tests/test_tier3_linter.py`, Tier 4 editor, serialization, and safe-export coverage in `backend/tests/test_tier4_editor.py`, alongside earlier tier contracts and real game-data verification.

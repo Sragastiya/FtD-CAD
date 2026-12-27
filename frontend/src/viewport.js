@@ -34,6 +34,207 @@ function ftdToThreeQuaternion(qx, qy, qz, qw, target = new THREE.Quaternion()) {
   return target.set(qx, -qy, -qz, qw).normalize();
 }
 
+function fromBasis(right, up, forward) {
+  return [
+    [right[0], up[0], forward[0]],
+    [right[1], up[1], forward[1]],
+    [right[2], up[2], forward[2]],
+  ];
+}
+
+// Exact FtD BLR 0..23 mapping (matching backend/ftd_cad/rotations.py)
+const BLR_MATRICES = [
+  // 0..3: Up = +Y
+  fromBasis([1, 0, 0], [0, 1, 0], [0, 0, 1]),
+  fromBasis([0, 0, -1], [0, 1, 0], [1, 0, 0]),
+  fromBasis([-1, 0, 0], [0, 1, 0], [0, 0, -1]),
+  fromBasis([0, 0, 1], [0, 1, 0], [-1, 0, 0]),
+  // 4..7: Forward = -Y
+  fromBasis([1, 0, 0], [0, 0, 1], [0, -1, 0]),
+  fromBasis([0, 0, -1], [1, 0, 0], [0, -1, 0]),
+  fromBasis([-1, 0, 0], [0, 0, -1], [0, -1, 0]),
+  fromBasis([0, 0, 1], [-1, 0, 0], [0, -1, 0]),
+  // 8..11: Forward = +Y
+  fromBasis([-1, 0, 0], [0, 0, 1], [0, 1, 0]),
+  fromBasis([0, 0, 1], [1, 0, 0], [0, 1, 0]),
+  fromBasis([1, 0, 0], [0, 0, -1], [0, 1, 0]),
+  fromBasis([0, 0, -1], [-1, 0, 0], [0, 1, 0]),
+  // 12..15: Up = -Y
+  fromBasis([-1, 0, 0], [0, -1, 0], [0, 0, 1]),
+  fromBasis([0, 0, 1], [0, -1, 0], [1, 0, 0]),
+  fromBasis([1, 0, 0], [0, -1, 0], [0, 0, -1]),
+  fromBasis([0, 0, -1], [0, -1, 0], [-1, 0, 0]),
+  // 16..19: Up in {+X, -X}, Forward in {+Z, -Z}
+  fromBasis([0, -1, 0], [1, 0, 0], [0, 0, 1]),
+  fromBasis([0, 1, 0], [1, 0, 0], [0, 0, -1]),
+  fromBasis([0, 1, 0], [-1, 0, 0], [0, 0, 1]),
+  fromBasis([0, -1, 0], [-1, 0, 0], [0, 0, -1]),
+  // 20..23: Up in {+Z, -Z}, Forward in {+X, -X}
+  fromBasis([0, 1, 0], [0, 0, 1], [1, 0, 0]),
+  fromBasis([0, -1, 0], [0, 0, 1], [-1, 0, 0]),
+  fromBasis([0, -1, 0], [0, 0, -1], [1, 0, 0]),
+  fromBasis([0, 1, 0], [0, 0, -1], [-1, 0, 0]),
+];
+
+function matMulInt(a, b) {
+  return [
+    [
+      a[0][0] * b[0][0] + a[0][1] * b[1][0] + a[0][2] * b[2][0],
+      a[0][0] * b[0][1] + a[0][1] * b[1][1] + a[0][2] * b[2][1],
+      a[0][0] * b[0][2] + a[0][1] * b[1][2] + a[0][2] * b[2][2],
+    ],
+    [
+      a[1][0] * b[0][0] + a[1][1] * b[1][0] + a[1][2] * b[2][0],
+      a[1][0] * b[0][1] + a[1][1] * b[1][1] + a[1][2] * b[2][1],
+      a[1][0] * b[0][2] + a[1][1] * b[1][2] + a[1][2] * b[2][2],
+    ],
+    [
+      a[2][0] * b[0][0] + a[2][1] * b[1][0] + a[2][2] * b[2][0],
+      a[2][0] * b[0][1] + a[2][1] * b[1][1] + a[2][2] * b[2][1],
+      a[2][0] * b[0][2] + a[2][1] * b[1][2] + a[2][2] * b[2][2],
+    ],
+  ];
+}
+
+function matApply(m, v) {
+  return [
+    m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+    m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+    m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+  ];
+}
+
+function matKey(m) {
+  return `${m[0][0]},${m[0][1]},${m[0][2]}|${m[1][0]},${m[1][1]},${m[1][2]}|${m[2][0]},${m[2][1]},${m[2][2]}`;
+}
+
+function quatNormalizeFtd(q) {
+  const x = Number(q?.[0]) || 0;
+  const y = Number(q?.[1]) || 0;
+  const z = Number(q?.[2]) || 0;
+  const w = Number.isFinite(Number(q?.[3])) ? Number(q[3]) : 1;
+  const norm = Math.hypot(x, y, z, w);
+  if (norm <= 1e-12) return [0, 0, 0, 1];
+  const inv = 1 / norm;
+  return [x * inv, y * inv, z * inv, w * inv];
+}
+
+function quatConjugateFtd(q) {
+  return [-q[0], -q[1], -q[2], q[3]];
+}
+
+function quatMulFtd(a, b) {
+  const [ax, ay, az, aw] = a;
+  const [bx, by, bz, bw] = b;
+  return quatNormalizeFtd([
+    aw * bx + ax * bw + ay * bz - az * by,
+    aw * by - ax * bz + ay * bw + az * bx,
+    aw * bz + ax * by - ay * bx + az * bw,
+    aw * bw - ax * bx - ay * by - az * bz,
+  ]);
+}
+
+function quatRotateFtd(q, v) {
+  const [qx, qy, qz, qw] = q;
+  const [vx, vy, vz] = v;
+  const tx = 2 * (qy * vz - qz * vy);
+  const ty = 2 * (qz * vx - qx * vz);
+  const tz = 2 * (qx * vy - qy * vx);
+  return [
+    vx + qw * tx + (qy * tz - qz * ty),
+    vy + qw * ty + (qz * tx - qx * tz),
+    vz + qw * tz + (qx * ty - qy * tx),
+  ];
+}
+
+function quatFromMatrixFtd(m) {
+  const m00 = m[0][0], m01 = m[0][1], m02 = m[0][2];
+  const m10 = m[1][0], m11 = m[1][1], m12 = m[1][2];
+  const m20 = m[2][0], m21 = m[2][1], m22 = m[2][2];
+  const trace = m00 + m11 + m22;
+  let x, y, z, w;
+  if (trace > 0) {
+    const s = Math.sqrt(trace + 1) * 2;
+    w = 0.25 * s;
+    x = (m21 - m12) / s;
+    y = (m02 - m20) / s;
+    z = (m10 - m01) / s;
+  } else if (m00 > m11 && m00 > m22) {
+    const s = Math.sqrt(1 + m00 - m11 - m22) * 2;
+    w = (m21 - m12) / s;
+    x = 0.25 * s;
+    y = (m01 + m10) / s;
+    z = (m02 + m20) / s;
+  } else if (m11 > m22) {
+    const s = Math.sqrt(1 + m11 - m00 - m22) * 2;
+    w = (m02 - m20) / s;
+    x = (m01 + m10) / s;
+    y = 0.25 * s;
+    z = (m12 + m21) / s;
+  } else {
+    const s = Math.sqrt(1 + m22 - m00 - m11) * 2;
+    w = (m10 - m01) / s;
+    x = (m02 + m20) / s;
+    y = (m12 + m21) / s;
+    z = 0.25 * s;
+  }
+  return quatNormalizeFtd([x, y, z, w]);
+}
+
+const BLR_QUATERNIONS = BLR_MATRICES.map((m) => quatFromMatrixFtd(m));
+const BLR_KEY_TO_INDEX = new Map(BLR_MATRICES.map((m, idx) => [matKey(m), idx]));
+
+const ROT90_MATS = {
+  x: [[1, 0, 0], [0, 0, -1], [0, 1, 0]],
+  y: [[0, 0, 1], [0, 1, 0], [-1, 0, 0]],
+  z: [[0, -1, 0], [1, 0, 0], [0, 0, 1]],
+};
+
+const REFLECTION_MATS = {
+  x: [[-1, 0, 0], [0, 1, 0], [0, 0, 1]],
+  y: [[1, 0, 0], [0, -1, 0], [0, 0, 1]],
+  z: [[1, 0, 0], [0, 1, 0], [0, 0, -1]],
+};
+
+export function rotateBlr90(blr, axis = "y", steps = 1) {
+  const idx = Number.isInteger(blr) && blr >= 0 && blr < 24 ? blr : 0;
+  const ax = typeof axis === "string" ? axis.toLowerCase() : "y";
+  const stepMat = ROT90_MATS[ax] || ROT90_MATS.y;
+  let cur = BLR_MATRICES[idx];
+  const count = ((Math.trunc(Number(steps) || 0) % 4) + 4) % 4;
+  for (let i = 0; i < count; i += 1) {
+    cur = matMulInt(stepMat, cur);
+  }
+  return BLR_KEY_TO_INDEX.get(matKey(cur)) ?? 0;
+}
+
+export function mirrorBlr(blr, worldAxis = "x", localMirrorAxis = "x") {
+  const idx = Number.isInteger(blr) && blr >= 0 && blr < 24 ? blr : 0;
+  const wMat = REFLECTION_MATS[String(worldAxis || "x").toLowerCase()] || REFLECTION_MATS.x;
+  const lMat = REFLECTION_MATS[String(localMirrorAxis || "x").toLowerCase()] || REFLECTION_MATS.x;
+  const res = matMulInt(wMat, matMulInt(BLR_MATRICES[idx], lMat));
+  return BLR_KEY_TO_INDEX.get(matKey(res)) ?? 0;
+}
+
+const IDENTITY_CONSTRUCT_TRANSFORM = {
+  worldPos: [0, 0, 0],
+  worldQuat: [0, 0, 0, 1],
+  invWorldQuat: [0, 0, 0, 1],
+};
+
+function snapToCardinalAxis(dir) {
+  const ax = Math.abs(dir[0]);
+  const ay = Math.abs(dir[1]);
+  const az = Math.abs(dir[2]);
+  if (ax >= ay && ax >= az) {
+    return [dir[0] >= 0 ? 1 : -1, 0, 0];
+  }
+  if (ay >= ax && ay >= az) {
+    return [0, dir[1] >= 0 ? 1 : -1, 0];
+  }
+  return [0, 0, dir[2] >= 0 ? 1 : -1];
+}
+
 function disposeObject3D(obj) {
   if (!obj) return;
   const disposedGeos = new Set();
@@ -98,6 +299,10 @@ export class Viewport {
     this.onSelectBlock =
       typeof callbacks.onSelectBlock === "function"
         ? callbacks.onSelectBlock
+        : () => {};
+    this.onEditClick =
+      typeof callbacks.onEditClick === "function"
+        ? callbacks.onEditClick
         : () => {};
 
     this.scene = new THREE.Scene();
@@ -191,6 +396,30 @@ export class Viewport {
     this.relatedHighlightIndices = [];
     this.armorRayGroup = null;
 
+    // Tier 4 CAD Edit mode state & gizmos
+    this.constructTransforms = new Map();
+    this.activeSliceState = null;
+    this.editConfig = {
+      active: false,
+      tool: "place",
+      activeConstructIndex: 0,
+      constructs: [],
+      selectedBlock: null,
+      rotationIndex: 0,
+      overwrite: false,
+      mirror: { enabled: false, axis: "x", plane: 0 },
+      boxCornerA: null,
+      boxCornerB: null,
+    };
+    this.editGhostGroup = null;
+    this.editGhostPrimary = null;
+    this.editGhostMirror = null;
+    this.editGhostPrimaryMat = null;
+    this.editGhostPrimaryEdgeMat = null;
+    this.mirrorPlaneGroup = null;
+    this.boxSelectionGroup = null;
+    this._lastHoverVoxel = null;
+
     // Raycasting & click detection
     this.raycaster = new THREE.Raycaster();
     this.pointerNdc = new THREE.Vector2();
@@ -200,9 +429,18 @@ export class Viewport {
     this._onPointerDown = this._handlePointerDown.bind(this);
     this._onPointerUp = this._handlePointerUp.bind(this);
     this._onPointerCancel = this._handlePointerCancel.bind(this);
+    this._onPointerMove = this._handlePointerMove.bind(this);
+    this._onPointerLeave = this._handlePointerLeave.bind(this);
+    this._onWindowBlur = () => {
+      this._activePointers.clear();
+      this._pointerDown = null;
+    };
     this.renderer.domElement.addEventListener("pointerdown", this._onPointerDown);
-    this.renderer.domElement.addEventListener("pointerup", this._onPointerUp);
-    this.renderer.domElement.addEventListener("pointercancel", this._onPointerCancel);
+    window.addEventListener("pointerup", this._onPointerUp);
+    window.addEventListener("pointercancel", this._onPointerCancel);
+    window.addEventListener("blur", this._onWindowBlur);
+    this.renderer.domElement.addEventListener("pointermove", this._onPointerMove);
+    this.renderer.domElement.addEventListener("pointerleave", this._onPointerLeave);
 
     // ResizeObserver for crisp aspect ratio on sidebar/window resize
     this._resizeObserver = new ResizeObserver(() => this._handleResize());
@@ -647,10 +885,592 @@ export class Viewport {
     this.scene.add(group);
   }
 
+  _computeConstructTransforms(constructs) {
+    const map = new Map();
+    const list = Array.isArray(constructs) ? constructs : [];
+    for (const c of list) {
+      if (!c || typeof c.index !== "number") continue;
+      const lp =
+        Array.isArray(c.local_position) && c.local_position.length >= 3
+          ? [
+              Number(c.local_position[0]) || 0,
+              Number(c.local_position[1]) || 0,
+              Number(c.local_position[2]) || 0,
+            ]
+          : [0, 0, 0];
+      const lr =
+        Array.isArray(c.local_rotation) && c.local_rotation.length >= 4
+          ? quatNormalizeFtd(c.local_rotation)
+          : [0, 0, 0, 1];
+      const parent =
+        c.parent_index !== null && c.parent_index !== undefined
+          ? map.get(c.parent_index)
+          : null;
+      let worldPos;
+      let worldQuat;
+      if (parent) {
+        const rotated = quatRotateFtd(parent.worldQuat, lp);
+        worldPos = [
+          parent.worldPos[0] + rotated[0],
+          parent.worldPos[1] + rotated[1],
+          parent.worldPos[2] + rotated[2],
+        ];
+        worldQuat = quatMulFtd(parent.worldQuat, lr);
+      } else {
+        worldPos = lp;
+        worldQuat = lr;
+      }
+      map.set(c.index, {
+        worldPos,
+        worldQuat,
+        invWorldQuat: quatConjugateFtd(worldQuat),
+      });
+    }
+    this.constructTransforms = map;
+  }
+
+  _getConstructTransform(constructIndex) {
+    return (
+      this.constructTransforms.get(Number(constructIndex)) ||
+      IDENTITY_CONSTRUCT_TRANSFORM
+    );
+  }
+
+  _constructLocalToThree(localPos, localQuat, xf) {
+    const rotPos = quatRotateFtd(xf.worldQuat, localPos);
+    const wx = xf.worldPos[0] + rotPos[0];
+    const wy = xf.worldPos[1] + rotPos[1];
+    const wz = xf.worldPos[2] + rotPos[2];
+    const worldQuatFtd = quatMulFtd(xf.worldQuat, localQuat || [0, 0, 0, 1]);
+    return {
+      position: ftdToThreeCenter(wx, wy, wz),
+      quaternion: ftdToThreeQuaternion(
+        worldQuatFtd[0],
+        worldQuatFtd[1],
+        worldQuatFtd[2],
+        worldQuatFtd[3]
+      ),
+    };
+  }
+
+  _threePointToConstructLocal(vThree, xf) {
+    const rel = [
+      -vThree.x - xf.worldPos[0],
+      vThree.y - xf.worldPos[1],
+      vThree.z - xf.worldPos[2],
+    ];
+    return quatRotateFtd(xf.invWorldQuat, rel);
+  }
+
+  _threeDirToConstructLocal(dirThree, xf) {
+    return quatRotateFtd(xf.invWorldQuat, [-dirThree.x, dirThree.y, dirThree.z]);
+  }
+
+  _disposeEditGhostGroup() {
+    if (this.editGhostGroup) {
+      this.scene.remove(this.editGhostGroup);
+      disposeObject3D(this.editGhostGroup);
+      this.editGhostGroup = null;
+    }
+    this.editGhostPrimary = null;
+    this.editGhostMirror = null;
+    this.editGhostPrimaryMat = null;
+    this.editGhostPrimaryEdgeMat = null;
+    this._lastHoverVoxel = null;
+  }
+
+  _disposeMirrorPlaneGizmo() {
+    if (this.mirrorPlaneGroup) {
+      this.scene.remove(this.mirrorPlaneGroup);
+      disposeObject3D(this.mirrorPlaneGroup);
+      this.mirrorPlaneGroup = null;
+    }
+  }
+
+  _disposeBoxSelectionGizmo() {
+    if (this.boxSelectionGroup) {
+      this.scene.remove(this.boxSelectionGroup);
+      disposeObject3D(this.boxSelectionGroup);
+      this.boxSelectionGroup = null;
+    }
+  }
+
+  _disposeEditGizmos() {
+    this._disposeEditGhostGroup();
+    this._disposeMirrorPlaneGizmo();
+    this._disposeBoxSelectionGizmo();
+  }
+
+  _ensureEditGhostGroup() {
+    if (this.editGhostGroup) return;
+
+    const makeGhostBox = (fillHex, edgeHex, fillOpacity) => {
+      const grp = new THREE.Group();
+      const boxGeo = new THREE.BoxGeometry(1, 1, 1);
+      const fillMat = new THREE.MeshBasicMaterial({
+        color: fillHex,
+        transparent: true,
+        opacity: fillOpacity,
+        depthWrite: false,
+      });
+      const fillMesh = new THREE.Mesh(boxGeo, fillMat);
+      fillMesh.renderOrder = 20;
+      grp.add(fillMesh);
+
+      const edgesGeo = new THREE.EdgesGeometry(boxGeo);
+      const edgeMat = new THREE.LineBasicMaterial({
+        color: edgeHex,
+        transparent: true,
+        opacity: 0.95,
+        depthTest: false,
+      });
+      const edges = new THREE.LineSegments(edgesGeo, edgeMat);
+      edges.renderOrder = 21;
+      grp.add(edges);
+
+      grp.visible = false;
+      return { grp, fillMat, edgeMat };
+    };
+
+    const primary = makeGhostBox(0x22d3ee, 0x38bdf8, 0.34);
+    const mirror = makeGhostBox(0xe879f9, 0xf0abfc, 0.28);
+
+    const root = new THREE.Group();
+    root.add(primary.grp);
+    root.add(mirror.grp);
+    this.scene.add(root);
+
+    this.editGhostGroup = root;
+    this.editGhostPrimary = primary.grp;
+    this.editGhostMirror = mirror.grp;
+    this.editGhostPrimaryMat = primary.fillMat;
+    this.editGhostPrimaryEdgeMat = primary.edgeMat;
+  }
+
+  _hideEditGhostPreview() {
+    if (this.editGhostPrimary) this.editGhostPrimary.visible = false;
+    if (this.editGhostMirror) this.editGhostMirror.visible = false;
+    this._lastHoverVoxel = null;
+  }
+
+  _updateEditGhostPreview(targetVoxel) {
+    const cfg = this.editConfig;
+    const isPreviewTool =
+      cfg.tool === "place" ||
+      cfg.tool === "box_fill" ||
+      cfg.tool === "box_hollow" ||
+      cfg.tool === "box_delete";
+
+    if (!cfg.active || !isPreviewTool || !Array.isArray(targetVoxel)) {
+      this._hideEditGhostPreview();
+      return;
+    }
+
+    this._ensureEditGhostGroup();
+    const prevHover = this._lastHoverVoxel;
+    this._lastHoverVoxel = targetVoxel.slice(0, 3);
+
+    const xf = this._getConstructTransform(cfg.activeConstructIndex);
+    const isBoxTool =
+      cfg.tool === "box_fill" ||
+      cfg.tool === "box_hollow" ||
+      cfg.tool === "box_delete";
+
+    let extents = [1, 1, 1];
+    let localCenter = [0, 0, 0];
+    let rotIdx = 0;
+
+    if (!isBoxTool && cfg.selectedBlock) {
+      const blk = cfg.selectedBlock;
+      const sn = Array.isArray(blk.size_neg) && blk.size_neg.length >= 3 ? blk.size_neg : [0, 0, 0];
+      const sp = Array.isArray(blk.size_pos) && blk.size_pos.length >= 3 ? blk.size_pos : [0, 0, 0];
+      localCenter = [
+        (Number(sp[0]) - Number(sn[0])) * 0.5,
+        (Number(sp[1]) - Number(sn[1])) * 0.5,
+        (Number(sp[2]) - Number(sn[2])) * 0.5,
+      ];
+      extents =
+        Array.isArray(blk.extents) && blk.extents.length >= 3
+          ? [
+              Math.max(1, Number(blk.extents[0]) || 1),
+              Math.max(1, Number(blk.extents[1]) || 1),
+              Math.max(1, Number(blk.extents[2]) || 1),
+            ]
+          : [
+              Math.max(1, Math.abs(Number(sn[0]) || 0) + Math.abs(Number(sp[0]) || 0) + 1),
+              Math.max(1, Math.abs(Number(sn[1]) || 0) + Math.abs(Number(sp[1]) || 0) + 1),
+              Math.max(1, Math.abs(Number(sn[2]) || 0) + Math.abs(Number(sp[2]) || 0) + 1),
+            ];
+      rotIdx =
+        Number.isInteger(cfg.rotationIndex) &&
+        cfg.rotationIndex >= 0 &&
+        cfg.rotationIndex < 24
+          ? cfg.rotationIndex
+          : 0;
+    }
+
+    const primaryFillHex = cfg.tool === "box_delete" ? 0xf43f5e : 0x22d3ee;
+    const primaryEdgeHex = cfg.tool === "box_delete" ? 0xfda4af : 0x38bdf8;
+    if (this.editGhostPrimaryMat) {
+      this.editGhostPrimaryMat.color.setHex(primaryFillHex);
+    }
+    if (this.editGhostPrimaryEdgeMat) {
+      this.editGhostPrimaryEdgeMat.color.setHex(primaryEdgeHex);
+    }
+
+    const rotOffset = matApply(BLR_MATRICES[rotIdx], localCenter);
+    const centerLocal = [
+      targetVoxel[0] + rotOffset[0],
+      targetVoxel[1] + rotOffset[1],
+      targetVoxel[2] + rotOffset[2],
+    ];
+    const primaryPose = this._constructLocalToThree(
+      centerLocal,
+      BLR_QUATERNIONS[rotIdx],
+      xf
+    );
+    this.editGhostPrimary.position.copy(primaryPose.position);
+    this.editGhostPrimary.quaternion.copy(primaryPose.quaternion);
+    this.editGhostPrimary.scale.set(
+      extents[0] * 1.004,
+      extents[1] * 1.004,
+      extents[2] * 1.004
+    );
+    this.editGhostPrimary.visible = true;
+
+    // Mirrored ghost preview when mirror symmetry is enabled (matches editor.py compute_mirrored_placement)
+    const mirror = cfg.mirror;
+    if (mirror && mirror.enabled && Number.isFinite(Number(mirror.plane))) {
+      const axis =
+        mirror.axis === "y" || mirror.axis === "z" ? mirror.axis : "x";
+      const axIdx = axis === "y" ? 1 : axis === "z" ? 2 : 0;
+      const plane = Math.round(Number(mirror.plane) * 2) * 0.5;
+      const mirroredBlr = isBoxTool ? 0 : mirrorBlr(rotIdx, axis, "x");
+      const mirroredCenterRaw = [centerLocal[0], centerLocal[1], centerLocal[2]];
+      mirroredCenterRaw[axIdx] = 2 * plane - centerLocal[axIdx];
+
+      // Snap mirrored anchor to exact integer grid just like backend editor.py
+      const mRotOff = matApply(BLR_MATRICES[mirroredBlr], localCenter);
+      const mAnchor = [
+        Math.floor(mirroredCenterRaw[0] - mRotOff[0] + 0.5),
+        Math.floor(mirroredCenterRaw[1] - mRotOff[1] + 0.5),
+        Math.floor(mirroredCenterRaw[2] - mRotOff[2] + 0.5),
+      ];
+      const mirroredCenter = [
+        mAnchor[0] + mRotOff[0],
+        mAnchor[1] + mRotOff[1],
+        mAnchor[2] + mRotOff[2],
+      ];
+
+      // Compute primary & mirrored rotated voxel AABBs to hide self-overlapping mirrors
+      const sn = !isBoxTool && Array.isArray(cfg.selectedBlock?.size_neg)
+        ? cfg.selectedBlock.size_neg
+        : [0, 0, 0];
+      const sp = !isBoxTool && Array.isArray(cfg.selectedBlock?.size_pos)
+        ? cfg.selectedBlock.size_pos
+        : [0, 0, 0];
+      const pBounds = this._rotatedOffsetBounds(sn, sp, rotIdx);
+      const mBounds = this._rotatedOffsetBounds(sn, sp, mirroredBlr);
+      const overlapsPrimary =
+        targetVoxel[0] + pBounds.min[0] <= mAnchor[0] + mBounds.max[0] &&
+        targetVoxel[0] + pBounds.max[0] >= mAnchor[0] + mBounds.min[0] &&
+        targetVoxel[1] + pBounds.min[1] <= mAnchor[1] + mBounds.max[1] &&
+        targetVoxel[1] + pBounds.max[1] >= mAnchor[1] + mBounds.min[1] &&
+        targetVoxel[2] + pBounds.min[2] <= mAnchor[2] + mBounds.max[2] &&
+        targetVoxel[2] + pBounds.max[2] >= mAnchor[2] + mBounds.min[2];
+
+      if (!overlapsPrimary) {
+        const mirrorPose = this._constructLocalToThree(
+          mirroredCenter,
+          BLR_QUATERNIONS[mirroredBlr],
+          xf
+        );
+        this.editGhostMirror.position.copy(mirrorPose.position);
+        this.editGhostMirror.quaternion.copy(mirrorPose.quaternion);
+        this.editGhostMirror.scale.set(
+          extents[0] * 1.004,
+          extents[1] * 1.004,
+          extents[2] * 1.004
+        );
+        this.editGhostMirror.visible = true;
+      } else {
+        this.editGhostMirror.visible = false;
+      }
+    } else {
+      this.editGhostMirror.visible = false;
+    }
+
+    // Live 2-corner box drag preview between Corner A and hovered voxel (skip if unchanged)
+    if (isBoxTool && Array.isArray(cfg.boxCornerA) && !cfg.boxCornerB) {
+      const previewKey = `${cfg.boxCornerA[0]},${cfg.boxCornerA[1]},${cfg.boxCornerA[2]}|${targetVoxel[0]},${targetVoxel[1]},${targetVoxel[2]}`;
+      const sameHover =
+        prevHover &&
+        prevHover[0] === targetVoxel[0] &&
+        prevHover[1] === targetVoxel[1] &&
+        prevHover[2] === targetVoxel[2];
+      if (!sameHover || !this.boxSelectionGroup || this._lastBoxPreviewKey !== previewKey) {
+        this._lastBoxPreviewKey = previewKey;
+        this.setBoxSelectionGizmo(cfg.boxCornerA, targetVoxel, xf);
+      }
+    }
+  }
+
+  _rotatedOffsetBounds(sizeNeg, sizePos, blrIdx) {
+    const rm = BLR_MATRICES[blrIdx >= 0 && blrIdx < 24 ? blrIdx : 0];
+    const snx = -(Number(sizeNeg?.[0]) || 0);
+    const sny = -(Number(sizeNeg?.[1]) || 0);
+    const snz = -(Number(sizeNeg?.[2]) || 0);
+    const spx = Number(sizePos?.[0]) || 0;
+    const spy = Number(sizePos?.[1]) || 0;
+    const spz = Number(sizePos?.[2]) || 0;
+    return {
+      min: [
+        Math.min(rm[0][0] * snx, rm[0][0] * spx) + Math.min(rm[0][1] * sny, rm[0][1] * spy) + Math.min(rm[0][2] * snz, rm[0][2] * spz),
+        Math.min(rm[1][0] * snx, rm[1][0] * spx) + Math.min(rm[1][1] * sny, rm[1][1] * spy) + Math.min(rm[1][2] * snz, rm[1][2] * spz),
+        Math.min(rm[2][0] * snx, rm[2][0] * spx) + Math.min(rm[2][1] * sny, rm[2][1] * spy) + Math.min(rm[2][2] * snz, rm[2][2] * spz),
+      ],
+      max: [
+        Math.max(rm[0][0] * snx, rm[0][0] * spx) + Math.max(rm[0][1] * sny, rm[0][1] * spy) + Math.max(rm[0][2] * snz, rm[0][2] * spz),
+        Math.max(rm[1][0] * snx, rm[1][0] * spx) + Math.max(rm[1][1] * sny, rm[1][1] * spy) + Math.max(rm[1][2] * snz, rm[1][2] * spz),
+        Math.max(rm[2][0] * snx, rm[2][0] * spx) + Math.max(rm[2][1] * sny, rm[2][1] * spy) + Math.max(rm[2][2] * snz, rm[2][2] * spz),
+      ],
+    };
+  }
+
+  setMirrorPlaneGizmo(mirror, constructTransform = null) {
+    this._disposeMirrorPlaneGizmo();
+    if (
+      !this.editConfig.active ||
+      !mirror?.enabled ||
+      !Number.isFinite(Number(mirror.plane))
+    ) {
+      return;
+    }
+
+    const xf =
+      constructTransform ||
+      this._getConstructTransform(this.editConfig.activeConstructIndex);
+    const axis =
+      mirror.axis === "y" || mirror.axis === "z" ? mirror.axis : "x";
+    const plane = Number(mirror.plane);
+
+    const bMin = this.boundsMin || [-10, -10, -10];
+    const bMax = this.boundsMax || [10, 10, 10];
+    const span = Math.max(
+      24,
+      Math.min(
+        180,
+        Math.max(bMax[0] - bMin[0], bMax[1] - bMin[1], bMax[2] - bMin[2]) * 1.35
+      )
+    );
+    const roundedSpan = Math.ceil(span / 2) * 2;
+    const divisions = Math.min(48, Math.max(12, Math.round(roundedSpan / 2)));
+
+    // Center the gizmo near the craft midpoint projected onto the construct-local mirror plane
+    const worldMidThree = ftdToThreeCenter(
+      (bMin[0] + bMax[0]) * 0.5,
+      (bMin[1] + bMax[1]) * 0.5,
+      (bMin[2] + bMax[2]) * 0.5
+    );
+    const midLocal = this._threePointToConstructLocal(worldMidThree, xf);
+    const centerLocal = [
+      axis === "x" ? plane : Math.round(midLocal[0]),
+      axis === "y" ? plane : Math.round(midLocal[1]),
+      axis === "z" ? plane : Math.round(midLocal[2]),
+    ];
+
+    const inner = new THREE.Group();
+    const planeGeo = new THREE.PlaneGeometry(roundedSpan, roundedSpan);
+    const planeMat = new THREE.MeshBasicMaterial({
+      color: 0x22d3ee,
+      transparent: true,
+      opacity: 0.11,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const quad = new THREE.Mesh(planeGeo, planeMat);
+    quad.renderOrder = 10;
+    inner.add(quad);
+
+    // Subtle grid lines lying in the XY plane of `inner`
+    const half = roundedSpan * 0.5;
+    const step = roundedSpan / divisions;
+    const lineVerts = [];
+    for (let i = 0; i <= divisions; i += 1) {
+      const offset = -half + i * step;
+      lineVerts.push(-half, offset, 0, half, offset, 0);
+      lineVerts.push(offset, -half, 0, offset, half, 0);
+    }
+    const gridGeo = new THREE.BufferGeometry();
+    gridGeo.setAttribute(
+      "position",
+      new THREE.Float32BufferAttribute(lineVerts, 3)
+    );
+    const gridMat = new THREE.LineBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.34,
+      depthWrite: false,
+    });
+    const gridLines = new THREE.LineSegments(gridGeo, gridMat);
+    gridLines.renderOrder = 11;
+    inner.add(gridLines);
+
+    if (axis === "x") {
+      inner.rotation.y = Math.PI * 0.5;
+    } else if (axis === "y") {
+      inner.rotation.x = Math.PI * 0.5;
+    }
+
+    const pose = this._constructLocalToThree(centerLocal, [0, 0, 0, 1], xf);
+    const root = new THREE.Group();
+    root.position.copy(pose.position);
+    root.quaternion.copy(pose.quaternion);
+    root.add(inner);
+
+    this.mirrorPlaneGroup = root;
+    this.scene.add(root);
+  }
+
+  setBoxSelectionGizmo(cornerA, cornerB = null, constructTransform = null) {
+    this._disposeBoxSelectionGizmo();
+    if (
+      !this.editConfig.active ||
+      !Array.isArray(cornerA) ||
+      cornerA.length < 3
+    ) {
+      return;
+    }
+
+    const cB =
+      Array.isArray(cornerB) && cornerB.length >= 3 ? cornerB : cornerA;
+    const minPos = [
+      Math.min(Number(cornerA[0]) || 0, Number(cB[0]) || 0),
+      Math.min(Number(cornerA[1]) || 0, Number(cB[1]) || 0),
+      Math.min(Number(cornerA[2]) || 0, Number(cB[2]) || 0),
+    ];
+    const maxPos = [
+      Math.max(Number(cornerA[0]) || 0, Number(cB[0]) || 0),
+      Math.max(Number(cornerA[1]) || 0, Number(cB[1]) || 0),
+      Math.max(Number(cornerA[2]) || 0, Number(cB[2]) || 0),
+    ];
+    const centerLocal = [
+      (minPos[0] + maxPos[0]) * 0.5,
+      (minPos[1] + maxPos[1]) * 0.5,
+      (minPos[2] + maxPos[2]) * 0.5,
+    ];
+    const extents = [
+      maxPos[0] - minPos[0] + 1,
+      maxPos[1] - minPos[1] + 1,
+      maxPos[2] - minPos[2] + 1,
+    ];
+
+    const xf =
+      constructTransform ||
+      this._getConstructTransform(this.editConfig.activeConstructIndex);
+    const pose = this._constructLocalToThree(centerLocal, [0, 0, 0, 1], xf);
+
+    const isDelete = this.editConfig.tool === "box_delete";
+    const fillHex = isDelete ? 0xf43f5e : 0x38bdf8;
+    const edgeHex = isDelete ? 0xfda4af : 0x7dd3fc;
+
+    const group = new THREE.Group();
+    const boxGeo = new THREE.BoxGeometry(1, 1, 1);
+    const fillMat = new THREE.MeshBasicMaterial({
+      color: fillHex,
+      transparent: true,
+      opacity: 0.16,
+      depthWrite: false,
+    });
+    const fillMesh = new THREE.Mesh(boxGeo, fillMat);
+    fillMesh.renderOrder = 16;
+    group.add(fillMesh);
+
+    const edgesGeo = new THREE.EdgesGeometry(boxGeo);
+    const edgeMat = new THREE.LineBasicMaterial({
+      color: edgeHex,
+      transparent: true,
+      opacity: 0.96,
+      depthTest: false,
+    });
+    const edgeLines = new THREE.LineSegments(edgesGeo, edgeMat);
+    edgeLines.renderOrder = 17;
+    group.add(edgeLines);
+
+    group.position.copy(pose.position);
+    group.quaternion.copy(pose.quaternion);
+    group.scale.set(extents[0] + 0.04, extents[1] + 0.04, extents[2] + 0.04);
+
+    this.boxSelectionGroup = group;
+    this.scene.add(group);
+  }
+
+  _syncEditStaticGizmos() {
+    if (!this.editConfig.active) {
+      this._disposeEditGizmos();
+      return;
+    }
+    const xf = this._getConstructTransform(this.editConfig.activeConstructIndex);
+    this.setMirrorPlaneGizmo(this.editConfig.mirror, xf);
+    this.setBoxSelectionGizmo(
+      this.editConfig.boxCornerA,
+      this.editConfig.boxCornerB,
+      xf
+    );
+  }
+
+  setEditConfig(config = {}) {
+    const nextActive = Boolean(config?.active);
+    if (Array.isArray(config?.constructs)) {
+      this._computeConstructTransforms(config.constructs);
+    }
+
+    this.editConfig = {
+      active: nextActive,
+      tool: typeof config?.tool === "string" ? config.tool : "place",
+      activeConstructIndex: Number.isInteger(config?.activeConstructIndex)
+        ? config.activeConstructIndex
+        : 0,
+      constructs: Array.isArray(config?.constructs)
+        ? config.constructs
+        : this.editConfig.constructs,
+      selectedBlock: config?.selectedBlock ?? null,
+      rotationIndex: Number.isInteger(config?.rotationIndex)
+        ? config.rotationIndex
+        : 0,
+      overwrite: Boolean(config?.overwrite),
+      mirror: {
+        enabled: Boolean(config?.mirror?.enabled),
+        axis:
+          config?.mirror?.axis === "y" || config?.mirror?.axis === "z"
+            ? config.mirror.axis
+            : "x",
+        plane: Number.isFinite(Number(config?.mirror?.plane))
+          ? Number(config.mirror.plane)
+          : 0,
+      },
+      boxCornerA: Array.isArray(config?.boxCornerA) ? config.boxCornerA : null,
+      boxCornerB: Array.isArray(config?.boxCornerB) ? config.boxCornerB : null,
+    };
+
+    if (!nextActive) {
+      this._disposeEditGizmos();
+      return;
+    }
+
+    this._syncEditStaticGizmos();
+    if (this._lastHoverVoxel) {
+      this._updateEditGhostPreview(this._lastHoverVoxel);
+    } else {
+      this._hideEditGhostPreview();
+    }
+  }
+
   _clearDynamicScene() {
     this._cameraAnim = null;
     this.clearRelatedHighlights();
     this.clearArmorRayIndicators();
+    this._disposeEditGizmos();
     if (this.boxGroup) {
       this.scene.remove(this.boxGroup);
       disposeObject3D(this.boxGroup);
@@ -680,6 +1500,11 @@ export class Viewport {
     this.hasLintSeverities = false;
     this.centerOfMassA = null;
     this.centerOfMassB = null;
+    this.constructTransforms.clear();
+  }
+
+  updateSceneInPlace(sceneData, options = {}) {
+    return this.loadScene(sceneData, { ...options, preserveCamera: true });
   }
 
   clearScene() {
@@ -729,6 +1554,9 @@ export class Viewport {
     const summary = sceneData?.summary || {};
     const instances = sceneData?.instances || { count: 0 };
     const count = instances.count || 0;
+    if (Array.isArray(sceneData?.constructs)) {
+      this._computeConstructTransforms(sceneData.constructs);
+    }
 
     this.instancesData = instances;
     this.totalCount = count;
@@ -880,8 +1708,23 @@ export class Viewport {
     this._buildReferenceGrid();
     this._buildComMarker();
 
-    this.savedPerspState = null;
-    this.frameScene(this.boundsMin, this.boundsMax);
+    if (options.preserveCamera) {
+      const { radius } = this._getThreeBounds();
+      this.perspCamera.far = Math.max(this.perspCamera.far, radius * 24, 5000);
+      this.perspCamera.updateProjectionMatrix();
+      this.perspControls.maxDistance = Math.max(
+        this.perspControls.maxDistance,
+        radius * 16,
+        2000
+      );
+    } else {
+      this.savedPerspState = null;
+      this.frameScene(this.boundsMin, this.boundsMax);
+    }
+
+    if (this.editConfig.active) {
+      this._syncEditStaticGizmos();
+    }
 
     return { visibleCount: this.visibleCount, totalCount: this.totalCount };
   }
@@ -1557,6 +2400,7 @@ export class Viewport {
   }
 
   setSliceCameraMode(sliceState) {
+    this.activeSliceState = sliceState ? { ...sliceState } : null;
     const wantOrtho = Boolean(sliceState?.enabled && sliceState?.mode === "ortho2d");
     const axis = sliceState?.axis || "y";
 
@@ -1849,7 +2693,262 @@ export class Viewport {
       return;
     }
 
+    if (this.editConfig.active && this.editConfig.tool !== "select") {
+      this._handleEditClickAtClientPoint(event.clientX, event.clientY);
+      return;
+    }
+
     this._pickAtClientPoint(event.clientX, event.clientY);
+  }
+
+  _handlePointerMove(event) {
+    if (event.pointerType === "mouse" && event.buttons === 0 && this._activePointers.size > 0) {
+      this._activePointers.clear();
+      this._pointerDown = null;
+    }
+    if (!this.editConfig.active || this._activePointers.size > 0) {
+      return;
+    }
+    const tool = this.editConfig.tool;
+    const isPreviewTool =
+      tool === "place" ||
+      tool === "box_fill" ||
+      tool === "box_hollow" ||
+      tool === "box_delete";
+    if (!isPreviewTool) {
+      this._hideEditGhostPreview();
+      return;
+    }
+    const target = this._raycastEditTarget(event.clientX, event.clientY);
+    if (!target) {
+      this._hideEditGhostPreview();
+      return;
+    }
+    const previewVoxel =
+      tool === "box_delete"
+        ? target.hitPosition || target.placePosition
+        : target.placePosition || target.hitPosition;
+    this._updateEditGhostPreview(previewVoxel);
+  }
+
+  _handlePointerLeave() {
+    if (!this.editConfig.active) return;
+    this._hideEditGhostPreview();
+    if (this.editConfig.boxCornerA && !this.editConfig.boxCornerB) {
+      const xf = this._getConstructTransform(this.editConfig.activeConstructIndex);
+      this.setBoxSelectionGizmo(this.editConfig.boxCornerA, null, xf);
+    }
+  }
+
+  _raycastEditTarget(clientX, clientY) {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+
+    this.pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+    this.pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+    this.raycaster.setFromCamera(this.pointerNdc, this.activeCamera);
+
+    const tool = this.editConfig.tool;
+    const activeConstruct = this.editConfig.activeConstructIndex ?? 0;
+    const filterToActiveConstruct =
+      tool === "place" ||
+      tool === "box_fill" ||
+      tool === "box_hollow" ||
+      tool === "box_delete";
+
+    // In 2D Orthographic Slice mode, place/box tools stay locked strictly on the active slice plane
+    // rather than snapping off-plane along the camera-facing block face normal.
+    const stayOnOrthoSlicePlane =
+      filterToActiveConstruct &&
+      this.cameraMode === "ortho2d" &&
+      Boolean(this.activeSliceState?.enabled);
+
+    if (!stayOnOrthoSlicePlane && this.instancesData && this.visibleFlags && this.totalCount > 0) {
+      const useMeshes = this._isShowingMeshGroup();
+      const pickTargets = useMeshes
+        ? this.meshGroup?.children
+        : this.boxGroup?.children;
+
+      if (pickTargets && pickTargets.length > 0) {
+        const hits = this.raycaster.intersectObjects(pickTargets, false);
+        const instMat = new THREE.Matrix4();
+        const worldInstMat = new THREE.Matrix4();
+        const normalMat = new THREE.Matrix3();
+        const worldNormal = new THREE.Vector3();
+
+        for (const hit of hits) {
+          if (hit.instanceId === undefined || hit.instanceId === null) continue;
+          const globalIndices = hit.object?.userData?.globalIndices;
+          const globalIdx = globalIndices
+            ? globalIndices[hit.instanceId]
+            : hit.instanceId;
+          if (
+            globalIdx === undefined ||
+            globalIdx < 0 ||
+            globalIdx >= this.totalCount ||
+            this.visibleFlags[globalIdx] !== 1
+          ) {
+            continue;
+          }
+
+          const hitConstruct = this.instancesData.construct_indices[globalIdx];
+          if (filterToActiveConstruct && hitConstruct !== activeConstruct) {
+            continue;
+          }
+
+          const blockIndex = this.instancesData.block_indices[globalIdx];
+          const xf = this._getConstructTransform(hitConstruct);
+
+          let faceNormal = [0, 1, 0];
+          if (hit.face && hit.face.normal) {
+            hit.object.getMatrixAt(hit.instanceId, instMat);
+            worldInstMat.multiplyMatrices(hit.object.matrixWorld, instMat);
+            normalMat.getNormalMatrix(worldInstMat);
+            worldNormal
+              .copy(hit.face.normal)
+              .applyMatrix3(normalMat)
+              .normalize();
+            if (worldNormal.dot(this.raycaster.ray.direction) > 0) {
+              worldNormal.negate();
+            }
+            const localDir = this._threeDirToConstructLocal(worldNormal, xf);
+            faceNormal = snapToCardinalAxis(localDir);
+          }
+
+          const localHit = this._threePointToConstructLocal(hit.point, xf);
+          const hitPosition = [
+            Math.round(localHit[0] - 0.02 * faceNormal[0]),
+            Math.round(localHit[1] - 0.02 * faceNormal[1]),
+            Math.round(localHit[2] - 0.02 * faceNormal[2]),
+          ];
+          const snapToHit =
+            Boolean(this.editConfig.overwrite) || tool === "box_delete";
+          let placePosition;
+          if (snapToHit) {
+            placePosition = hitPosition.slice();
+          } else {
+            placePosition = [
+              hitPosition[0] + faceNormal[0],
+              hitPosition[1] + faceNormal[1],
+              hitPosition[2] + faceNormal[2],
+            ];
+            // Offset multi-voxel blocks so their rotated footprint sits flush against the clicked face.
+            if (tool === "place" && this.editConfig.selectedBlock) {
+              const rotIdx = Number(this.editConfig.rotationIndex) || 0;
+              const bounds = this._rotatedOffsetBounds(
+                this.editConfig.selectedBlock.size_neg,
+                this.editConfig.selectedBlock.size_pos,
+                rotIdx
+              );
+              for (let k = 0; k < 3; k += 1) {
+                if (faceNormal[k] > 0) {
+                  placePosition[k] -= bounds.min[k];
+                } else if (faceNormal[k] < 0) {
+                  placePosition[k] -= bounds.max[k];
+                }
+              }
+            }
+          }
+
+          return {
+            constructIndex: hitConstruct,
+            blockIndex,
+            globalIdx,
+            hitPosition,
+            placePosition,
+            faceNormal,
+            fromPlane: false,
+          };
+        }
+      }
+    }
+
+    // Empty-space fallback for placement / box tools:
+    // Intersect active slice plane (if slicer enabled) or Y = 0 plane in construct-local space.
+    if (!filterToActiveConstruct) {
+      return null;
+    }
+
+    const xf = this._getConstructTransform(activeConstruct);
+    const ray = this.raycaster.ray;
+    let voxel = null;
+
+    if (this.activeSliceState?.enabled) {
+      const sliceAxis = this.activeSliceState.axis || "y";
+      const axIdx = sliceAxis === "x" ? 0 : sliceAxis === "z" ? 2 : 1;
+      const sliceVal = Number(this.activeSliceState.value) || 0;
+
+      const origFtd = [-ray.origin.x, ray.origin.y, ray.origin.z];
+      const dirFtd = [-ray.direction.x, ray.direction.y, ray.direction.z];
+      if (Math.abs(dirFtd[axIdx]) > 1e-6) {
+        const t = (sliceVal - origFtd[axIdx]) / dirFtd[axIdx];
+        if (Number.isFinite(t) && (this.cameraMode === "ortho2d" || t > 0)) {
+          const hitWorldFtd = [
+            origFtd[0] + t * dirFtd[0],
+            origFtd[1] + t * dirFtd[1],
+            origFtd[2] + t * dirFtd[2],
+          ];
+          const rel = [
+            hitWorldFtd[0] - xf.worldPos[0],
+            hitWorldFtd[1] - xf.worldPos[1],
+            hitWorldFtd[2] - xf.worldPos[2],
+          ];
+          const localPt = quatRotateFtd(xf.invWorldQuat, rel);
+          voxel = [
+            Math.round(localPt[0]),
+            Math.round(localPt[1]),
+            Math.round(localPt[2]),
+          ];
+        }
+      }
+    } else {
+      const origLocal = this._threePointToConstructLocal(ray.origin, xf);
+      const dirLocal = this._threeDirToConstructLocal(ray.direction, xf);
+      if (Math.abs(dirLocal[1]) > 1e-6) {
+        const t = -origLocal[1] / dirLocal[1];
+        if (Number.isFinite(t) && (this.cameraMode === "ortho2d" || t > 0)) {
+          const lx = origLocal[0] + t * dirLocal[0];
+          const lz = origLocal[2] + t * dirLocal[2];
+          voxel = [Math.round(lx), 0, Math.round(lz)];
+        }
+      }
+    }
+
+    if (
+      !voxel ||
+      !Number.isFinite(voxel[0]) ||
+      !Number.isFinite(voxel[1]) ||
+      !Number.isFinite(voxel[2]) ||
+      Math.abs(voxel[0]) > 2000 ||
+      Math.abs(voxel[1]) > 2000 ||
+      Math.abs(voxel[2]) > 2000
+    ) {
+      return null;
+    }
+
+    return {
+      constructIndex: activeConstruct,
+      blockIndex: null,
+      globalIdx: null,
+      hitPosition: voxel,
+      placePosition: voxel,
+      faceNormal: [0, 1, 0],
+      fromPlane: true,
+    };
+  }
+
+  _handleEditClickAtClientPoint(clientX, clientY) {
+    const target = this._raycastEditTarget(clientX, clientY);
+    if (!target) return;
+    this.onEditClick({
+      tool: this.editConfig.tool,
+      constructIndex: target.constructIndex,
+      blockIndex: target.blockIndex,
+      globalIdx: target.globalIdx,
+      hitPosition: target.hitPosition,
+      placePosition: target.placePosition,
+      faceNormal: target.faceNormal,
+    });
   }
 
   _pickAtClientPoint(clientX, clientY) {
@@ -1934,8 +3033,11 @@ export class Viewport {
     }
     this._resizeObserver.disconnect();
     this.renderer.domElement.removeEventListener("pointerdown", this._onPointerDown);
-    this.renderer.domElement.removeEventListener("pointerup", this._onPointerUp);
-    this.renderer.domElement.removeEventListener("pointercancel", this._onPointerCancel);
+    window.removeEventListener("pointerup", this._onPointerUp);
+    window.removeEventListener("pointercancel", this._onPointerCancel);
+    window.removeEventListener("blur", this._onWindowBlur);
+    this.renderer.domElement.removeEventListener("pointermove", this._onPointerMove);
+    this.renderer.domElement.removeEventListener("pointerleave", this._onPointerLeave);
     this._clearDynamicScene();
     if (this.selectionHighlight) {
       this.scene.remove(this.selectionHighlight);

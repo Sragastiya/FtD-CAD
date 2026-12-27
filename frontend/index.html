@@ -13,6 +13,7 @@
         <button id="app-mode-inspect" class="mode-tab active" type="button" role="tab" aria-selected="true">Inspect</button>
         <button id="app-mode-diff" class="mode-tab" type="button" role="tab" aria-selected="false">Compare (Diff)</button>
         <button id="app-mode-lint" class="mode-tab" type="button" role="tab" aria-selected="false">Lint</button>
+        <button id="app-mode-edit" class="mode-tab" type="button" role="tab" aria-selected="false">Edit (CAD)</button>
       </div>
       <div class="topbar-context"><span id="active-blueprint-name" class="name-badge">No blueprint loaded</span><span id="catalog-badge" class="badge badge-warn">Catalog not loaded</span></div>
       <div class="topbar-actions">
@@ -91,6 +92,24 @@
             <input id="lint-search" class="search-input" type="search" placeholder="Search findings…" aria-label="Search findings">
             <div id="lint-findings-list" class="lint-findings-list"></div>
           </section>
+        </div>
+        <div id="edit-panel" class="edit-panel hidden">
+          <section class="sidebar-section"><div class="section-heading"><h2>Workspace</h2><span id="edit-status-pill" class="edit-status-pill">Clean</span></div>
+            <label class="field-label" for="edit-source-select">Blueprint source</label><select id="edit-source-select" class="full-select"></select>
+            <div class="edit-actions-row"><button id="btn-edit-open" class="button button-primary" type="button">Open Copy</button><button id="btn-edit-blank" class="button button-secondary" type="button">New Blank</button></div>
+            <label class="field-label" for="edit-construct-select">Target construct</label><select id="edit-construct-select" class="full-select"></select>
+            <div class="edit-actions-row"><button id="btn-edit-undo" class="button button-secondary" type="button">Undo</button><button id="btn-edit-redo" class="button button-secondary" type="button">Redo</button></div>
+          </section>
+          <section class="sidebar-section"><div class="section-heading"><h2>CAD Tools</h2></div>
+            <label class="field-label" for="edit-tool-select">Tool</label><select id="edit-tool-select" class="full-select"><option value="select">Select / Inspect</option><option value="place" selected>Place Block</option><option value="delete">Delete Block</option><option value="eyedropper">Eyedropper</option><option value="box_fill">Box Fill (2-click)</option><option value="box_hollow">Box Hollow (2-click)</option><option value="box_delete">Box Delete (2-click)</option><option value="paint">Paint Block</option></select>
+            <label class="check-control edit-check" for="edit-overwrite"><input id="edit-overwrite" type="checkbox"><span>Overwrite colliding</span></label>
+            <div class="edit-rot-row"><span id="edit-rotation-label">Rotation 0°</span><button id="btn-rot-yaw-ccw" class="button button-icon" type="button" aria-label="Yaw counterclockwise">↶</button><button id="btn-rot-yaw-cw" class="button button-icon" type="button" aria-label="Yaw clockwise">↷</button><button id="btn-rot-pitch" class="button button-icon" type="button" aria-label="Pitch">↕</button><button id="btn-rot-roll" class="button button-icon" type="button" aria-label="Roll">↔</button></div>
+            <label class="field-label" for="edit-color-select">Paint color</label><select id="edit-color-select" class="full-select"></select>
+          </section>
+          <section class="sidebar-section"><div class="section-heading"><h2>Block Palette</h2></div><input id="edit-block-search" class="search-input full-select" type="search" placeholder="Search blocks…" aria-label="Search blocks"><label class="field-label" for="edit-block-category">Category</label><select id="edit-block-category" class="full-select"></select><div id="edit-block-list" class="edit-block-list"></div></section>
+          <section class="sidebar-section"><div class="section-heading"><h2>Mirror Plane</h2></div><label class="check-control edit-check" for="edit-mirror-enabled"><input id="edit-mirror-enabled" type="checkbox"><span>Mirror symmetry</span></label><div class="edit-mirror-row"><select id="edit-mirror-axis" aria-label="Mirror axis"><option value="x">X axis</option><option value="y">Y axis</option><option value="z">Z axis</option></select><input id="edit-mirror-plane" type="number" step="0.5" value="0" aria-label="Mirror plane"></div></section>
+          <section class="sidebar-section"><div class="section-heading"><h2>Material Refit</h2></div><label class="field-label" for="edit-refit-from">From</label><select id="edit-refit-from" class="full-select"></select><label class="field-label" for="edit-refit-to">To</label><select id="edit-refit-to" class="full-select"></select><label class="check-control edit-check" for="edit-refit-use-box"><input id="edit-refit-use-box" type="checkbox"><span>Selected box only</span></label><button id="btn-edit-refit" class="button button-primary edit-wide-button" type="button">Refit Material</button></section>
+          <section class="sidebar-section"><div class="section-heading"><h2>Verify &amp; Export</h2></div><div class="edit-actions-row"><button id="btn-edit-preview-diff" class="button button-secondary" type="button">Diff vs Original</button><button id="btn-edit-preview-lint" class="button button-secondary" type="button">Lint Edits</button></div><label class="field-label" for="edit-export-filename">Copy filename</label><input id="edit-export-filename" class="search-input full-select" type="text" placeholder="MyCraft_edited.blueprint"><div class="edit-actions-row"><button id="btn-edit-download" class="button button-primary" type="button">Download .blueprint</button><button id="btn-edit-save-copy" class="button button-secondary" type="button">Save Copy to Blueprints</button></div></section>
         </div>
         <section class="sidebar-section import-section inspect-section">
           <div id="drop-zone" class="drop-zone">

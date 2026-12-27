@@ -278,3 +278,179 @@ export function getLintBlockDetail(lintId, instanceIndex) {
     method: "GET",
   });
 }
+
+export function getCatalogPalette({
+  q = "",
+  category = "",
+  material = "",
+  limit = 120,
+} = {}) {
+  const params = new URLSearchParams();
+  if (typeof q === "string" && q.trim()) {
+    params.set("q", q.trim());
+  }
+  if (typeof category === "string" && category.trim()) {
+    params.set("category", category.trim());
+  }
+  if (typeof material === "string" && material.trim()) {
+    params.set("material", material.trim());
+  }
+  const numLimit = Number(limit);
+  if (Number.isFinite(numLimit) && numLimit > 0) {
+    params.set("limit", String(Math.round(numLimit)));
+  }
+  const qs = params.toString();
+  return request(qs ? `/api/catalog/palette?${qs}` : "/api/catalog/palette", {
+    method: "GET",
+  });
+}
+
+export function openEditorWorkspace(payload = {}) {
+  return request("/api/editor/open", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      path: payload?.path ?? null,
+      blueprint_id: payload?.blueprint_id ?? null,
+      blank: Boolean(payload?.blank),
+      name:
+        typeof payload?.name === "string" && payload.name.trim()
+          ? payload.name.trim()
+          : null,
+      include_instances:
+        payload?.include_instances === undefined
+          ? true
+          : Boolean(payload.include_instances),
+    }),
+  });
+}
+
+export function applyEditorOp(workspaceId, op, includeInstances = true) {
+  const encodedId = encodeURIComponent(String(workspaceId));
+  return request(`/api/editor/${encodedId}/ops`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      op,
+      include_instances: Boolean(includeInstances),
+    }),
+  });
+}
+
+export function undoEditorWorkspace(workspaceId, includeInstances = true) {
+  const encodedId = encodeURIComponent(String(workspaceId));
+  return request(`/api/editor/${encodedId}/undo`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      include_instances: Boolean(includeInstances),
+    }),
+  });
+}
+
+export function redoEditorWorkspace(workspaceId, includeInstances = true) {
+  const encodedId = encodeURIComponent(String(workspaceId));
+  return request(`/api/editor/${encodedId}/redo`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      include_instances: Boolean(includeInstances),
+    }),
+  });
+}
+
+export function diffEditorWorkspace(workspaceId, alignOrigin = false) {
+  const encodedId = encodeURIComponent(String(workspaceId));
+  return request(`/api/editor/${encodedId}/diff`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      align_origin: Boolean(alignOrigin),
+    }),
+  });
+}
+
+export function lintEditorWorkspace(workspaceId, options = {}) {
+  const encodedId = encodeURIComponent(String(workspaceId));
+  const body = {
+    include_surrounding_armor:
+      options?.include_surrounding_armor === undefined
+        ? true
+        : Boolean(options.include_surrounding_armor),
+    armor_targets: Array.isArray(options?.armor_targets)
+      ? options.armor_targets
+      : ["heart", "volatile"],
+    enable_armor_rules:
+      options?.enable_armor_rules === undefined
+        ? true
+        : Boolean(options.enable_armor_rules),
+    enable_volatility_rules:
+      options?.enable_volatility_rules === undefined
+        ? true
+        : Boolean(options.enable_volatility_rules),
+    enable_structural_rules:
+      options?.enable_structural_rules === undefined
+        ? true
+        : Boolean(options.enable_structural_rules),
+  };
+
+  if (
+    options?.min_armor_m !== undefined &&
+    options?.min_armor_m !== null &&
+    Number.isFinite(Number(options.min_armor_m))
+  ) {
+    body.min_armor_m = Math.round(Number(options.min_armor_m));
+  }
+  if (
+    options?.min_armor_ac !== undefined &&
+    options?.min_armor_ac !== null &&
+    Number.isFinite(Number(options.min_armor_ac))
+  ) {
+    body.min_armor_ac = Number(options.min_armor_ac);
+  }
+  if (
+    options?.min_chokepoint_blocks !== undefined &&
+    options?.min_chokepoint_blocks !== null &&
+    Number.isFinite(Number(options.min_chokepoint_blocks))
+  ) {
+    body.min_chokepoint_blocks = Math.round(
+      Number(options.min_chokepoint_blocks)
+    );
+  }
+  if (
+    options?.min_chokepoint_pct !== undefined &&
+    options?.min_chokepoint_pct !== null &&
+    Number.isFinite(Number(options.min_chokepoint_pct))
+  ) {
+    body.min_chokepoint_pct = Number(options.min_chokepoint_pct);
+  }
+
+  return request(`/api/editor/${encodedId}/lint`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+export function getEditorExportUrl(workspaceId, filename = null) {
+  const base = `${API_BASE}/api/editor/${encodeURIComponent(String(workspaceId))}/export`;
+  if (typeof filename === "string" && filename.trim()) {
+    return `${base}?filename=${encodeURIComponent(filename.trim())}`;
+  }
+  return base;
+}
+
+export function saveEditorCopy(workspaceId, { filename, target_dir = null } = {}) {
+  const encodedId = encodeURIComponent(String(workspaceId));
+  return request(`/api/editor/${encodedId}/save-copy`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      filename: typeof filename === "string" ? filename : "",
+      target_dir:
+        typeof target_dir === "string" && target_dir.trim()
+          ? target_dir.trim()
+          : null,
+    }),
+  });
+}

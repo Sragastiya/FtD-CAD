@@ -1,21 +1,30 @@
 import "./styles.css";
 import {
+  applyEditorOp,
   clearMeshCache,
+  diffEditorWorkspace,
   fetchMeshBatch,
   getBlockDetail,
+  getCatalogPalette,
   getCatalogStatus,
   getDiffBlockDetail,
+  getEditorExportUrl,
   getLintBlockDetail,
+  lintEditorWorkspace,
   listBlueprints,
   loadBlueprintByPath,
+  openEditorWorkspace,
   rebuildCatalog,
+  redoEditorWorkspace,
   runBlueprintDiff,
   runBlueprintLint,
+  saveEditorCopy,
+  undoEditorWorkspace,
   uploadBlueprintFile,
 } from "./api.js";
 import { Slicer } from "./slicer.js";
 import { UIController } from "./ui.js";
-import { Viewport } from "./viewport.js";
+import { Viewport, rotateBlr90 } from "./viewport.js";
 
 function $(id) {
   return document.getElementById(id);
@@ -25,6 +34,7 @@ const dom = {
   appModeInspect: $("app-mode-inspect"),
   appModeDiff: $("app-mode-diff"),
   appModeLint: $("app-mode-lint"),
+  appModeEdit: $("app-mode-edit"),
   activeBlueprintName: $("active-blueprint-name"),
   catalogBadge: $("catalog-badge"),
   btnRebuildCatalog: $("btn-rebuild-catalog"),
@@ -70,6 +80,37 @@ const dom = {
   lintGroupFilter: $("lint-group-filter"),
   lintSearch: $("lint-search"),
   lintFindingsList: $("lint-findings-list"),
+  editPanel: $("edit-panel"),
+  editSourceSelect: $("edit-source-select"),
+  btnEditOpen: $("btn-edit-open"),
+  btnEditBlank: $("btn-edit-blank"),
+  editConstructSelect: $("edit-construct-select"),
+  editStatusPill: $("edit-status-pill"),
+  btnEditUndo: $("btn-edit-undo"),
+  btnEditRedo: $("btn-edit-redo"),
+  editToolSelect: $("edit-tool-select"),
+  editOverwrite: $("edit-overwrite"),
+  editRotationLabel: $("edit-rotation-label"),
+  btnRotYawCcw: $("btn-rot-yaw-ccw"),
+  btnRotYawCw: $("btn-rot-yaw-cw"),
+  btnRotPitch: $("btn-rot-pitch"),
+  btnRotRoll: $("btn-rot-roll"),
+  editColorSelect: $("edit-color-select"),
+  editBlockSearch: $("edit-block-search"),
+  editBlockCategory: $("edit-block-category"),
+  editBlockList: $("edit-block-list"),
+  editMirrorEnabled: $("edit-mirror-enabled"),
+  editMirrorAxis: $("edit-mirror-axis"),
+  editMirrorPlane: $("edit-mirror-plane"),
+  editRefitFrom: $("edit-refit-from"),
+  editRefitTo: $("edit-refit-to"),
+  editRefitUseBox: $("edit-refit-use-box"),
+  btnEditRefit: $("btn-edit-refit"),
+  btnEditPreviewDiff: $("btn-edit-preview-diff"),
+  btnEditPreviewLint: $("btn-edit-preview-lint"),
+  editExportFilename: $("edit-export-filename"),
+  btnEditDownload: $("btn-edit-download"),
+  btnEditSaveCopy: $("btn-edit-save-copy"),
   dropZone: $("drop-zone"),
   fileInput: $("file-input"),
   blueprintSearch: $("blueprint-search"),
@@ -102,17 +143,19 @@ const initialColorVal =
     : "paint";
 
 const state = {
-  appMode: "inspect", // "inspect" | "diff" | "lint"
+  appMode: "inspect", // "inspect" | "diff" | "lint" | "edit"
   blueprintFiles: [],
   uploadedBlueprints: [], // [{ blueprint_id, name }]
   activeScene: null,
   activeDiff: null,
   activeLint: null,
+  activeWorkspace: null,
   lastLoadPath: null,
   lastUploadFile: null,
   hiddenConstructs: new Set(),
   hiddenDiffConstructs: new Set(),
   hiddenLintConstructs: new Set(),
+  hiddenEditConstructs: new Set(),
   renderMode: dom.renderModeSelect?.value === "box" ? "box" : "mesh",
   inspectColorMode: initialColorVal,
   diffColorMode: "diff",
@@ -139,8 +182,10 @@ const state = {
   diffBaseKey: "",
   diffTargetKey: "",
   diffSelectorsTouched: false,
+  activeDiffSource: { kind: "blueprint", workspaceId: null },
   lintTargetKey: "",
   lintTargetTouched: false,
+  activeLintSource: { kind: "blueprint", workspaceId: null },
   lintGroupFilter: dom.lintGroupFilter?.value || "all",
   lintSearchQuery: dom.lintSearch?.value || "",
   lintClickBehavior: dom.lintClickBehavior?.value || "focus3d",
@@ -155,12 +200,38 @@ const state = {
   activeSceneSeq: 0,
   activeMeshGuids: [],
   detailLoadSeq: 0,
+  editSourceKey: "",
+  editSourceTouched: false,
+  editActiveConstructIndex: 0,
+  editTool: dom.editToolSelect?.value || "place",
+  editOverwrite: Boolean(dom.editOverwrite?.checked),
+  editRotationIndex: 0,
+  editColorIndex: 0,
+  editMirror: {
+    enabled: Boolean(dom.editMirrorEnabled?.checked),
+    axis: dom.editMirrorAxis?.value || "x",
+    plane: Number.isFinite(Number(dom.editMirrorPlane?.value))
+      ? Number(dom.editMirrorPlane?.value)
+      : 0,
+  },
+  editBoxCornerA: null,
+  editBoxCornerB: null,
+  editPaletteLoadedEpoch: -1,
+  editPaletteItems: [],
+  editPaletteCategories: [],
+  editRefitMaterials: [],
+  editSelectedBlock: null,
+  editPaletteSearchTimer: null,
+  editPaletteSeq: 0,
+  editOpSeq: 0,
+  editOpInFlight: false,
 };
 
 const ui = new UIController(dom);
 
 const viewport = new Viewport(dom.viewportWrap, {
   onSelectBlock: handleSelectBlock,
+  onEditClick: handleEditClick,
 });
 
 const slicer = new Slicer(
@@ -242,7 +313,9 @@ function syncLegends() {
       ? Boolean(state.activeDiff)
       : state.appMode === "lint"
         ? Boolean(state.activeLint)
-        : Boolean(state.activeScene);
+        : state.appMode === "edit"
+          ? Boolean(state.activeWorkspace?.scene)
+          : Boolean(state.activeScene);
   const showArmour = hasScene && state.colorMode === "armour";
   const showDiff =
     state.appMode === "diff" &&
@@ -274,6 +347,12 @@ function syncEmptyOverlayCopy() {
       desc.textContent =
         "Pick a blueprint in the left panel, configure rules, and click Run Vulnerability Lint.";
     }
+  } else if (state.appMode === "edit") {
+    if (heading) heading.textContent = "Ready to edit";
+    if (desc) {
+      desc.textContent =
+        "Open a blueprint copy or start a New Blank craft in the left panel to begin editing.";
+    }
   } else {
     if (heading) heading.textContent = "Ready to inspect";
     if (desc) {
@@ -287,6 +366,7 @@ function syncModeChrome() {
   const isInspect = state.appMode === "inspect";
   const isDiff = state.appMode === "diff";
   const isLint = state.appMode === "lint";
+  const isEdit = state.appMode === "edit";
 
   if (dom.appModeInspect) {
     dom.appModeInspect.classList.toggle("active", isInspect);
@@ -300,9 +380,14 @@ function syncModeChrome() {
     dom.appModeLint.classList.toggle("active", isLint);
     dom.appModeLint.setAttribute("aria-selected", String(isLint));
   }
+  if (dom.appModeEdit) {
+    dom.appModeEdit.classList.toggle("active", isEdit);
+    dom.appModeEdit.setAttribute("aria-selected", String(isEdit));
+  }
 
   dom.diffPanel?.classList.toggle("hidden", !isDiff);
   dom.lintPanel?.classList.toggle("hidden", !isLint);
+  dom.editPanel?.classList.toggle("hidden", !isEdit);
 
   const inspectSections = document.querySelectorAll(".inspect-section");
   for (const sec of inspectSections) {
@@ -392,6 +477,131 @@ function refreshLintSelector(preferredKey = null) {
   );
 }
 
+function refreshEditSourceSelector(preferredKey = null) {
+  const candidate =
+    preferredKey !== null
+      ? preferredKey
+      : dom.editSourceSelect?.value || state.editSourceKey;
+  state.editSourceKey = ui.populateEditSourceSelector(
+    state.blueprintFiles,
+    state.uploadedBlueprints,
+    candidate
+  );
+}
+
+function getEditMirrorPayload() {
+  const axis =
+    state.editMirror.axis === "y" || state.editMirror.axis === "z"
+      ? state.editMirror.axis
+      : "x";
+  const rawPlane = Number(state.editMirror.plane);
+  const plane = Number.isFinite(rawPlane) ? rawPlane : 0;
+  return {
+    enabled: Boolean(state.editMirror.enabled),
+    axis,
+    plane,
+  };
+}
+
+function syncViewportEditConfig() {
+  const active =
+    state.appMode === "edit" && Boolean(state.activeWorkspace?.scene);
+  viewport.setEditConfig({
+    active,
+    tool: state.editTool,
+    activeConstructIndex: state.editActiveConstructIndex,
+    constructs: state.activeWorkspace?.scene?.constructs || [],
+    selectedBlock: state.editSelectedBlock,
+    rotationIndex: state.editRotationIndex,
+    overwrite: state.editOverwrite,
+    mirror: getEditMirrorPayload(),
+    boxCornerA: state.editBoxCornerA,
+    boxCornerB: state.editBoxCornerB,
+  });
+}
+
+function syncEditChrome(forceFilename = false) {
+  ui.updateEditWorkspaceChrome(state.activeWorkspace, {
+    rotationIndex: state.editRotationIndex,
+    boxCornerA: state.editBoxCornerA,
+    boxCornerB: state.editBoxCornerB,
+    forceFilename,
+  });
+}
+
+function selectEditBlock(item) {
+  if (!item?.guid) return;
+  state.editSelectedBlock = item;
+  ui.renderEditBlockPalette(state.editPaletteItems, {
+    selectedGuid: item.guid,
+    onSelectItem: selectEditBlock,
+  });
+  syncViewportEditConfig();
+}
+
+function rotateEditSelection(axis, steps) {
+  state.editRotationIndex = rotateBlr90(state.editRotationIndex, axis, steps);
+  syncEditChrome(false);
+  syncViewportEditConfig();
+}
+
+async function loadEditPalette({ q = null, category = null } = {}) {
+  state.editPaletteSeq += 1;
+  const seq = state.editPaletteSeq;
+  const epoch = state.catalogEpoch;
+
+  const query = q !== null ? q : dom.editBlockSearch?.value || "";
+  const cat = category !== null ? category : dom.editBlockCategory?.value || "";
+
+  try {
+    const data = await getCatalogPalette({
+      q: query,
+      category: cat,
+      limit: 120,
+    });
+    if (seq !== state.editPaletteSeq || epoch !== state.catalogEpoch) return;
+
+    const items = Array.isArray(data?.items) ? data.items : [];
+    state.editPaletteItems = items;
+
+    const isFirstLoad = state.editPaletteLoadedEpoch !== epoch;
+    if (isFirstLoad) {
+      state.editPaletteLoadedEpoch = epoch;
+      state.editPaletteCategories = Array.isArray(data?.categories)
+        ? data.categories
+        : [];
+      state.editRefitMaterials = Array.isArray(data?.refit_materials)
+        ? data.refit_materials
+        : [];
+      ui.populateEditPaletteCategories(state.editPaletteCategories);
+      ui.populateEditRefitMaterials(state.editRefitMaterials);
+    }
+
+    if (!state.editSelectedBlock && items.length > 0) {
+      const preferred =
+        items.find(
+          (it) =>
+            it.category === "Core_Structural" &&
+            Array.isArray(it.extents) &&
+            it.extents[0] === 1 &&
+            it.extents[1] === 1 &&
+            it.extents[2] === 1
+        ) || items[0];
+      state.editSelectedBlock = preferred;
+    }
+
+    ui.renderEditBlockPalette(items, {
+      selectedGuid: state.editSelectedBlock?.guid || null,
+      onSelectItem: selectEditBlock,
+    });
+    syncViewportEditConfig();
+  } catch (err) {
+    if (seq !== state.editPaletteSeq || epoch !== state.catalogEpoch) return;
+    ui.renderEditBlockPalette([]);
+    ui.setStatus(`Palette load failed: ${err?.message || err}`, "error");
+  }
+}
+
 function recordUploadedBlueprint(sceneData, fallbackName = null) {
   if (!sceneData?.blueprint_id) return;
   const entry = {
@@ -416,7 +626,9 @@ function refreshVisibilityAndMetrics() {
       ? state.hiddenDiffConstructs
       : state.appMode === "lint"
         ? state.hiddenLintConstructs
-        : state.hiddenConstructs;
+        : state.appMode === "edit"
+          ? state.hiddenEditConstructs
+          : state.hiddenConstructs;
   const statusFilter =
     state.appMode === "diff"
       ? state.diffFilters
@@ -682,10 +894,12 @@ async function handleSelectBlock(constructIndex, blockIndex, globalIdx) {
     return;
   }
 
+  const targetScene =
+    state.appMode === "edit" ? state.activeWorkspace?.scene : state.activeScene;
   if (
     constructIndex === null ||
     blockIndex === null ||
-    !state.activeScene?.blueprint_id
+    !targetScene?.blueprint_id
   ) {
     ui.clearInspector();
     dom.inspectorPane?.classList.remove("inspector-open");
@@ -696,7 +910,7 @@ async function handleSelectBlock(constructIndex, blockIndex, globalIdx) {
   ui.renderInspectorLoading();
   try {
     const detail = await getBlockDetail(
-      state.activeScene.blueprint_id,
+      targetScene.blueprint_id,
       constructIndex,
       blockIndex
     );
@@ -990,6 +1204,115 @@ function displayLintScene(lintData, resetHidden = false) {
   }
 }
 
+function displayEditScene(
+  wsData,
+  { preserveCamera = false, resetHidden = false } = {}
+) {
+  state.activeSceneSeq += 1;
+  const activeSeq = state.activeSceneSeq;
+  state.detailLoadSeq += 1;
+
+  if (resetHidden) {
+    state.hiddenEditConstructs = new Set();
+  }
+
+  ui.clearInspector();
+  dom.inspectorPane?.classList.remove("inspector-open");
+  viewport.clearRelatedHighlights();
+  viewport.clearArmorRayIndicators();
+
+  const sceneData = wsData?.scene || null;
+  if (!wsData || !sceneData) {
+    state.activeMeshGuids = [];
+    slicer.setSceneData(null, null, null);
+    viewport.setSliceCameraMode({ enabled: false });
+    viewport.setEditConfig({ active: false });
+    viewport.clearScene();
+    syncLegends();
+    ui.setActiveBlueprintName(null);
+    ui.renderConstructTree([], state.hiddenEditConstructs, handleToggleConstruct);
+    ui.setStatusMetrics(0, 0, viewport.getCameraMode(), slicer.getState());
+    syncEditChrome(false);
+    return;
+  }
+
+  const editTitle = `${wsData.name || sceneData.name || "Workspace"} [Edit]`;
+  ui.setActiveBlueprintName(editTitle, sceneData.game_version || null);
+  ui.renderConstructTree(
+    sceneData.constructs,
+    state.hiddenEditConstructs,
+    handleToggleConstruct
+  );
+
+  const prevSlice = slicer.getState();
+  slicer.setSceneData(
+    sceneData.summary?.bounds_min,
+    sceneData.summary?.bounds_max,
+    sceneData.instances
+  );
+  if (preserveCamera && prevSlice.enabled) {
+    slicer.sliceToCoordinate(prevSlice.axis, prevSlice.value, prevSlice.mode, {
+      silent: true,
+    });
+  }
+
+  syncColorModeControl();
+
+  viewport.loadScene(sceneData, {
+    renderMode: state.renderMode,
+    colorMode: state.colorMode,
+    gridVisible: dom.toggleGrid ? dom.toggleGrid.checked : true,
+    comVisible: dom.toggleCom ? dom.toggleCom.checked : false,
+    preserveCamera,
+  });
+
+  syncViewportEditConfig();
+  refreshVisibilityAndMetrics();
+
+  const totalBlocks = sceneData.summary?.total_blocks?.toLocaleString() ?? "0";
+  const meshGuids = extractMeshGuids(sceneData);
+  state.activeMeshGuids = meshGuids;
+
+  const opLabel = wsData.last_op?.label || null;
+  const skipped = Number(wsData.last_op?.skipped ?? 0);
+  const skippedSuffix =
+    skipped > 0 ? ` (${skipped.toLocaleString()} skipped due to collision)` : "";
+  const statusBase = opLabel
+    ? `${opLabel}${skippedSuffix} · ${totalBlocks} blocks`
+    : `Editing "${wsData.name || sceneData.name || "Workspace"}" (${totalBlocks} blocks)`;
+  const statusTone = skipped > 0 ? "warn" : "ok";
+
+  if (meshGuids.length > 0) {
+    loadMeshesForScene(sceneData, meshGuids, activeSeq, editTitle, {
+      text: statusBase,
+      tone: statusTone,
+    });
+  } else {
+    ui.setStatus(statusBase, statusTone);
+  }
+}
+
+function applyWorkspaceResponse(
+  wsData,
+  { preserveCamera = true, resetHidden = false, forceFilename = false } = {}
+) {
+  state.activeWorkspace = wsData;
+  const constructs = wsData?.scene?.constructs || [];
+  state.editActiveConstructIndex = ui.populateEditConstructSelector(
+    constructs,
+    state.editActiveConstructIndex
+  );
+  state.editColorIndex = ui.populateEditColorSelector(
+    wsData?.scene?.palette,
+    state.editColorIndex
+  );
+  syncEditChrome(forceFilename);
+
+  if (state.appMode === "edit") {
+    displayEditScene(wsData, { preserveCamera, resetHidden });
+  }
+}
+
 function applyLoadedScene(sceneData) {
   state.activeScene = sceneData;
   if (state.appMode === "inspect") {
@@ -999,12 +1322,22 @@ function applyLoadedScene(sceneData) {
 
 function setAppMode(mode) {
   const nextMode =
-    mode === "diff" ? "diff" : mode === "lint" ? "lint" : "inspect";
+    mode === "diff"
+      ? "diff"
+      : mode === "lint"
+        ? "lint"
+        : mode === "edit"
+          ? "edit"
+          : "inspect";
   if (state.appMode === nextMode) return;
 
   if (state.lintAutoRerunTimer !== null) {
     clearTimeout(state.lintAutoRerunTimer);
     state.lintAutoRerunTimer = null;
+  }
+
+  if (state.appMode === "edit" && nextMode !== "edit") {
+    viewport.setEditConfig({ active: false });
   }
 
   state.appMode = nextMode;
@@ -1046,6 +1379,31 @@ function setAppMode(mode) {
         "info"
       );
     }
+  } else if (nextMode === "edit") {
+    let preferredSource = state.editSourceKey || null;
+    if (
+      (!preferredSource || (!state.activeWorkspace && !state.editSourceTouched)) &&
+      state.activeScene
+    ) {
+      preferredSource = getActiveInspectSelectionKey() || preferredSource;
+    }
+    refreshEditSourceSelector(preferredSource);
+    if (state.editPaletteLoadedEpoch !== state.catalogEpoch) {
+      loadEditPalette();
+    }
+    if (state.activeWorkspace) {
+      applyWorkspaceResponse(state.activeWorkspace, {
+        preserveCamera: false,
+        resetHidden: false,
+        forceFilename: false,
+      });
+    } else {
+      displayEditScene(null, { preserveCamera: false, resetHidden: false });
+      ui.setStatus(
+        "Edit mode: open a blueprint copy or start a New Blank craft.",
+        "info"
+      );
+    }
   } else {
     if (state.inspectReloadPending && state.lastLoadPath) {
       state.inspectReloadPending = false;
@@ -1070,7 +1428,9 @@ function handleToggleConstruct(constructIndex, visible) {
       ? state.hiddenDiffConstructs
       : state.appMode === "lint"
         ? state.hiddenLintConstructs
-        : state.hiddenConstructs;
+        : state.appMode === "edit"
+          ? state.hiddenEditConstructs
+          : state.hiddenConstructs;
   if (visible) {
     hiddenSet.delete(constructIndex);
   } else {
@@ -1119,6 +1479,7 @@ async function handleUploadFile(file) {
         refreshDiffSelectors(state.diffBaseKey, uploadedKey);
       }
       refreshLintSelector();
+      refreshEditSourceSelector();
       state.diffSelectorsTouched = true;
       ui.setStatus(
         `Uploaded "${sceneData.name || file.name}" - available in Compare selectors.`,
@@ -1130,6 +1491,7 @@ async function handleUploadFile(file) {
     if (state.appMode === "lint") {
       refreshLintSelector(uploadedKey);
       refreshDiffSelectors();
+      refreshEditSourceSelector();
       state.lintTargetTouched = true;
       ui.setStatus(
         `Uploaded "${sceneData.name || file.name}" - selected in Lint target selector.`,
@@ -1138,8 +1500,21 @@ async function handleUploadFile(file) {
       return;
     }
 
+    if (state.appMode === "edit") {
+      refreshEditSourceSelector(uploadedKey);
+      refreshDiffSelectors();
+      refreshLintSelector();
+      state.editSourceTouched = true;
+      ui.setStatus(
+        `Uploaded "${sceneData.name || file.name}" - click Open Copy to edit.`,
+        "ok"
+      );
+      return;
+    }
+
     refreshDiffSelectors();
     refreshLintSelector();
+    refreshEditSourceSelector();
     if (seq !== state.sceneLoadSeq) return;
     state.lastLoadPath = null;
     state.lastUploadFile = file;
@@ -1239,9 +1614,69 @@ function scheduleLintAutoRerun() {
   state.lintAutoRerunTimer = setTimeout(() => {
     state.lintAutoRerunTimer = null;
     if (state.appMode === "lint" && state.activeLint) {
-      handleRunLint();
+      if (
+        state.activeLintSource?.kind === "workspace" &&
+        state.activeWorkspace?.workspace_id &&
+        state.activeLintSource.workspaceId === state.activeWorkspace.workspace_id
+      ) {
+        rerunWorkspaceLintInPlace();
+      } else {
+        handleRunLint();
+      }
     }
   }, 160);
+}
+
+async function rerunWorkspaceLintInPlace() {
+  const ws = state.activeWorkspace;
+  if (!ws?.workspace_id) return;
+  state.lintLoadSeq += 1;
+  const seq = state.lintLoadSeq;
+  const epoch = state.catalogEpoch;
+  ui.setStatus("Re-running workspace vulnerability lint...", "info");
+  try {
+    const lintData = await lintEditorWorkspace(
+      ws.workspace_id,
+      collectLintRequestOptions()
+    );
+    if (seq !== state.lintLoadSeq || epoch !== state.catalogEpoch) return;
+    state.activeLint = lintData;
+    state.hiddenLintConstructs = new Set();
+    state.lintColorMode = "lint";
+    state.selectedLintFindingId = null;
+    state.selectedLintFinding = null;
+    if (state.appMode === "lint") {
+      displayLintScene(lintData, true);
+    }
+  } catch (err) {
+    if (seq !== state.lintLoadSeq || epoch !== state.catalogEpoch) return;
+    ui.setStatus(`Workspace lint failed: ${err?.message || err}`, "error");
+  }
+}
+
+async function rerunWorkspaceDiffInPlace() {
+  const ws = state.activeWorkspace;
+  if (!ws?.workspace_id) return;
+  state.diffLoadSeq += 1;
+  const seq = state.diffLoadSeq;
+  const epoch = state.catalogEpoch;
+  ui.setStatus("Re-running workspace diff vs original...", "info");
+  try {
+    const alignOrigin = dom.diffAlignOrigin
+      ? Boolean(dom.diffAlignOrigin.checked)
+      : false;
+    const diffData = await diffEditorWorkspace(ws.workspace_id, alignOrigin);
+    if (seq !== state.diffLoadSeq || epoch !== state.catalogEpoch) return;
+    state.activeDiff = diffData;
+    state.hiddenDiffConstructs = new Set();
+    state.diffColorMode = "diff";
+    if (state.appMode === "diff") {
+      displayDiffScene(diffData, true);
+    }
+  } catch (err) {
+    if (seq !== state.diffLoadSeq || epoch !== state.catalogEpoch) return;
+    ui.setStatus(`Workspace diff failed: ${err?.message || err}`, "error");
+  }
 }
 
 async function handleRunLint() {
@@ -1250,6 +1685,7 @@ async function handleRunLint() {
     state.lintAutoRerunTimer = null;
   }
 
+  state.activeLintSource = { kind: "blueprint", workspaceId: null };
   const targetKey = dom.lintTargetSelect?.value || state.lintTargetKey;
   state.lintTargetKey = targetKey;
 
@@ -1291,6 +1727,588 @@ async function handleRunLint() {
   }
 }
 
+async function handleOpenEditCopy() {
+  if (state.editOpInFlight) return;
+  const sourceKey = dom.editSourceSelect?.value || state.editSourceKey;
+  state.editSourceKey = sourceKey;
+  const sel = parseDiffSelection(sourceKey);
+  if (!sel) {
+    ui.setStatus("Select a blueprint to open in the CAD editor.", "warn");
+    return;
+  }
+
+  state.editOpSeq += 1;
+  const seq = state.editOpSeq;
+  const epoch = state.catalogEpoch;
+  state.editOpInFlight = true;
+  if (dom.btnEditOpen) dom.btnEditOpen.disabled = true;
+  if (dom.btnEditBlank) dom.btnEditBlank.disabled = true;
+
+  ui.setStatus("Opening editable copy...", "info");
+  try {
+    const wsData = await openEditorWorkspace({
+      path: sel.path,
+      blueprint_id: sel.blueprint_id,
+      blank: false,
+      include_instances: true,
+    });
+    if (seq !== state.editOpSeq || epoch !== state.catalogEpoch) return;
+    state.editActiveConstructIndex = 0;
+    state.editBoxCornerA = null;
+    state.editBoxCornerB = null;
+    applyWorkspaceResponse(wsData, {
+      preserveCamera: false,
+      resetHidden: true,
+      forceFilename: true,
+    });
+  } catch (err) {
+    if (seq !== state.editOpSeq || epoch !== state.catalogEpoch) return;
+    ui.setStatus(`Failed to open editor copy: ${err?.message || err}`, "error");
+  } finally {
+    if (seq === state.editOpSeq) {
+      state.editOpInFlight = false;
+      if (dom.btnEditOpen) dom.btnEditOpen.disabled = false;
+      if (dom.btnEditBlank) dom.btnEditBlank.disabled = false;
+    }
+  }
+}
+
+async function handleNewBlankWorkspace() {
+  if (state.editOpInFlight) return;
+  state.editOpSeq += 1;
+  const seq = state.editOpSeq;
+  const epoch = state.catalogEpoch;
+  state.editOpInFlight = true;
+  if (dom.btnEditOpen) dom.btnEditOpen.disabled = true;
+  if (dom.btnEditBlank) dom.btnEditBlank.disabled = true;
+
+  ui.setStatus("Creating blank CAD workspace...", "info");
+  try {
+    const wsData = await openEditorWorkspace({
+      blank: true,
+      name: "New Blueprint",
+      include_instances: true,
+    });
+    if (seq !== state.editOpSeq || epoch !== state.catalogEpoch) return;
+    state.editActiveConstructIndex = 0;
+    state.editBoxCornerA = null;
+    state.editBoxCornerB = null;
+    applyWorkspaceResponse(wsData, {
+      preserveCamera: false,
+      resetHidden: true,
+      forceFilename: true,
+    });
+  } catch (err) {
+    if (seq !== state.editOpSeq || epoch !== state.catalogEpoch) return;
+    ui.setStatus(`Failed to create blank craft: ${err?.message || err}`, "error");
+  } finally {
+    if (seq === state.editOpSeq) {
+      state.editOpInFlight = false;
+      if (dom.btnEditOpen) dom.btnEditOpen.disabled = false;
+      if (dom.btnEditBlank) dom.btnEditBlank.disabled = false;
+    }
+  }
+}
+
+async function executeEditorOp(op) {
+  if (state.editOpInFlight) return null;
+  const ws = state.activeWorkspace;
+  if (!ws?.workspace_id) {
+    ui.setStatus("Open a blueprint copy or New Blank craft first.", "warn");
+    return null;
+  }
+
+  state.editOpSeq += 1;
+  const seq = state.editOpSeq;
+  const epoch = state.catalogEpoch;
+  state.editOpInFlight = true;
+
+  try {
+    const wsData = await applyEditorOp(ws.workspace_id, op, true);
+    if (seq !== state.editOpSeq || epoch !== state.catalogEpoch) return null;
+    applyWorkspaceResponse(wsData, {
+      preserveCamera: true,
+      resetHidden: false,
+      forceFilename: false,
+    });
+    return wsData;
+  } catch (err) {
+    if (seq !== state.editOpSeq || epoch !== state.catalogEpoch) return null;
+    ui.setStatus(`Edit failed: ${err?.message || err}`, "error");
+    return null;
+  } finally {
+    if (seq === state.editOpSeq) {
+      state.editOpInFlight = false;
+    }
+  }
+}
+
+async function handleEditUndo() {
+  if (state.editOpInFlight) return;
+  const ws = state.activeWorkspace;
+  if (!ws?.workspace_id || !ws.can_undo) return;
+
+  state.editOpSeq += 1;
+  const seq = state.editOpSeq;
+  const epoch = state.catalogEpoch;
+  state.editOpInFlight = true;
+  if (dom.btnEditUndo) dom.btnEditUndo.disabled = true;
+
+  try {
+    const wsData = await undoEditorWorkspace(ws.workspace_id, true);
+    if (seq !== state.editOpSeq || epoch !== state.catalogEpoch) return;
+    applyWorkspaceResponse(wsData, {
+      preserveCamera: true,
+      resetHidden: false,
+      forceFilename: false,
+    });
+  } catch (err) {
+    if (seq !== state.editOpSeq || epoch !== state.catalogEpoch) return;
+    ui.setStatus(`Undo failed: ${err?.message || err}`, "error");
+  } finally {
+    if (seq === state.editOpSeq) {
+      state.editOpInFlight = false;
+    }
+    syncEditChrome(false);
+  }
+}
+
+async function handleEditRedo() {
+  if (state.editOpInFlight) return;
+  const ws = state.activeWorkspace;
+  if (!ws?.workspace_id || !ws.can_redo) return;
+
+  state.editOpSeq += 1;
+  const seq = state.editOpSeq;
+  const epoch = state.catalogEpoch;
+  state.editOpInFlight = true;
+  if (dom.btnEditRedo) dom.btnEditRedo.disabled = true;
+
+  try {
+    const wsData = await redoEditorWorkspace(ws.workspace_id, true);
+    if (seq !== state.editOpSeq || epoch !== state.catalogEpoch) return;
+    applyWorkspaceResponse(wsData, {
+      preserveCamera: true,
+      resetHidden: false,
+      forceFilename: false,
+    });
+  } catch (err) {
+    if (seq !== state.editOpSeq || epoch !== state.catalogEpoch) return;
+    ui.setStatus(`Redo failed: ${err?.message || err}`, "error");
+  } finally {
+    if (seq === state.editOpSeq) {
+      state.editOpInFlight = false;
+    }
+    syncEditChrome(false);
+  }
+}
+
+async function handleEditClick(info) {
+  if (state.appMode !== "edit" || !info) return;
+  const ws = state.activeWorkspace;
+  if (!ws?.workspace_id) {
+    ui.setStatus("Open a blueprint copy or start a New Blank craft first.", "warn");
+    return;
+  }
+
+  const { tool, constructIndex, blockIndex, hitPosition, placePosition } = info;
+  const mirror = getEditMirrorPayload();
+
+  if (tool === "place") {
+    if (!state.editSelectedBlock?.guid) {
+      ui.setStatus("Choose a block from the palette first.", "warn");
+      return;
+    }
+    if (!Array.isArray(placePosition)) return;
+    await executeEditorOp({
+      type: "place_blocks",
+      construct_index: state.editActiveConstructIndex,
+      blocks: [
+        {
+          guid: state.editSelectedBlock.guid,
+          position: placePosition,
+          rotation_index: state.editRotationIndex,
+          color_index: state.editColorIndex,
+        },
+      ],
+      overwrite: Boolean(state.editOverwrite),
+      mirror,
+    });
+    return;
+  }
+
+  if (tool === "delete") {
+    if (constructIndex === null || blockIndex === null) return;
+    await executeEditorOp({
+      type: "delete_blocks",
+      construct_index: constructIndex,
+      block_indices: [blockIndex],
+      mirror,
+    });
+    return;
+  }
+
+  if (tool === "paint") {
+    if (constructIndex === null || blockIndex === null) return;
+    await executeEditorOp({
+      type: "paint_region",
+      construct_index: constructIndex,
+      color_index: state.editColorIndex,
+      block_indices: [blockIndex],
+      mirror,
+    });
+    return;
+  }
+
+  if (tool === "eyedropper") {
+    const bpId = ws.scene?.blueprint_id;
+    if (constructIndex === null || blockIndex === null || !bpId) return;
+    state.detailLoadSeq += 1;
+    const seq = state.detailLoadSeq;
+    try {
+      const detail = await getBlockDetail(bpId, constructIndex, blockIndex);
+      if (seq !== state.detailLoadSeq || state.appMode !== "edit") return;
+      if (Number.isInteger(detail.construct_index)) {
+        state.editActiveConstructIndex = ui.populateEditConstructSelector(
+          ws.scene?.constructs || [],
+          detail.construct_index
+        );
+      }
+      if (Number.isInteger(detail.rotation_index)) {
+        state.editRotationIndex = detail.rotation_index;
+      }
+      if (Number.isInteger(detail.color_index)) {
+        state.editColorIndex = ui.populateEditColorSelector(
+          ws.scene?.palette,
+          detail.color_index
+        );
+      }
+      if (detail.guid) {
+        const matched = state.editPaletteItems.find(
+          (item) => item.guid === detail.guid
+        );
+        const sn = Array.isArray(detail.size_neg) ? detail.size_neg : [0, 0, 0];
+        const sp = Array.isArray(detail.size_pos) ? detail.size_pos : [0, 0, 0];
+        state.editSelectedBlock = matched || {
+          guid: detail.guid,
+          display_name: detail.display_name || detail.guid,
+          category: detail.category || "",
+          category_label: detail.category_label || "",
+          material_group: detail.material_group || "",
+          cost: detail.cost ?? 0,
+          weight: detail.weight ?? 0,
+          health: detail.health ?? 0,
+          armour_class: detail.armour_class ?? 0,
+          size_neg: sn,
+          size_pos: sp,
+          extents: [
+            Math.abs(sn[0]) + Math.abs(sp[0]) + 1,
+            Math.abs(sn[1]) + Math.abs(sp[1]) + 1,
+            Math.abs(sn[2]) + Math.abs(sp[2]) + 1,
+          ],
+          mesh_guid: detail.mesh_guid || null,
+          mirror_lateral_guid: detail.mirror_lateral_guid || null,
+          mirror_vertical_guid: detail.mirror_vertical_guid || null,
+        };
+        ui.renderEditBlockPalette(state.editPaletteItems, {
+          selectedGuid: state.editSelectedBlock.guid,
+          onSelectItem: selectEditBlock,
+        });
+      }
+      syncEditChrome(false);
+      syncViewportEditConfig();
+      ui.setStatus(
+        `Picked "${detail.display_name || detail.guid}" (BLR ${state.editRotationIndex}, Color #${state.editColorIndex})`,
+        "ok"
+      );
+    } catch (err) {
+      if (seq !== state.detailLoadSeq) return;
+      ui.setStatus(`Eyedropper failed: ${err?.message || err}`, "error");
+    }
+    return;
+  }
+
+  if (tool === "box_fill" || tool === "box_hollow" || tool === "box_delete") {
+    const corner =
+      tool === "box_delete"
+        ? hitPosition || placePosition
+        : placePosition || hitPosition;
+    if (!Array.isArray(corner)) return;
+
+    if (!state.editBoxCornerA || (state.editBoxCornerA && state.editBoxCornerB)) {
+      state.editBoxCornerA = corner.slice(0, 3);
+      state.editBoxCornerB = null;
+      syncEditChrome(false);
+      syncViewportEditConfig();
+      ui.setStatus(
+        `Box corner A set at (${corner[0]}, ${corner[1]}, ${corner[2]}). Click corner B or press Escape to clear.`,
+        "info"
+      );
+      return;
+    }
+
+    const cornerA = state.editBoxCornerA;
+    const cornerB = corner.slice(0, 3);
+    state.editBoxCornerB = cornerB;
+    syncEditChrome(false);
+    syncViewportEditConfig();
+
+    const minPos = [
+      Math.min(cornerA[0], cornerB[0]),
+      Math.min(cornerA[1], cornerB[1]),
+      Math.min(cornerA[2], cornerB[2]),
+    ];
+    const maxPos = [
+      Math.max(cornerA[0], cornerB[0]),
+      Math.max(cornerA[1], cornerB[1]),
+      Math.max(cornerA[2], cornerB[2]),
+    ];
+
+    if (tool === "box_delete") {
+      await executeEditorOp({
+        type: "delete_region",
+        construct_index: state.editActiveConstructIndex,
+        min_pos: minPos,
+        max_pos: maxPos,
+        mirror,
+      });
+      state.editBoxCornerA = null;
+      state.editBoxCornerB = null;
+      syncEditChrome(false);
+      syncViewportEditConfig();
+      return;
+    }
+
+    if (!state.editSelectedBlock?.guid) {
+      ui.setStatus("Choose a block from the palette to fill the box.", "warn");
+      return;
+    }
+
+    await executeEditorOp({
+      type: "fill_box",
+      construct_index: state.editActiveConstructIndex,
+      min_pos: minPos,
+      max_pos: maxPos,
+      guid: state.editSelectedBlock.guid,
+      rotation_index: state.editRotationIndex,
+      color_index: state.editColorIndex,
+      overwrite: Boolean(state.editOverwrite),
+      hollow: tool === "box_hollow",
+      mirror,
+    });
+  }
+}
+
+async function handleEditRefit() {
+  const ws = state.activeWorkspace;
+  if (!ws?.workspace_id) {
+    ui.setStatus("Open a blueprint copy first to refit materials.", "warn");
+    return;
+  }
+
+  const fromMaterial = dom.editRefitFrom?.value || "";
+  const toMaterial = dom.editRefitTo?.value || "";
+  if (!fromMaterial || !toMaterial) {
+    ui.setStatus("Select both source and target materials.", "warn");
+    return;
+  }
+  if (fromMaterial === toMaterial) {
+    ui.setStatus("Choose a different target material for refit.", "warn");
+    return;
+  }
+
+  const useBox = Boolean(dom.editRefitUseBox?.checked);
+  let minPos = null;
+  let maxPos = null;
+  if (useBox) {
+    if (!state.editBoxCornerA || !state.editBoxCornerB) {
+      ui.setStatus(
+        "Select a 2-corner box first, or uncheck 'Selected box only'.",
+        "warn"
+      );
+      return;
+    }
+    minPos = [
+      Math.min(state.editBoxCornerA[0], state.editBoxCornerB[0]),
+      Math.min(state.editBoxCornerA[1], state.editBoxCornerB[1]),
+      Math.min(state.editBoxCornerA[2], state.editBoxCornerB[2]),
+    ];
+    maxPos = [
+      Math.max(state.editBoxCornerA[0], state.editBoxCornerB[0]),
+      Math.max(state.editBoxCornerA[1], state.editBoxCornerB[1]),
+      Math.max(state.editBoxCornerA[2], state.editBoxCornerB[2]),
+    ];
+  }
+
+  await executeEditorOp({
+    type: "refit_material",
+    construct_index: state.editActiveConstructIndex,
+    from_material: fromMaterial,
+    to_material: toMaterial,
+    min_pos: minPos,
+    max_pos: maxPos,
+  });
+}
+
+async function handleEditPreviewDiff() {
+  const ws = state.activeWorkspace;
+  if (!ws?.workspace_id) {
+    ui.setStatus("Open a workspace first to diff against the original.", "warn");
+    return;
+  }
+
+  state.diffLoadSeq += 1;
+  const seq = state.diffLoadSeq;
+  const epoch = state.catalogEpoch;
+  if (dom.btnEditPreviewDiff) dom.btnEditPreviewDiff.disabled = true;
+
+  ui.setStatus("Computing live diff vs original...", "info");
+  try {
+    if (dom.diffAlignOrigin) {
+      dom.diffAlignOrigin.checked = false;
+    }
+    const diffData = await diffEditorWorkspace(ws.workspace_id, false);
+    if (seq !== state.diffLoadSeq || epoch !== state.catalogEpoch) return;
+
+    state.activeDiff = diffData;
+    state.activeDiffSource = { kind: "workspace", workspaceId: ws.workspace_id };
+    state.hiddenDiffConstructs = new Set();
+    state.diffColorMode = "diff";
+    if (state.appMode === "edit") {
+      setAppMode("diff");
+    }
+  } catch (err) {
+    if (seq !== state.diffLoadSeq || epoch !== state.catalogEpoch) return;
+    ui.setStatus(`Workspace diff failed: ${err?.message || err}`, "error");
+  } finally {
+    if (dom.btnEditPreviewDiff && seq === state.diffLoadSeq) {
+      dom.btnEditPreviewDiff.disabled = !state.activeWorkspace;
+    }
+  }
+}
+
+async function handleEditPreviewLint() {
+  const ws = state.activeWorkspace;
+  if (!ws?.workspace_id) {
+    ui.setStatus("Open a workspace first to lint edits.", "warn");
+    return;
+  }
+
+  state.lintLoadSeq += 1;
+  const seq = state.lintLoadSeq;
+  const epoch = state.catalogEpoch;
+  if (dom.btnEditPreviewLint) dom.btnEditPreviewLint.disabled = true;
+
+  ui.setStatus("Running live vulnerability lint on workspace...", "info");
+  try {
+    const lintData = await lintEditorWorkspace(
+      ws.workspace_id,
+      collectLintRequestOptions()
+    );
+    if (seq !== state.lintLoadSeq || epoch !== state.catalogEpoch) return;
+
+    state.activeLint = lintData;
+    state.activeLintSource = { kind: "workspace", workspaceId: ws.workspace_id };
+    state.hiddenLintConstructs = new Set();
+    state.lintColorMode = "lint";
+    state.selectedLintFindingId = null;
+    state.selectedLintFinding = null;
+    if (state.appMode === "edit") {
+      setAppMode("lint");
+    }
+  } catch (err) {
+    if (seq !== state.lintLoadSeq || epoch !== state.catalogEpoch) return;
+    ui.setStatus(`Workspace lint failed: ${err?.message || err}`, "error");
+  } finally {
+    if (dom.btnEditPreviewLint && seq === state.lintLoadSeq) {
+      dom.btnEditPreviewLint.disabled = !state.activeWorkspace;
+    }
+  }
+}
+
+function handleEditDownload() {
+  const ws = state.activeWorkspace;
+  if (!ws?.workspace_id) {
+    ui.setStatus("Open a workspace first to download.", "warn");
+    return;
+  }
+  const rawFilename =
+    dom.editExportFilename?.value?.trim() ||
+    `${ws.name || "blueprint"}_edited.blueprint`;
+  const filename = rawFilename.toLowerCase().endsWith(".blueprint")
+    ? rawFilename
+    : `${rawFilename}.blueprint`;
+
+  const url = getEditorExportUrl(ws.workspace_id, filename);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.rel = "noopener";
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  ui.setStatus(`Downloading "${filename}"...`, "ok");
+}
+
+async function handleEditSaveCopy() {
+  const ws = state.activeWorkspace;
+  if (!ws?.workspace_id) {
+    ui.setStatus("Open a workspace first to save a copy.", "warn");
+    return;
+  }
+
+  const filename = dom.editExportFilename?.value?.trim() || "";
+  if (!filename) {
+    ui.setStatus("Enter an export filename first.", "warn");
+    return;
+  }
+
+  if (dom.btnEditSaveCopy) dom.btnEditSaveCopy.disabled = true;
+  ui.setStatus(`Saving copy "${filename}"...`, "info");
+  try {
+    const saved = await saveEditorCopy(ws.workspace_id, { filename });
+    ui.setStatus(
+      `Saved new copy "${saved.name || filename}" (${(saved.size_bytes ?? 0).toLocaleString()} B) -> ${saved.saved_path}`,
+      "ok"
+    );
+
+    // Refresh blueprint library so the newly saved copy is immediately discoverable
+    try {
+      const listRes = await listBlueprints();
+      state.blueprintFiles = listRes?.files || [];
+      ui.renderBlueprintList(
+        state.blueprintFiles,
+        dom.blueprintSearch?.value || "",
+        state.activeScene?.source_path || null,
+        handleSelectBlueprintFile
+      );
+      refreshDiffSelectors();
+      refreshLintSelector();
+      refreshEditSourceSelector();
+    } catch {
+      // Non-fatal: the copy is already safely written.
+    }
+  } catch (err) {
+    if (err?.status === 409) {
+      ui.setStatus(
+        `Save blocked (409 Conflict): "${filename}" already exists. Choose a new filename — existing blueprints are never overwritten.`,
+        "warn"
+      );
+    } else if (err?.status === 403) {
+      ui.setStatus(
+        `Save blocked (403 Forbidden): ${err.message || "Target directory is outside allowed blueprint folders."}`,
+        "error"
+      );
+    } else {
+      ui.setStatus(`Save copy failed: ${err?.message || err}`, "error");
+    }
+  } finally {
+    if (dom.btnEditSaveCopy) {
+      dom.btnEditSaveCopy.disabled = !state.activeWorkspace;
+    }
+  }
+}
+
 async function handleRebuildCatalog() {
   const btn = dom.btnRebuildCatalog;
   if (btn) btn.disabled = true;
@@ -1305,18 +2323,32 @@ async function handleRebuildCatalog() {
       clearTimeout(state.lintAutoRerunTimer);
       state.lintAutoRerunTimer = null;
     }
+    if (state.editPaletteSearchTimer !== null) {
+      clearTimeout(state.editPaletteSearchTimer);
+      state.editPaletteSearchTimer = null;
+    }
     state.catalogEpoch += 1;
     state.sceneLoadSeq += 1;
     state.diffLoadSeq += 1;
     state.lintLoadSeq += 1;
     state.detailLoadSeq += 1;
+    state.editOpSeq += 1;
+    state.editOpInFlight = false;
+    state.editPaletteSeq += 1;
+    state.editPaletteLoadedEpoch = -1;
+    state.activeDiffSource = { kind: "blueprint", workspaceId: null };
+    state.activeLintSource = { kind: "blueprint", workspaceId: null };
     if (dom.btnRunDiff) dom.btnRunDiff.disabled = false;
     if (dom.btnRunLint) dom.btnRunLint.disabled = false;
+    if (dom.btnEditOpen) dom.btnEditOpen.disabled = false;
+    if (dom.btnEditBlank) dom.btnEditBlank.disabled = false;
     ui.renderCatalogStatus(status, "ready");
     const wasDiffMode = state.appMode === "diff";
     const wasLintMode = state.appMode === "lint";
+    const wasEditMode = state.appMode === "edit";
     const hadActiveDiff = Boolean(state.activeDiff);
     const hadActiveLint = Boolean(state.activeLint);
+    const hadActiveWorkspace = Boolean(state.activeWorkspace);
     const canRerunDiffByPath =
       wasDiffMode &&
       hadActiveDiff &&
@@ -1332,16 +2364,21 @@ async function handleRebuildCatalog() {
     state.uploadedBlueprints = [];
     state.activeDiff = null;
     state.activeLint = null;
+    state.activeWorkspace = null;
     state.activeScene = null;
     state.selectedLintFindingId = null;
     state.selectedLintFinding = null;
+    state.editBoxCornerA = null;
+    state.editBoxCornerB = null;
+    state.editSelectedBlock = null;
     state.inspectReloadPending =
-      (wasDiffMode || wasLintMode) && Boolean(savedLastLoadPath);
-    if (wasDiffMode || wasLintMode) {
+      (wasDiffMode || wasLintMode || wasEditMode) && Boolean(savedLastLoadPath);
+    if (wasDiffMode || wasLintMode || wasEditMode) {
       state.lastUploadFile = null;
     }
     refreshDiffSelectors();
     refreshLintSelector();
+    refreshEditSourceSelector();
 
     if (canRerunDiffByPath) {
       await handleRunDiff();
@@ -1360,6 +2397,15 @@ async function handleRebuildCatalog() {
       ui.setStatus(
         hadActiveLint
           ? `Catalog rebuilt (${status.item_count?.toLocaleString() ?? 0} items). Re-select or re-upload a blueprint to lint.`
+          : `Catalog rebuilt (${status.item_count?.toLocaleString() ?? 0} items).`,
+        "ok"
+      );
+    } else if (wasEditMode) {
+      displayEditScene(null, { preserveCamera: false, resetHidden: true });
+      loadEditPalette();
+      ui.setStatus(
+        hadActiveWorkspace
+          ? `Catalog rebuilt (${status.item_count?.toLocaleString() ?? 0} items). Re-open a blueprint copy or start a New Blank craft.`
           : `Catalog rebuilt (${status.item_count?.toLocaleString() ?? 0} items).`,
         "ok"
       );
@@ -1386,6 +2432,7 @@ function wireControls() {
   dom.appModeInspect?.addEventListener("click", () => setAppMode("inspect"));
   dom.appModeDiff?.addEventListener("click", () => setAppMode("diff"));
   dom.appModeLint?.addEventListener("click", () => setAppMode("lint"));
+  dom.appModeEdit?.addEventListener("click", () => setAppMode("edit"));
 
   dom.btnRebuildCatalog?.addEventListener("click", handleRebuildCatalog);
 
@@ -1398,7 +2445,9 @@ function wireControls() {
         ? state.activeDiff
         : state.appMode === "lint"
           ? state.activeLint
-          : state.activeScene;
+          : state.appMode === "edit"
+            ? state.activeWorkspace?.scene
+            : state.activeScene;
     if (
       state.renderMode === "mesh" &&
       !viewport.hasMeshGroup() &&
@@ -1472,11 +2521,22 @@ function wireControls() {
     state.diffSelectorsTouched = true;
   });
 
-  dom.btnRunDiff?.addEventListener("click", handleRunDiff);
+  dom.btnRunDiff?.addEventListener("click", () => {
+    state.activeDiffSource = { kind: "blueprint", workspaceId: null };
+    handleRunDiff();
+  });
 
   dom.diffAlignOrigin?.addEventListener("change", () => {
     if (state.appMode === "diff" && state.activeDiff) {
-      handleRunDiff();
+      if (
+        state.activeDiffSource?.kind === "workspace" &&
+        state.activeWorkspace?.workspace_id &&
+        state.activeDiffSource.workspaceId === state.activeWorkspace.workspace_id
+      ) {
+        rerunWorkspaceDiffInPlace();
+      } else {
+        handleRunDiff();
+      }
     }
   });
 
@@ -1566,6 +2626,158 @@ function wireControls() {
     renderLintFindingsList();
   });
 
+  // Edit (CAD) mode controls
+  dom.editSourceSelect?.addEventListener("change", () => {
+    state.editSourceKey = dom.editSourceSelect.value;
+    state.editSourceTouched = true;
+  });
+
+  dom.btnEditOpen?.addEventListener("click", handleOpenEditCopy);
+  dom.btnEditBlank?.addEventListener("click", handleNewBlankWorkspace);
+
+  dom.editConstructSelect?.addEventListener("change", () => {
+    const parsed = Number.parseInt(dom.editConstructSelect.value, 10);
+    state.editActiveConstructIndex = Number.isInteger(parsed) && parsed >= 0 ? parsed : 0;
+    state.editBoxCornerA = null;
+    state.editBoxCornerB = null;
+    syncEditChrome(false);
+    syncViewportEditConfig();
+  });
+
+  dom.btnEditUndo?.addEventListener("click", handleEditUndo);
+  dom.btnEditRedo?.addEventListener("click", handleEditRedo);
+
+  dom.editToolSelect?.addEventListener("change", () => {
+    state.editTool = dom.editToolSelect.value || "place";
+    if (
+      state.editTool !== "box_fill" &&
+      state.editTool !== "box_hollow" &&
+      state.editTool !== "box_delete"
+    ) {
+      // Keep any existing box selection intact for "Selected box only" material refit
+    }
+    syncViewportEditConfig();
+  });
+
+  dom.editOverwrite?.addEventListener("change", () => {
+    state.editOverwrite = Boolean(dom.editOverwrite.checked);
+    syncViewportEditConfig();
+  });
+
+  dom.btnRotYawCcw?.addEventListener("click", () => rotateEditSelection("y", -1));
+  dom.btnRotYawCw?.addEventListener("click", () => rotateEditSelection("y", 1));
+  dom.btnRotPitch?.addEventListener("click", () => rotateEditSelection("x", 1));
+  dom.btnRotRoll?.addEventListener("click", () => rotateEditSelection("z", 1));
+
+  dom.editColorSelect?.addEventListener("change", () => {
+    const parsed = Number.parseInt(dom.editColorSelect.value, 10);
+    state.editColorIndex = Number.isInteger(parsed) && parsed >= 0 ? parsed : 0;
+    ui.populateEditColorSelector(
+      state.activeWorkspace?.scene?.palette,
+      state.editColorIndex
+    );
+  });
+
+  dom.editBlockSearch?.addEventListener("input", () => {
+    if (state.editPaletteSearchTimer !== null) {
+      clearTimeout(state.editPaletteSearchTimer);
+    }
+    state.editPaletteSearchTimer = setTimeout(() => {
+      state.editPaletteSearchTimer = null;
+      loadEditPalette();
+    }, 180);
+  });
+
+  dom.editBlockCategory?.addEventListener("change", () => {
+    loadEditPalette();
+  });
+
+  const syncMirrorFromInputs = () => {
+    const rawPlane = Number(dom.editMirrorPlane?.value ?? 0);
+    state.editMirror = {
+      enabled: Boolean(dom.editMirrorEnabled?.checked),
+      axis:
+        dom.editMirrorAxis?.value === "y" || dom.editMirrorAxis?.value === "z"
+          ? dom.editMirrorAxis.value
+          : "x",
+      plane: Number.isFinite(rawPlane) ? rawPlane : 0,
+    };
+    syncViewportEditConfig();
+  };
+
+  dom.editMirrorEnabled?.addEventListener("change", syncMirrorFromInputs);
+  dom.editMirrorAxis?.addEventListener("change", syncMirrorFromInputs);
+  dom.editMirrorPlane?.addEventListener("input", syncMirrorFromInputs);
+  dom.editMirrorPlane?.addEventListener("change", syncMirrorFromInputs);
+
+  dom.btnEditRefit?.addEventListener("click", handleEditRefit);
+  dom.btnEditPreviewDiff?.addEventListener("click", handleEditPreviewDiff);
+  dom.btnEditPreviewLint?.addEventListener("click", handleEditPreviewLint);
+  dom.btnEditDownload?.addEventListener("click", handleEditDownload);
+  dom.btnEditSaveCopy?.addEventListener("click", handleEditSaveCopy);
+
+  // Edit mode keyboard shortcuts (strictly ignored when typing inside form controls)
+  window.addEventListener("keydown", (event) => {
+    if (state.appMode !== "edit") return;
+    const target = event.target;
+    if (
+      target &&
+      (target.tagName === "INPUT" ||
+        target.tagName === "TEXTAREA" ||
+        target.tagName === "SELECT" ||
+        target.isContentEditable)
+    ) {
+      return;
+    }
+
+    const key = event.key;
+    const lower = typeof key === "string" ? key.toLowerCase() : "";
+    const mod = event.ctrlKey || event.metaKey;
+
+    if (mod && !event.altKey) {
+      if (lower === "z") {
+        event.preventDefault();
+        if (event.shiftKey) {
+          handleEditRedo();
+        } else {
+          handleEditUndo();
+        }
+      } else if (lower === "y") {
+        event.preventDefault();
+        handleEditRedo();
+      }
+      return;
+    }
+
+    if (event.altKey) return;
+
+    if (key === "Escape") {
+      if (state.editBoxCornerA || state.editBoxCornerB) {
+        event.preventDefault();
+        state.editBoxCornerA = null;
+        state.editBoxCornerB = null;
+        syncEditChrome(false);
+        syncViewportEditConfig();
+        ui.setStatus("Cleared box selection.", "info");
+      }
+      return;
+    }
+
+    if (lower === "r") {
+      event.preventDefault();
+      rotateEditSelection("y", event.shiftKey ? -1 : 1);
+    } else if (lower === "q") {
+      event.preventDefault();
+      rotateEditSelection("z", -1);
+    } else if (lower === "e") {
+      event.preventDefault();
+      rotateEditSelection("z", 1);
+    } else if (lower === "t") {
+      event.preventDefault();
+      rotateEditSelection("x", event.shiftKey ? -1 : 1);
+    }
+  });
+
   dom.blueprintSearch?.addEventListener("input", () => {
     ui.renderBlueprintList(
       state.blueprintFiles,
@@ -1639,6 +2851,8 @@ async function init() {
   ui.renderDiffBreakdown(null);
   ui.renderLintSummary(null);
   ui.renderLintFindings(null);
+  ui.populateEditColorSelector(null, 0);
+  syncEditChrome(false);
   ui.setStatusMetrics(0, 0, viewport.getCameraMode(), slicer.getState());
   ui.setStatus("Connecting to FtD CAD backend...", "info");
 
@@ -1666,10 +2880,12 @@ async function init() {
     );
     refreshDiffSelectors();
     refreshLintSelector();
+    refreshEditSourceSelector();
   } else {
     ui.renderBlueprintList([], "", null, handleSelectBlueprintFile);
     refreshDiffSelectors();
     refreshLintSelector();
+    refreshEditSourceSelector();
     anyError = anyError || listResult.reason?.message || "Failed to list blueprints";
   }
 

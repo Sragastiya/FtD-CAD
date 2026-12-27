@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -78,6 +79,8 @@ class BlockRecord:
     mapped: bool
     class_name: str = ""
     roles: list[str] = None  # type: ignore[assignment]
+    mirror_lateral_guid: str | None = None
+    mirror_vertical_guid: str | None = None
 
     def __post_init__(self) -> None:
         if self.roles is None:
@@ -112,6 +115,8 @@ class BlockRecord:
             "mapped": self.mapped,
             "class_name": self.class_name,
             "roles": list(self.roles),
+            "mirror_lateral_guid": self.mirror_lateral_guid,
+            "mirror_vertical_guid": self.mirror_vertical_guid,
         }
 
 
@@ -123,6 +128,7 @@ class LoadedBlueprint:
     scene: dict[str, Any]
     construct_blocks: list[list[BlockRecord]]
     construct_world_transforms: list[tuple[Vec3, Quat]] = field(default_factory=list)
+    raw_data: dict[str, Any] | None = None
 
     def get_block(self, construct_index: int, block_index: int) -> dict[str, Any] | None:
         if construct_index < 0 or construct_index >= len(self.construct_blocks):
@@ -178,6 +184,8 @@ def parse_blueprint_data(
     source_path: str | None = None,
     name: str | None = None,
     blueprint_id: str | None = None,
+    keep_raw: bool = True,
+    copy_raw: bool = True,
 ) -> LoadedBlueprint:
     """Parse an FtD blueprint JSON dictionary into a `LoadedBlueprint`."""
     if not isinstance(raw, dict) or not isinstance(raw.get("Blueprint"), dict):
@@ -340,6 +348,8 @@ def parse_blueprint_data(
                 attach = item.attach_directions
                 class_name = item.class_name
                 roles = list(item.roles)
+                mirror_lateral_guid = item.mirror_lateral_guid
+                mirror_vertical_guid = item.mirror_vertical_guid
             else:
                 mapped = False
                 mesh_guid = None
@@ -366,6 +376,8 @@ def parse_blueprint_data(
                 attach = dict(DEFAULT_ATTACH)
                 class_name = ""
                 roles = []
+                mirror_lateral_guid = None
+                mirror_vertical_guid = None
 
             rot_mat = blr_matrix(blr_idx)
             rotated_offset = mat_apply(rot_mat, local_center)
@@ -519,6 +531,8 @@ def parse_blueprint_data(
                     mapped=mapped,
                     class_name=class_name,
                     roles=roles,
+                    mirror_lateral_guid=mirror_lateral_guid,
+                    mirror_vertical_guid=mirror_vertical_guid,
                 )
             )
 
@@ -642,11 +656,13 @@ def parse_blueprint_data(
             "block_indices": block_indices,
         },
     }
+    stored_raw = (copy.deepcopy(raw) if copy_raw else raw) if keep_raw else None
     return LoadedBlueprint(
         blueprint_id=blueprint_id,
         scene=scene,
         construct_blocks=construct_blocks,
         construct_world_transforms=construct_world_transforms,
+        raw_data=stored_raw,
     )
 
 
@@ -666,4 +682,6 @@ def parse_blueprint_file(path: Path | str, catalog: Catalog) -> LoadedBlueprint:
         source_path=str(bp_path.resolve()),
         name=data.get("Name") or bp_path.stem,
         blueprint_id=bp_id,
+        keep_raw=True,
+        copy_raw=False,
     )

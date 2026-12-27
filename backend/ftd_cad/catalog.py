@@ -15,8 +15,13 @@ from typing import Any
 
 from .config import Settings
 
-CATALOG_SCHEMA_VERSION = 4
+CATALOG_SCHEMA_VERSION = 5
 SKIP_NON_CORE_MOD_NAMES: frozenset[str] = frozenset({"ExampleMod", "UI"})
+NON_CANONICAL_REFIT_TARGET_NAMES: frozenset[str] = frozenset({
+    "morph wood block",
+    "light block",
+    "wood block variant",
+})
 
 DECORATION_CLASS_NAMES: frozenset[str] = frozenset({
     "Mimic",
@@ -441,6 +446,41 @@ def derive_item_roles(
     return sorted(roles)
 
 
+def _extract_reference_guid(raw: dict[str, Any], field_name: str) -> str | None:
+    ref_wrap = raw.get(field_name)
+    if not isinstance(ref_wrap, dict) or not ref_wrap.get("IsValidReference"):
+        return None
+    ref = ref_wrap.get("Reference")
+    if not isinstance(ref, dict):
+        return None
+    guid = ref.get("Guid")
+    if isinstance(guid, str):
+        cleaned = guid.strip()
+        if cleaned:
+            return cleaned
+    return None
+
+
+def _compute_shape_key(
+    *,
+    category: str,
+    mesh_guid: str | None,
+    size_neg: list[int],
+    size_pos: list[int],
+    armour_class: float,
+    class_name: str,
+) -> str | None:
+    if category != "Core_Structural" or not mesh_guid:
+        return None
+    if class_name in ("LightBlock", "EraArmour") or armour_class < 3.0:
+        return None
+    return (
+        f"{mesh_guid}:"
+        f"{size_neg[0]},{size_neg[1]},{size_neg[2]}:"
+        f"{size_pos[0]},{size_pos[1]},{size_pos[2]}"
+    )
+
+
 def _extract_mesh_guid(raw: dict[str, Any]) -> str | None:
     mr = raw.get("MeshReference")
     if not isinstance(mr, dict):
@@ -576,6 +616,9 @@ class CatalogItem:
     mesh_guid: str | None = None
     class_name: str = ""
     roles: list[str] = field(default_factory=list)
+    mirror_lateral_guid: str | None = None
+    mirror_vertical_guid: str | None = None
+    shape_key: str | None = None
 
     @property
     def extents(self) -> tuple[float, float, float]:
@@ -615,6 +658,9 @@ class CatalogItem:
             mesh_guid=str(mesh_guid) if mesh_guid else None,
             class_name=str(data.get("class_name") or ""),
             roles=[str(r) for r in (data.get("roles") or [])],
+            mirror_lateral_guid=str(data["mirror_lateral_guid"]) if data.get("mirror_lateral_guid") else None,
+            mirror_vertical_guid=str(data["mirror_vertical_guid"]) if data.get("mirror_vertical_guid") else None,
+            shape_key=str(data["shape_key"]) if data.get("shape_key") else None,
         )
 
 
@@ -661,6 +707,108 @@ class Catalog:
         self.cache_path = cache_path
         self.built_at = built_at
         self.source_roots: list[str] = list(source_roots) if source_roots is not None else []
+        self._refit_index: dict[tuple[str, str], str] = {}
+        self._refit_materials: list[str] = []
+        self._build_refit_index()
+
+    def _build_refit_index(self) -> None:
+        index: dict[tuple[str, str], str] = {}
+        materials: set[str] = set()
+        for item in self.items.values():
+            if not item.shape_key:
+                continue
+            name_low = item.raw_name.strip().lower()
+            if name_low in NON_CANONICAL_REFIT_TARGET_NAMES:
+                continue
+            mat_key = item.material_group.strip().lower()
+            if not mat_key or mat_key == "structural":
+                continue
+            pair = (item.shape_key, mat_key)
+            if pair not in index:
+                index[pair] = item.guid
+                materials.add(item.material_group)
+            else:
+                # Prefer non-dup or shorter canonical name if multiple items share the exact same key
+                prev = self.items[index[pair]]
+                if (item.is_dup, len(item.display_name), item.guid) < (prev.is_dup, len(prev.display_name), prev.guid):
+                    index[pair] = item.guid
+        self._refit_index = index
+        self._refit_materials = sorted(materials)
+
+    def refit_materials(self) -> list[str]:
+        return list(self._refit_materials)
+
+    def find_refit_target(self, source_guid: str | None, target_material: str) -> CatalogItem | None:
+        if not source_guid or not target_material:
+            return None
+        source = self.items.get(source_guid)
+        if source is None or not source.shape_key:
+            return None
+        target_guid = self._refit_index.get((source.shape_key, target_material.strip().lower()))
+        if not target_guid:
+            return None
+        return self.items.get(target_guid)
+
+    def list_palette_items(
+        self,
+        *,
+        query: str = "",
+        category: str = "",
+        material: str = "",
+        limit: int = 120,
+    ) -> list[dict[str, Any]]:
+        q = query.strip().lower()
+        cat_filter = category.strip()
+        mat_filter = material.strip().lower()
+        capped = max(1, min(500, int(limit)))
+
+        matched: list[CatalogItem] = []
+        for item in self.items.values():
+            if cat_filter and item.category != cat_filter:
+                continue
+            if mat_filter and item.material_group.lower() != mat_filter:
+                continue
+            if q:
+                hay = f"{item.display_name} {item.raw_name} {item.category_label} {item.material_group} {item.class_name}".lower()
+                if q not in hay:
+                    continue
+            matched.append(item)
+
+        # Put Core_Structural cubes/beams/slopes near top when browsing unfiltered
+        matched.sort(
+            key=lambda it: (
+                0 if it.category == "Core_Structural" else 1,
+                it.category_label.lower(),
+                it.material_group.lower(),
+                it.is_dup,
+                it.display_name.lower(),
+            )
+        )
+        out: list[dict[str, Any]] = []
+        for item in matched[:capped]:
+            ext = item.extents
+            out.append(
+                {
+                    "guid": item.guid,
+                    "display_name": item.display_name,
+                    "category": item.category,
+                    "category_label": item.category_label,
+                    "material_group": item.material_group,
+                    "cost": round(item.cost, 4),
+                    "weight": round(item.weight, 4),
+                    "health": round(item.health, 4),
+                    "armour_class": round(item.armour_class, 4),
+                    "size_neg": list(item.size_neg),
+                    "size_pos": list(item.size_pos),
+                    "extents": [ext[0], ext[1], ext[2]],
+                    "mesh_guid": item.mesh_guid,
+                    "lod_color": list(item.lod_color),
+                    "mirror_lateral_guid": item.mirror_lateral_guid,
+                    "mirror_vertical_guid": item.mirror_vertical_guid,
+                    "roles": list(item.roles),
+                }
+            )
+        return out
 
     def get(self, guid: str | None) -> CatalogItem | None:
         if not guid:
@@ -935,9 +1083,19 @@ class Catalog:
                         attach_directions=_extract_attach_directions(raw.get("AttachDirections")),
                         is_dup=False,
                         base_guid=None,
-                        mesh_guid=_extract_mesh_guid(raw),
+                        mesh_guid=(item_mesh_guid := _extract_mesh_guid(raw)),
                         class_name=item_class,
                         roles=item_roles,
+                        mirror_lateral_guid=_extract_reference_guid(raw, "MirrorLaterialFlipReplacementReference"),
+                        mirror_vertical_guid=_extract_reference_guid(raw, "MirrorVerticalFlipReplacementReference"),
+                        shape_key=_compute_shape_key(
+                            category=category,
+                            mesh_guid=item_mesh_guid,
+                            size_neg=size_neg,
+                            size_pos=size_pos,
+                            armour_class=armour_val,
+                            class_name=item_class,
+                        ),
                     )
                     if is_extra:
                         extra_mod_guids.add(guid)
@@ -1050,6 +1208,19 @@ class Catalog:
                     flags=dup_flags,
                 )
 
+                own_lat = _extract_reference_guid(raw, "MirrorLaterialFlipReplacementReference")
+                own_vert = _extract_reference_guid(raw, "MirrorVerticalFlipReplacementReference")
+                dup_lat = own_lat if own_lat is not None else (parent.mirror_lateral_guid if parent is not None else None)
+                dup_vert = own_vert if own_vert is not None else (parent.mirror_vertical_guid if parent is not None else None)
+                dup_shape_key = _compute_shape_key(
+                    category=category,
+                    mesh_guid=mesh_guid,
+                    size_neg=size_neg,
+                    size_pos=size_pos,
+                    armour_class=dup_armour,
+                    class_name=dup_class,
+                )
+
                 resolved = CatalogItem(
                     guid=guid,
                     raw_name=raw_name,
@@ -1074,6 +1245,9 @@ class Catalog:
                     mesh_guid=mesh_guid,
                     class_name=dup_class,
                     roles=dup_roles,
+                    mirror_lateral_guid=dup_lat,
+                    mirror_vertical_guid=dup_vert,
+                    shape_key=dup_shape_key,
                 )
                 items[guid] = resolved
                 return resolved

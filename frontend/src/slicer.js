@@ -208,7 +208,7 @@ export class Slicer {
     return this.getState();
   }
 
-  sliceToCoordinate(axis, coordinate, mode = "ortho2d") {
+  sliceToCoordinate(axis, coordinate, mode = "ortho2d", { silent = false } = {}) {
     const validAxis = axis in AXIS_INDEX ? axis : this.state.axis;
     const validMode =
       mode === "ortho2d" || mode === "layer" || mode === "clip"
@@ -223,7 +223,9 @@ export class Slicer {
       ? this._clamp(numericCoord)
       : this._clamp(this.state.value);
     this._syncUI();
-    this._emit();
+    if (!silent) {
+      this._emit();
+    }
     return this.getState();
   }
 
