@@ -541,6 +541,12 @@ def query_region(
     ]
 
     returned = matched_blocks[:eff_limit]
+    bd_maps: dict[int, dict[int, bytes]] = {}
+    for block in returned:
+        ci = block.construct_index
+        if ci not in bd_maps:
+            bd_maps[ci] = loaded.get_block_data_map(ci)
+
     returned_dicts = [
         {
             "construct_index": block.construct_index,
@@ -567,6 +573,7 @@ def query_region(
             "health": _round4(block.health),
             "cost": _round4(block.cost),
             "roles": list(block.roles),
+            "has_block_data": block.block_index in bd_maps[block.construct_index],
         }
         for block in returned
     ]

@@ -677,3 +677,51 @@ def test_spatial_aabb_precheck_performance_large_hull(synthetic_catalog: Catalog
     assert sl["height"] == 10
     assert sl["occupied_cells"] == 1000
     assert elapsed < 1.0
+
+
+def test_query_region_has_block_data_flag(synthetic_catalog: Catalog) -> None:
+    import struct
+    from ftd_cad.editor import BlueprintWorkspace
+    from ftd_cad.serializer import encode_block_data_records
+
+    body = struct.pack("<IH", 7, 7) + b"\x01\x00\x00\x00\x00\x00\x00" + struct.pack("<HB", 1, 4) + struct.pack("<f", 1.5)
+    raw = {
+        "FileModelVersion": {"Major": 1, "Minor": 0},
+        "Name": "BD Flag Test",
+        "Version": 1,
+        "SavedTotalBlockCount": 2,
+        "SavedMaterialCost": 0,
+        "ContainedMaterialCost": 0,
+        "ItemDictionary": {str(k): v for k, v in ITEM_IDS.items()},
+        "Blueprint": {
+            "GameVersion": "synthetic",
+            "LocalPosition": "0,0,0",
+            "LocalRotation": "0,0,0,1",
+            "COL": [],
+            "BLP": ["0,0,0", "1,0,0"],
+            "BLR": [0, 0],
+            "BlockIds": [2, 6],
+            "BCI": [0, 0],
+            "BlockData": encode_block_data_records({1: body}),
+            "SCs": [],
+        },
+    }
+    loaded = parse_blueprint_data(raw, synthetic_catalog, name="BD Flag Test")
+    reg = query_region(loaded, min_pos=(0, 0, 0), max_pos=(1, 0, 0))
+    by_idx = {b["block_index"]: b for b in reg["blocks"]}
+    assert by_idx[0]["has_block_data"] is False
+    assert by_idx[1]["has_block_data"] is True
+
+    # Live workspace current_loaded also preserves has_block_data accurately after move_region
+    ws = BlueprintWorkspace.from_loaded(loaded, synthetic_catalog)
+    ws.apply_operation({
+        "type": "move_region",
+        "construct_index": 0,
+        "min_pos": [1, 0, 0],
+        "max_pos": [1, 0, 0],
+        "offset": [2, 0, 0],
+    })
+    ws_reg = query_region(ws.current_loaded, min_pos=(0, 0, 0), max_pos=(3, 0, 0))
+    ws_by_idx = {b["block_index"]: b for b in ws_reg["blocks"]}
+    assert ws_by_idx[0]["has_block_data"] is False
+    assert ws_by_idx[1]["has_block_data"] is True

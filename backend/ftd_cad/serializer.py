@@ -7,6 +7,8 @@ import binascii
 import copy
 import json
 import math
+import re
+import struct
 from typing import Any
 
 from .catalog import Catalog
@@ -113,6 +115,190 @@ def encode_block_data_records(records: dict[int, bytes]) -> str:
         out.append((block_index >> 16) & 0xFF)
         out.extend(body)
     return base64.b64encode(out).decode("ascii")
+
+
+_ASCII_RUN_RE = re.compile(rb"[\x20-\x7e]{3,}")
+_TLV_FALLBACK_HEX_BYTES = 1024
+_TLV_ASCII_PREVIEW_CAP = 120
+
+
+def _extract_ascii_preview(val: bytes) -> str | None:
+    """Return a neutral printable UTF-8/ASCII preview (>= 3 chars, capped at 120 chars) if present."""
+    if len(val) < 3:
+        return None
+    try:
+        decoded = val.decode("utf-8")
+        if len(decoded) >= 3 and all((ord(ch) >= 0x20 and ord(ch) != 0x7F and not (0x80 <= ord(ch) <= 0x9F)) or ch in "\t\n\r" for ch in decoded):
+            return decoded[:_TLV_ASCII_PREVIEW_CAP]
+    except UnicodeDecodeError:
+        pass
+    matches = _ASCII_RUN_RE.findall(val)
+    if not matches:
+        return None
+    longest = max(matches, key=len)
+    if len(longest) < 3:
+        return None
+    return longest.decode("ascii")[:_TLV_ASCII_PREVIEW_CAP]
+
+
+def _tlv_fallback(raw: bytes, note: str) -> dict[str, Any]:
+    total = len(raw)
+    return {
+        "format": "raw_hex_fallback",
+        "total_bytes": total,
+        "raw_hex": raw[:_TLV_FALLBACK_HEX_BYTES].hex(),
+        "truncated": total > _TLV_FALLBACK_HEX_BYTES,
+        "note": note,
+    }
+
+
+def parse_block_data_tlv(
+    body: bytes,
+    *,
+    max_sections: int = 64,
+    max_fields_per_section: int = 128,
+    max_total_payload_bytes: int = 8192,
+) -> dict[str, Any]:
+    """Losslessly inspect an FtD `BlockData` record body as `ftd_tlv_v1` sections and fields.
+
+    Accepts the record body returned by `decode_block_data_records` (with the outer 3-byte
+    `block_index` already stripped). Never mutates input bytes and never raises on unknown or
+    malformed framing; returns a `raw_hex_fallback` dict instead. Full framing is always
+    validated across the entire record before applying output size caps.
+    """
+    if not isinstance(body, (bytes, bytearray, memoryview)):
+        raise ValueError(f"BlockData body must be bytes-like, got {type(body).__name__}")
+    raw = bytes(body)
+    total = len(raw)
+    if total < 6:
+        return _tlv_fallback(raw, f"Body shorter than 6-byte header ({total} bytes)")
+
+    len_a = int.from_bytes(raw[0:4], "little")
+    len_b = int.from_bytes(raw[4:6], "little")
+    if 6 + len_a + len_b != total:
+        return _tlv_fallback(
+            raw,
+            f"Header length mismatch (6 + {len_a} + {len_b} != {total})",
+        )
+    if len_a % 7 != 0:
+        return _tlv_fallback(
+            raw,
+            f"Section directory length {len_a} is not a multiple of 7 bytes",
+        )
+
+    sec_count = len_a // 7
+    if sec_count == 0 and len_b > 0:
+        return _tlv_fallback(
+            raw,
+            f"Payload has {len_b} bytes with zero directory sections",
+        )
+
+    pb_start = 6 + len_a
+    pb = raw[pb_start : pb_start + len_b]
+
+    dir_entries: list[tuple[int, int, int]] = []
+    prev_off = 0
+    for i in range(sec_count):
+        off = 6 + i * 7
+        tag_id = raw[off] | (raw[off + 1] << 8) | (raw[off + 2] << 16)
+        reserved = int.from_bytes(raw[off + 3 : off + 5], "little")
+        pb_offset = int.from_bytes(raw[off + 5 : off + 7], "little")
+        if i == 0 and pb_offset != 0:
+            return _tlv_fallback(raw, f"First section pb_offset must be 0 (got {pb_offset})")
+        if pb_offset < prev_off or pb_offset > len_b:
+            return _tlv_fallback(
+                raw,
+                f"Non-monotonic or out-of-range pb_offset {pb_offset} at section {i} (prev={prev_off}, len_b={len_b})",
+            )
+        dir_entries.append((tag_id, reserved, pb_offset))
+        prev_off = pb_offset
+
+    sections: list[dict[str, Any]] = []
+    rendered_payload_bytes = 0
+    truncated = False
+    byte_cap_reached = False
+    for i, (tag_id, reserved, s_off) in enumerate(dir_entries):
+        e_off = dir_entries[i + 1][2] if i + 1 < sec_count else len_b
+        append_section = not byte_cap_reached and len(sections) < max_sections
+        if not append_section:
+            truncated = True
+        append_fields = append_section
+        fields: list[dict[str, Any]] = []
+        pos = s_off
+        while pos < e_off:
+            if pos + 3 > e_off:
+                return _tlv_fallback(
+                    raw,
+                    f"Truncated TLV field header in section {i} (tag {tag_id}) at offset {pos}/{e_off}",
+                )
+            field_id, flen = struct.unpack_from("<HB", pb, pos)
+            val_start = pos + 3
+            val_end = val_start + flen
+            if val_end > e_off:
+                return _tlv_fallback(
+                    raw,
+                    f"Truncated TLV field value in section {i} (tag {tag_id}, field {field_id}) "
+                    f"at offset {pos} (len={flen}, end={val_end}, section_end={e_off})",
+                )
+            if append_fields:
+                if len(fields) >= max_fields_per_section:
+                    append_fields = False
+                    truncated = True
+                elif rendered_payload_bytes + flen > max_total_payload_bytes:
+                    append_fields = False
+                    byte_cap_reached = True
+                    truncated = True
+                else:
+                    val = pb[val_start:val_end]
+                    field_entry: dict[str, Any] = {
+                        "field_id": field_id,
+                        "length": flen,
+                        "hex": val.hex(),
+                    }
+                    if flen == 4:
+                        field_entry["int32_le"] = struct.unpack_from("<i", val, 0)[0]
+                        f32 = struct.unpack_from("<f", val, 0)[0]
+                        if math.isfinite(f32):
+                            field_entry["float32_le"] = f32
+                    elif flen == 8:
+                        field_entry["int64_le"] = struct.unpack_from("<q", val, 0)[0]
+                        f64 = struct.unpack_from("<d", val, 0)[0]
+                        if math.isfinite(f64):
+                            field_entry["float64_le"] = f64
+                    elif flen == 12:
+                        field_entry["vec3_i32"] = list(struct.unpack_from("<3i", val, 0))
+                        vx, vy, vz = struct.unpack_from("<3f", val, 0)
+                        if math.isfinite(vx) and math.isfinite(vy) and math.isfinite(vz):
+                            field_entry["vec3_f32"] = [vx, vy, vz]
+                    preview = _extract_ascii_preview(val)
+                    if preview is not None:
+                        field_entry["ascii_preview"] = preview
+                    fields.append(field_entry)
+                    rendered_payload_bytes += flen
+            pos = val_end
+        if pos != e_off:
+            return _tlv_fallback(
+                raw,
+                f"Section {i} (tag {tag_id}) did not consume exact slice ({pos} != {e_off})",
+            )
+        if append_section:
+            sections.append(
+                {
+                    "tag_id": tag_id,
+                    "reserved": reserved,
+                    "fields": fields,
+                }
+            )
+
+    return {
+        "format": "ftd_tlv_v1",
+        "total_bytes": total,
+        "len_a": len_a,
+        "len_b": len_b,
+        "section_count": sec_count,
+        "truncated": truncated,
+        "sections": sections,
+    }
 
 
 def decode_block_states(raw_state: str | None, count: int) -> list[str]:

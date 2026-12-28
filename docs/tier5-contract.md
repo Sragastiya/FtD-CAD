@@ -101,7 +101,8 @@ Behavior:
       "armour_class": 40.0,
       "health": 1680.0,
       "cost": 5.0,
-      "roles": ["armor"]
+      "roles": ["armor"],
+      "has_block_data": false
     }
   ]
 }
@@ -161,6 +162,8 @@ def query_slice(
 - `GET /api/blueprints/{blueprint_id}/region`
 - `GET /api/blueprints/{blueprint_id}/slice`
   - Accepts optional `diff_id` / `lint_id` query params (404 if referenced `diff_id`/`lint_id` is not cached).
+- `GET /api/blueprints/{blueprint_id}/block/{construct_index}/{block_index}?include_block_data_tlv=false`
+  - Extended `BlockDetailResponse` adds `has_block_data: bool = False`, `block_data_bytes: int = 0`, `string_data: list[str] = []`, and `block_data_tlv: dict | None = None` (populated when `include_block_data_tlv=true` and binary `BlockData` is present; bounded `ftd_tlv_v1` responses include `section_count` and `truncated`). Works for both cached blueprints and active workspace revisions.
 
 ---
 
@@ -230,23 +233,35 @@ def render_views_png(
   - Console script `ftd-cad-mcp` registered in `backend/pyproject.toml`.
 - Runs directly against an in-process `AppState(Settings.from_env())` (zero HTTP server startup dependency, sharing the exact same catalog, path containment allowlists, `64 MB` cap, `409` non-overwriting Save Copy, and `BlueprintWorkspace` engine!).
 - Supports MCP protocol methods:
-  - `initialize` (echoes supported protocol version `"2024-11-05"` / `"2025-03-26"`, returns server info `{"name": "ftd-cad-mcp", "version": __version__}` and `capabilities: {"tools": {"listChanged": false}}`)
+  - `initialize` (echoes supported protocol version `"2024-11-05"` / `"2025-03-26"`, returns server info `{"name": "ftd-cad-mcp", "version": __version__}`, `capabilities: {"tools": {"listChanged": false}, "resources": {"subscribe": false, "listChanged": false}}`, and a concise `instructions` string covering coordinates, recommended workflow, `move_region` / `BlockData` / TLV / `save_copy` invariants, and pointer to `ftd-cad://guide/agent`).
   - `notifications/initialized` (no response)
   - `ping` -> `{}`
   - `tools/list` -> full JSON Schema definitions for all tools
   - `tools/call` -> dispatches tool, returns `{"content": [...], "isError": bool}` (returning structured JSON text + native `{"type": "image", "data": "<b64>", "mimeType": "image/png"}` blocks for PNG render tools!).
+  - `resources/list` -> returns the on-demand MCP resource catalog (`[{"uri": "ftd-cad://guide/agent", "name": "FtD CAD Agent Guide", "description": "...", "mimeType": "text/markdown"}]`).
+  - `resources/read` -> validates `params.uri` is a non-empty string (else JSON-RPC `-32602`), returns `{"contents": [{"uri": "ftd-cad://guide/agent", "mimeType": "text/markdown", "text": "..."}]}` for `ftd-cad://guide/agent`, or JSON-RPC `-32002` (`Resource not found: <uri>`) for any unknown URI.
 
-### 5.2 Typed MCP Tool Catalog (13 Tools)
+### 5.2 On-Demand MCP Resources
+- `ftd-cad://guide/agent` (`text/markdown`) — full agent guide covering:
+  1. Coordinate system, sub-construct local space, `query_slice` `u/v` orientation, and `render_views_png` Front/ISO orientation note.
+  2. End-to-end inspection -> workspace edit -> diff/lint -> non-overwriting `save_copy` workflow.
+  3. Exact JSON examples, defaults, and caps for all 10 `apply_cad_ops` operations (`editor._SUPPORTED_OPS`).
+  4. Verified `BLR` `0..23` rotation basis vectors matching `backend/ftd_cad/rotations.py`.
+  5. Construct `subsystems`, `has_block_data`, `inspect_block(include_block_data_tlv=true)` (`ftd_tlv_v1` / `raw_hex_fallback`), and the `AdvCannonAmmoIntake` local-coordinate caveat.
+  6. Undo/redo, atomic collision aborts, spatial/render bounds, and `400`/`403`/`404`/`409`/`413`/`-32002` error semantics.
+
+### 5.3 Typed MCP Tool Catalog (14 Tools)
 1. `list_blueprints` — list discovered `.blueprint` files in configured `blueprint_dirs` (optional `query` substring filter, `limit`).
-2. `load_blueprint` — load a blueprint by `path`, returning compact `include_instances=false` summary, bounds, constructs, and `blueprint_id`.
+2. `load_blueprint` — load a blueprint by `path`, returning compact `include_instances=false` summary, bounds, constructs (with catalog-derived `subsystems`), and `blueprint_id`.
 3. `search_catalog_palette` — search block GUIDs, materials, armor classes, extents, and refit materials (`q`, `category`, `material`, `limit`).
-4. `query_region` — bounded 3D spatial box query on a loaded `blueprint_id` (or `workspace_id`).
+4. `query_region` — bounded 3D spatial box query on a loaded `blueprint_id` (or `workspace_id`), including `has_block_data` per returned block.
 5. `query_slice` — compact 2D cross-section ASCII grid + legend on a loaded `blueprint_id` (or `workspace_id`), with optional `diff_id`/`lint_id`.
-6. `diff_blueprints` — compact `include_instances=false` diff between two blueprints (`base_path`/`base_blueprint_id`, `target_path`/`target_blueprint_id`, `align_origin`).
-7. `lint_blueprint` — compact `include_instances=false` vulnerability lint (`path`/`blueprint_id`, all `LintOptions` toggles).
-8. `render_slice_png` — headless Pillow labeled 2D slice PNG (`blueprint_id` or `workspace_id`, `axis`, `coord`, `overlay`, `diff_id`, `lint_id`, `width`, `height`) -> returns MCP `image/png` + text metadata.
-9. `render_views_png` — headless Pillow 4-view or single-view (`4view|top|side|front|iso`) PNG -> returns MCP `image/png` + text metadata.
-10. `open_workspace` — open an editable Tier 4 workspace from `path`, `blueprint_id`, or `blank=true`, returning compact workspace summary (`include_instances=false`).
-11. `apply_cad_ops` — apply one op (`op`) or sequential batch (`ops`, capped at `50` ops per call) on `workspace_id`, returning compact revision/dirty/summary + per-op results.
-12. `undo_redo_workspace` — run `action: "undo" | "redo"` on `workspace_id` (optional `steps` `1..20`).
-13. `export_blueprint` — safe non-overwriting copy save (`save_copy` to `filename` + optional `target_dir` strictly inside `blueprint_dirs`, refusing overwrite with clear error) OR live `diff_workspace` / `lint_workspace` pre-export check (`mode: "save_copy" | "diff" | "lint"`).
+6. `inspect_block` — inspect one block by `construct_index` + `block_index` on a loaded `blueprint_id` (or `workspace_id`), returning catalog metadata, `string_data`, `has_block_data`, `block_data_bytes`, and optional lossless `block_data_tlv` (`include_block_data_tlv: bool = false`).
+7. `diff_blueprints` — compact `include_instances=false` diff between two blueprints (`base_path`/`base_blueprint_id`, `target_path`/`target_blueprint_id`, `align_origin`).
+8. `lint_blueprint` — compact `include_instances=false` vulnerability lint (`path`/`blueprint_id`, all `LintOptions` toggles).
+9. `render_slice_png` — headless Pillow labeled 2D slice PNG (`blueprint_id` or `workspace_id`, `axis`, `coord`, `overlay`, `diff_id`, `lint_id`, `width`, `height`) -> returns MCP `image/png` + text metadata.
+10. `render_views_png` — headless Pillow 4-view or single-view (`4view|top|side|front|iso`) PNG -> returns MCP `image/png` + text metadata.
+11. `open_workspace` — open an editable Tier 4 workspace from `path`, `blueprint_id`, or `blank=true`, returning compact workspace summary (`include_instances=false`).
+12. `apply_cad_ops` — apply one op (`op`) or sequential batch (`ops`, capped at `50` ops per call) on `workspace_id`, returning compact revision/dirty/summary + per-op results. Supports all 10 ops (`place_blocks`, `delete_blocks`, `delete_region`, `fill_box`, `refit_material`, `paint_region`, `copy_paste_region`, `move_region`, `mirror_region`, `rename`); use `move_region` (not `copy_paste_region` + `delete_region`) to relocate blocks across overlapping regions.
+13. `undo_redo_workspace` — run `action: "undo" | "redo"` on `workspace_id` (optional `steps` `1..20`).
+14. `export_blueprint` — safe non-overwriting copy save (`save_copy` to `filename` + optional `target_dir` strictly inside `blueprint_dirs`, refusing overwrite with clear error) OR live `diff_workspace` / `lint_workspace` pre-export check (`mode: "save_copy" | "diff" | "lint"`).

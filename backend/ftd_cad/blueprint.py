@@ -24,12 +24,196 @@ from .rotations import (
     quat_mul,
     quat_rotate,
 )
+from .serializer import decode_block_data_records, get_construct_node
 
 UNMAPPED_CATEGORY = "Unmapped"
 UNMAPPED_CATEGORY_COLOR: list[float] = [0.95, 0.20, 0.65]
 UNMAPPED_LOD_COLOR: list[float] = [0.95, 0.20, 0.65]
 IDENTITY_POS: Vec3 = (0.0, 0.0, 0.0)
 IDENTITY_ROT: Quat = (0.0, 0.0, 0.0, 1.0)
+
+
+_DECO_CATEGORIES: frozenset[str] = frozenset({
+    "Core_Decorations",
+    "Core_ACDeco",
+    "Core_Candle",
+})
+
+_AI_SENSOR_TOKENS: tuple[str, ...] = (
+    "radar",
+    "sonar",
+    "camera",
+    "rangefinder",
+    "detector",
+    "tracker",
+    "warner",
+    "acoustic",
+    "snooper",
+)
+
+_AI_CARD_CLASSES: frozenset[str] = frozenset({
+    "aicardslot",
+    "aiconnector",
+    "aigppcard",
+    "aibreadboard",
+    "ailocalweaponcontrol",
+    "aiolwcblock",
+    "antimissilecannoncontroller",
+    "aiociwscontrollerblock",
+    "aifailsafe",
+    "aipid",
+    "aiwirelessreciever",
+    "aiwirelessreceiver",
+    "aiwirelesstransmitter",
+    "aiintervehicletransmitter",
+    "aitargetprioritisationcard",
+    "aiaimpointselection",
+    "aicarddepreciated",
+})
+
+_MISC_DEFENSE_CLASSES: frozenset[str] = frozenset({
+    "shieldprojector",
+    "chaffemitter",
+    "heatdecoy",
+    "radardecoy",
+    "sonardecoy",
+    "surgeprotector",
+    "repairother",
+    "repairotherstatic",
+    "repairself",
+})
+
+_APS_COOLER_RECOIL_CLASSES: frozenset[str] = frozenset({
+    "advcannon4way",
+    "advcannon5way",
+    "advcannoncorner",
+    "advcannonsplitter",
+    "advcannonventing",
+    "advcannonrecoilabsorber",
+    "hydraulicrecoil",
+})
+
+_ENGINE_RESOURCE_CLASSES: frozenset[str] = frozenset({
+    "electricengine",
+    "rtg",
+    "battery",
+})
+
+
+def classify_subsystem_bucket(
+    *,
+    category: str,
+    class_name: str,
+    display_name: str,
+    roles: Sequence[str] = (),
+) -> str | None:
+    """Map a catalog block to a canonical compact subsystem bucket key (or None)."""
+    cls_low = class_name.strip().lower()
+    name_low = display_name.strip().lower()
+
+    if category == "Core_APS":
+        if cls_low == "advcannonfiringpiece":
+            return "aps_firing_pieces"
+        if cls_low == "advcannongaugeincrease":
+            return "aps_gauge_increasers"
+        if cls_low in ("advcannonautoloader", "advcannonbeltfeedautoloader"):
+            return "aps_autoloaders"
+        if cls_low == "advcannonammoclip":
+            return "aps_clips"
+        if cls_low == "advcannonammointake":
+            return "aps_ammo_intakes"
+        if cls_low in ("advcannonbarrel", "advcannonrailbarrel"):
+            return "aps_barrels"
+        if cls_low in _APS_COOLER_RECOIL_CLASSES or "cooler" in name_low or "heatsink" in name_low or "recoil" in name_low:
+            return "aps_coolers_recoil"
+        if cls_low == "advammocontroller":
+            return "ammo_controllers"
+        return None
+
+    if category == "Core_CRAM":
+        return "cram_parts"
+    if category == "Core_Missile":
+        return "missile_parts"
+    if category == "Core_Plasma":
+        return "plasma_parts"
+    if category == "Core_Laser":
+        if cls_low.startswith("particlecannon"):
+            return "particle_cannon_parts"
+        if "plasma" in name_low:
+            return "plasma_parts"
+        return "laser_parts"
+    if category == "Core_Constructs":
+        if "turret" in cls_low:
+            return "turrets"
+        if "spin" in cls_low or "piston" in cls_low or "balljoint" in cls_low:
+            return "spinblocks_pistons"
+        return None
+    if category == "Core_AI":
+        if cls_low == "aimainframe":
+            return "ai_mainframes"
+        if cls_low in ("smokedispenser", "ciwsjammerblock"):
+            return "shields_defenses"
+        if any(tok in cls_low or tok in name_low for tok in _AI_SENSOR_TOKENS):
+            return "sensors_detection"
+        if cls_low in _AI_CARD_CLASSES or "card" in cls_low or "card" in name_low or "connector" in cls_low:
+            return "ai_cards_connectors"
+        return None
+    if category in ("Core_FuelEngine", "Core_SteamEngine", "Core_NuclearEngine"):
+        return "engines_generators"
+    if category == "Core_Resource":
+        if cls_low in _ENGINE_RESOURCE_CLASSES:
+            return "engines_generators"
+        return None
+    if category in ("Core_Air", "Core_Water", "Core_Land", "Core_ControlSurfaces"):
+        return "propulsion"
+    if category == "Core_RingShields":
+        return "shields_defenses"
+    if category == "Core_Misc":
+        if cls_low in _MISC_DEFENSE_CLASSES:
+            return "shields_defenses"
+        if cls_low == "firecontrolcomputer":
+            return "ai_cards_connectors"
+        return None
+    return None
+
+
+def summarize_construct_subsystems(
+    entries: Sequence[tuple[int, str, str, str, Sequence[str], bool, bool]],
+) -> dict[str, Any]:
+    """Summarize construct subsystems from per-item tuples.
+
+    Each tuple is `(count, category, class_name, display_name, roles, is_decoration, mapped)`.
+    """
+    counts: dict[str, int] = {}
+    top_agg: dict[tuple[str, str], int] = {}
+
+    for count, category, class_name, display_name, roles, is_deco, mapped in entries:
+        if count <= 0 or not mapped:
+            continue
+        bucket = classify_subsystem_bucket(
+            category=category,
+            class_name=class_name,
+            display_name=display_name,
+            roles=roles,
+        )
+        if bucket is not None:
+            counts[bucket] = counts.get(bucket, 0) + count
+        if (
+            category != "Core_Structural"
+            and category not in _DECO_CATEGORIES
+            and not is_deco
+        ):
+            key = (display_name, class_name)
+            top_agg[key] = top_agg.get(key, 0) + count
+
+    top_components = [
+        {"display_name": dname, "class_name": cname, "count": cnt}
+        for (dname, cname), cnt in sorted(top_agg.items(), key=lambda kv: (-kv[1], kv[0][0], kv[0][1]))[:12]
+    ]
+    return {
+        "counts": {k: counts[k] for k in sorted(counts)},
+        "top_components": top_components,
+    }
 
 
 def armour_color_for(armour_class: float) -> tuple[float, float, float]:
@@ -328,6 +512,48 @@ class LoadedBlueprint:
     construct_blocks: list[ConstructBlockList | list[BlockRecord]]
     construct_world_transforms: list[tuple[Vec3, Quat]] = field(default_factory=list)
     raw_data: dict[str, Any] | None = None
+    _block_data_cache: dict[int, dict[int, bytes]] = field(default_factory=dict, repr=False, compare=False)
+    _string_data_cache: dict[int, dict[int, list[str]]] = field(default_factory=dict, repr=False, compare=False)
+
+    def get_block_data_map(self, construct_index: int) -> dict[int, bytes]:
+        """Lazily decode and cache `BlockData` records `{block_index: body_bytes}` for one construct."""
+        cached = self._block_data_cache.get(construct_index)
+        if cached is not None:
+            return cached
+        if self.raw_data is None or construct_index < 0 or construct_index >= len(self.construct_blocks):
+            return {}
+        try:
+            node = get_construct_node(self.raw_data, construct_index)
+            raw_bd = node.get("BlockData")
+            decoded = decode_block_data_records(raw_bd) if isinstance(raw_bd, str) and raw_bd else {}
+        except (IndexError, ValueError):
+            decoded = {}
+        self._block_data_cache[construct_index] = decoded
+        return decoded
+
+    def get_block_string_data_map(self, construct_index: int) -> dict[int, list[str]]:
+        """Lazily decode and cache `BlockStringDataIds`/`BlockStringData` for one construct."""
+        cached = self._string_data_cache.get(construct_index)
+        if cached is not None:
+            return cached
+        if self.raw_data is None or construct_index < 0 or construct_index >= len(self.construct_blocks):
+            return {}
+        result: dict[int, list[str]] = {}
+        try:
+            node = get_construct_node(self.raw_data, construct_index)
+            str_ids = node.get("BlockStringDataIds") or []
+            str_vals = node.get("BlockStringData") or []
+            if isinstance(str_ids, list) and isinstance(str_vals, list):
+                for raw_idx, raw_val in zip(str_ids, str_vals):
+                    try:
+                        idx_int = int(raw_idx)
+                    except (TypeError, ValueError):
+                        continue
+                    result.setdefault(idx_int, []).append(str(raw_val))
+        except (IndexError, ValueError):
+            result = {}
+        self._string_data_cache[construct_index] = result
+        return result
 
     def get_block(self, construct_index: int, block_index: int) -> dict[str, Any] | None:
         if construct_index < 0 or construct_index >= len(self.construct_blocks):
@@ -335,9 +561,13 @@ class LoadedBlueprint:
         blocks = self.construct_blocks[construct_index]
         if block_index < 0 or block_index >= len(blocks):
             return None
-        if isinstance(blocks, ConstructBlockList):
-            return blocks.to_dict(block_index)
-        return blocks[block_index].to_dict()
+        detail = blocks.to_dict(block_index) if isinstance(blocks, ConstructBlockList) else blocks[block_index].to_dict()
+        bd_body = self.get_block_data_map(construct_index).get(block_index)
+        str_entries = self.get_block_string_data_map(construct_index).get(block_index)
+        detail["has_block_data"] = bd_body is not None
+        detail["block_data_bytes"] = len(bd_body) if bd_body is not None else 0
+        detail["string_data"] = list(str_entries) if str_entries is not None else []
+        return detail
 
 
 def _parse_palette(raw_col: Any) -> list[list[float]]:
@@ -919,6 +1149,29 @@ def parse_blueprint_data(
                 pi_append(p_idx)
             except OverflowError as exc:
                 raise ValueError(f"Blueprint integer coordinate or ID out of range: {exc}") from exc
+
+        # Compute compact catalog-derived subsystem breakdown from per-construct palette counts.
+        pal_len_sub = len(item_palette)
+        if pal_len_sub > 0:
+            pal_counts = [0] * pal_len_sub
+            for p_idx in soa_pi:
+                pal_counts[p_idx] += 1
+            sub_entries = [
+                (
+                    pal_counts[i],
+                    desc.category,
+                    desc.class_name,
+                    desc.display_name,
+                    desc.roles_t,
+                    desc.is_decoration,
+                    desc.mapped,
+                )
+                for i, desc in enumerate(item_palette)
+                if pal_counts[i] > 0
+            ]
+            constructs[c_idx]["subsystems"] = summarize_construct_subsystems(sub_entries)
+        else:
+            constructs[c_idx]["subsystems"] = {"counts": {}, "top_components": []}
 
         # Conservative 6-neighbor opaque-box occlusion pass for this construct.
         if not opaque_voxels:

@@ -1412,6 +1412,7 @@ export class Viewport {
     const cfg = this.editConfig;
     const isPreviewTool =
       cfg.tool === "place" ||
+      cfg.tool === "box_select" ||
       cfg.tool === "box_fill" ||
       cfg.tool === "box_hollow" ||
       cfg.tool === "box_delete";
@@ -1427,6 +1428,7 @@ export class Viewport {
 
     const xf = this._getConstructTransform(cfg.activeConstructIndex);
     const isBoxTool =
+      cfg.tool === "box_select" ||
       cfg.tool === "box_fill" ||
       cfg.tool === "box_hollow" ||
       cfg.tool === "box_delete";
@@ -3590,6 +3592,8 @@ export class Viewport {
 
     // 3. In-place Updates
     if (updated && updatedIds.length > 0) {
+      const uConstructs = updated.construct_indices || null;
+      const uBlocks = updated.block_indices || null;
       const uCenters = updated.centers || [];
       const uAnchors = updated.anchors || null;
       const uExtents = updated.extents || [];
@@ -3601,6 +3605,10 @@ export class Viewport {
       const uMeshGuids = updated.mesh_guids || null;
       const uOccluded = updated.occluded_flags || null;
 
+      if (uAnchors && uAnchors.length >= updatedIds.length * 3) {
+        this.hasAnchors = true;
+      }
+
       for (let k = 0; k < updatedIds.length; k += 1) {
         const slotId = updatedIds[k];
         if (
@@ -3610,6 +3618,13 @@ export class Viewport {
           this.aliveFlags[slotId] !== 1
         ) {
           continue;
+        }
+
+        if (uConstructs && k < uConstructs.length && Number.isInteger(uConstructs[k])) {
+          this.constructIndices[slotId] = uConstructs[k];
+        }
+        if (uBlocks && k < uBlocks.length && Number.isInteger(uBlocks[k])) {
+          this.blockIndices[slotId] = uBlocks[k];
         }
 
         const k3 = k * 3;
@@ -5756,6 +5771,7 @@ export class Viewport {
     const tool = this.editConfig.tool;
     const isPreviewTool =
       tool === "place" ||
+      tool === "box_select" ||
       tool === "box_fill" ||
       tool === "box_hollow" ||
       tool === "box_delete";
@@ -5769,7 +5785,7 @@ export class Viewport {
       return;
     }
     const previewVoxel =
-      tool === "box_delete"
+      tool === "box_delete" || tool === "box_select"
         ? target.hitPosition || target.placePosition
         : target.placePosition || target.hitPosition;
 
@@ -5813,6 +5829,7 @@ export class Viewport {
     const activeConstruct = this.editConfig.activeConstructIndex ?? 0;
     const filterToActiveConstruct =
       tool === "place" ||
+      tool === "box_select" ||
       tool === "box_fill" ||
       tool === "box_hollow" ||
       tool === "box_delete";
@@ -5850,7 +5867,9 @@ export class Viewport {
         const faceNormal = hit.faceNormal;
 
         const snapToHit =
-          Boolean(this.editConfig.overwrite) || tool === "box_delete";
+          Boolean(this.editConfig.overwrite) ||
+          tool === "box_delete" ||
+          tool === "box_select";
         let placePosition;
         if (snapToHit) {
           placePosition = hitPosition.slice();

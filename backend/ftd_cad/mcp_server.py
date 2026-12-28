@@ -1,6 +1,6 @@
 """Local MCP (Model Context Protocol) JSON-RPC 2.0 stdio server for FtD CAD Tier 5.
 
-Exposes all 13 typed Tier 5 inspection, spatial query, headless PNG rendering,
+Exposes all 14 typed Tier 5 inspection, spatial query, headless PNG rendering,
 and structural CAD editing tools directly over newline-delimited stdio against
 an in-process :class:`ftd_cad.api.AppState`.
 
@@ -36,6 +36,7 @@ from .config import Settings, discover_blueprint_files
 from .diff import LoadedDiff, diff_blueprints
 from .editor import BlueprintWorkspace, strip_scene_instances
 from .linter import LintOptions, LoadedLint, lint_blueprint
+from .serializer import parse_block_data_tlv
 
 logger = logging.getLogger("ftd_cad.mcp")
 
@@ -47,6 +48,311 @@ JSONRPC_INVALID_REQUEST = -32600
 JSONRPC_METHOD_NOT_FOUND = -32601
 JSONRPC_INVALID_PARAMS = -32602
 JSONRPC_INTERNAL_ERROR = -32603
+MCP_RESOURCE_NOT_FOUND = -32002
+
+AGENT_GUIDE_URI = "ftd-cad://guide/agent"
+AGENT_GUIDE_NAME = "FtD CAD Agent Guide"
+AGENT_GUIDE_DESCRIPTION = (
+    "Complete on-demand reference for FtD CAD coordinates, workflow, all 10 apply_cad_ops "
+    "JSON schemas, verified BLR 0..23 rotations, BlockData/TLV inspection, and safety invariants."
+)
+
+MCP_SERVER_INSTRUCTIONS = (
+    "FtD CAD local MCP server (From The Depths blueprints, read-only game data).\n"
+    "\n"
+    "Coordinates (Unity left-handed): +X Starboard (Right), +Y Up, +Z Bow (Forward). "
+    "construct_index=0 is the main hull; >=1 are sub-constructs (turrets/spinblocks/pistons) "
+    "in local coordinates. Note: query_slice(axis='z') puts +X right, while render_views_png "
+    "Front looks from +Z toward -Z (-X Port right, +X Stbd left).\n"
+    "\n"
+    "Workflow:\n"
+    "1. list_blueprints -> load_blueprint (check constructs[].subsystems first to identify "
+    "turrets/weapons instead of guessing by block count).\n"
+    "2. Verify geometry with render_views_png / render_slice_png plus query_slice / "
+    "query_region / inspect_block.\n"
+    "3. open_workspace -> apply_cad_ops (single op or ops batch, max 50).\n"
+    "4. Check export_blueprint(mode='diff'|'lint') and re-render.\n"
+    "5. Persist with export_blueprint(mode='save_copy').\n"
+    "\n"
+    "Critical rules:\n"
+    "- Use move_region (NEVER copy_paste_region + delete_region) to relocate blocks, "
+    "especially across overlapping regions. It preserves BlockData, BlockStringData, "
+    "BP1/BP2, and block states atomically.\n"
+    "- Heed moved_with_block_data / copied_with_block_data warnings: binary BlockData is "
+    "preserved verbatim, so embedded local coordinate references (e.g. AdvCannonAmmoIntake "
+    "-> AdvAmmoController) still point to the old coordinates unless re-linked in-game.\n"
+    "- inspect_block(include_block_data_tlv=true) returns neutral lossless ftd_tlv_v1 "
+    "framing (tag_id, field_id, raw hex, finite numeric previews) or raw_hex_fallback "
+    "without guessing unverified semantic field names.\n"
+    "- save_copy is strictly non-overwriting (409 on collision) and confined to configured "
+    "blueprint_dirs (403 outside; 64 MB cap / 413).\n"
+    "\n"
+    "Read MCP resource ftd-cad://guide/agent (resources/list, resources/read) for exact "
+    "JSON examples of all 10 CAD ops and verified BLR 0..23 rotation indices."
+)
+
+MCP_AGENT_GUIDE_MARKDOWN = """# FtD CAD Agent Guide (`ftd-cad://guide/agent`)
+
+On-demand technical reference for the FtD CAD local MCP server. All game data under the configured *From The Depths* installation is strictly read-only.
+
+## 1. Coordinate System & Constructs
+
+Native From The Depths (Unity left-handed) axes:
+- `+X` = Right (Starboard), `-X` = Left (Port)
+- `+Y` = Up, `-Y` = Down
+- `+Z` = Forward (Bow), `-Z` = Backward (Stern)
+
+Construct hierarchy:
+- `construct_index = 0` is the main hull (`Main Hull`).
+- `construct_index >= 1` are sub-constructs (turrets, spinblocks, pistons, etc.) ordered by pre-order DFS.
+- Block `local_position` values and CAD edits (`apply_cad_ops`) always operate in the target construct's local coordinate space.
+- `query_region` defaults to `space="world"`; pass `space="local"` with an explicit `construct_index` to query sub-construct coordinates directly.
+
+2D slice (`query_slice` / `render_slice_png`) `u/v` orientation (rows ordered `max_v` down to `min_v`):
+- `axis = "y"` (Top-Down deck plan at `Y = coord`): `u = X` (`-X` Port left -> `+X` Stbd right), `v = Z` (`+Z` Bow top -> `-Z` Stern bottom).
+- `axis = "x"` (Side elevation at `X = coord`): `u = Z` (`-Z` Stern left -> `+Z` Bow right), `v = Y` (`+Y` Up top -> `-Y` Down bottom).
+- `axis = "z"` (Bow cross-section at `Z = coord`): `u = X` (`-X` Port left -> `+X` Stbd right), `v = Y` (`+Y` Up top -> `-Y` Down bottom).
+
+`render_views_png` orientation note:
+- `top`: looks from `+Y` down (`+X Stbd` right, `+Z Bow` up).
+- `side`: looks from `+X Stbd` toward `-X Port` (`+Z Bow` right, `+Y Up` up).
+- `front`: looks from `+Z Bow` toward `-Z Stern` (`-X Port` right, `+X Stbd` left, `+Y Up` up). This is horizontally mirrored compared to `query_slice(axis="z")`. Always check the canvas axis labels.
+- `iso`: 3/4 Bow-Starboard-Above vantage (`+Z Bow` down-right, `+X Stbd` down-left, `+Y Up` up).
+
+## 2. Recommended End-to-End Workflow
+
+1. **Discover & load:** `list_blueprints(query=..., limit=...)` -> `load_blueprint(path=...)`.
+   - Read `constructs[].subsystems` first to identify turrets, APS/CRAM/missile/laser weapons, AI, engines, and propulsion instead of guessing by block count.
+2. **Visual & spatial verification:**
+   - Render overview sheets via `render_views_png(blueprint_id=..., views="4view", overlay="paint"|"armour"|"category")`.
+   - Inspect interiors via `render_slice_png` and `query_slice` (ASCII grid + legend), and query exact block indices/GUIDs/positions via `query_region`.
+   - Inspect single-block metadata, strings, and optional binary framing via `inspect_block`.
+   - Run baseline `diff_blueprints` / `lint_blueprint` as needed; pass returned `diff_id` / `lint_id` into `query_slice`, `render_slice_png`, or `render_views_png`.
+3. **Edit in workspace:** `open_workspace(path=... | blueprint_id=... | blank=true)` -> `apply_cad_ops(workspace_id=..., op={...})` or `ops=[...]`.
+   - Use `search_catalog_palette` to look up valid block GUIDs, materials, extents, and refit targets.
+4. **Verify edits:** Query/render directly against `workspace_id`, and run `export_blueprint(workspace_id=..., mode="diff")` and `export_blueprint(workspace_id=..., mode="lint")`.
+5. **Persist safely:** `export_blueprint(workspace_id=..., mode="save_copy", filename="...", target_dir=...)`.
+
+## 3. All 10 `apply_cad_ops` Operations (Exact Schemas)
+
+Call `apply_cad_ops` with `workspace_id` and exactly one of `op` (object) or `ops` (array, 1..`50` ops per call).
+Shared limits & types (`backend/ftd_cad/editor.py`):
+- `MAX_OPS_BLOCKS_PER_CALL = 20000` (per-op placement/copy/move/mirror cap).
+- `MAX_BATCH_OPS = 50` (max operations in `ops`).
+- `MAX_NAME_LENGTH = 128` (workspace name, no control chars).
+- `construct_index`: integer `>= 0` (default `0`; ignored by `rename`).
+- `position`, `min_pos`, `max_pos`, `offset`: 3-element integer array `[x, y, z]`. `min_pos`/`max_pos` are normalized component-wise and inclusive.
+- `rotation_index`: integer `0..23` (default `0`).
+- `color_index`: integer `0..31` (default `0`).
+- `mirror`: optional object or `null`: `{"enabled": false, "axis": "x", "plane": 0.0}`. `axis` is `"x"|"y"|"z"`; `plane` must be an integer or `.5` half-integer.
+- Every op returns `type`, `label`, `placed`, `deleted`, `changed`, `skipped` (plus `copied_with_block_data` / `moved_with_block_data` and optional `warning` on copy/move).
+
+### `place_blocks`
+Place one or more explicit blocks. Optional `overwrite` (default `false`), `mirror` (default disabled).
+```json
+{
+  "type": "place_blocks",
+  "construct_index": 0,
+  "overwrite": false,
+  "mirror": {"enabled": false, "axis": "x", "plane": 0.0},
+  "blocks": [
+    {"guid": "<block-guid>", "position": [0, 1, 1], "rotation_index": 0, "color_index": 0}
+  ]
+}
+```
+
+### `delete_blocks`
+Delete specific blocks by slot index. Optional `mirror` (deletes mirror counterpart if found).
+```json
+{
+  "type": "delete_blocks",
+  "construct_index": 0,
+  "block_indices": [0],
+  "mirror": {"enabled": false, "axis": "x", "plane": 0.0}
+}
+```
+
+### `delete_region`
+Delete all blocks intersecting `[min_pos, max_pos]`. Optional `mirror` (also deletes mirrored box).
+```json
+{
+  "type": "delete_region",
+  "construct_index": 0,
+  "min_pos": [-1, 0, -1],
+  "max_pos": [1, 1, 1],
+  "mirror": {"enabled": false, "axis": "x", "plane": 0.0}
+}
+```
+
+### `fill_box`
+Tile a single block GUID across `[min_pos, max_pos]` (auto-stepping by rotated multi-voxel extents).
+Optional `rotation_index` (`0`), `color_index` (`0`), `overwrite` (`false`), `hollow` (`false`), `mirror` (disabled).
+```json
+{
+  "type": "fill_box",
+  "construct_index": 0,
+  "min_pos": [-1, 0, -1],
+  "max_pos": [1, 1, 1],
+  "guid": "<block-guid>",
+  "rotation_index": 0,
+  "color_index": 0,
+  "overwrite": false,
+  "hollow": false,
+  "mirror": {"enabled": false, "axis": "x", "plane": 0.0}
+}
+```
+
+### `refit_material`
+Convert blocks matching `from_material` to equivalent shapes in `to_material` (via catalog refit table).
+Optional `min_pos` and `max_pos` (provide both or neither; omit to refit whole construct).
+```json
+{
+  "type": "refit_material",
+  "construct_index": 0,
+  "from_material": "Metal",
+  "to_material": "Heavy Armour",
+  "min_pos": [-2, 0, -2],
+  "max_pos": [2, 2, 2]
+}
+```
+
+### `paint_region`
+Set `color_index` (`0..31`, default `0`) on blocks selected by `block_indices` and/or `min_pos`+`max_pos` (at least one selector required). Optional `mirror` (disabled).
+```json
+{
+  "type": "paint_region",
+  "construct_index": 0,
+  "color_index": 1,
+  "min_pos": [-1, 0, -1],
+  "max_pos": [1, 0, 1],
+  "mirror": {"enabled": false, "axis": "x", "plane": 0.0}
+}
+```
+
+### `copy_paste_region`
+Duplicate all blocks intersecting `[min_pos, max_pos]` translated by `offset`.
+Optional `overwrite` (`false`). Returns `copied_with_block_data` and a `warning` when `> 0`.
+Do NOT use `copy_paste_region` + `delete_region` to relocate blocks; use `move_region`.
+```json
+{
+  "type": "copy_paste_region",
+  "construct_index": 0,
+  "min_pos": [0, 0, 0],
+  "max_pos": [1, 0, 1],
+  "offset": [3, 0, 0],
+  "overwrite": false
+}
+```
+
+### `move_region`
+Atomically relocate all blocks intersecting `[min_pos, max_pos]` by `offset` (supports overlapping source/destination regions).
+Preserves `orig_index`, binary `BlockData`, `BlockStringData`, `BP1`/`BP2`, and block states in-place.
+Optional `overwrite` (`false`), `include_decorations` (`true`).
+With `overwrite=false`, any collision with non-moving external blocks aborts atomically before mutation.
+Returns `moved_with_block_data` and a `warning` when `> 0`.
+```json
+{
+  "type": "move_region",
+  "construct_index": 0,
+  "min_pos": [0, 0, 0],
+  "max_pos": [1, 0, 1],
+  "offset": [1, 0, 0],
+  "overwrite": false,
+  "include_decorations": true
+}
+```
+
+### `mirror_region`
+Mirror blocks intersecting `[min_pos, max_pos]` across `axis` (`"x"|"y"|"z"`, default `"x"`) at `plane` (integer or `.5`, default `0.0`).
+Applies catalog chiral replacement GUIDs and exact `BLR` reflection math. Optional `overwrite` (`false`).
+```json
+{
+  "type": "mirror_region",
+  "construct_index": 0,
+  "min_pos": [1, 0, 0],
+  "max_pos": [2, 1, 2],
+  "axis": "x",
+  "plane": 0.0,
+  "overwrite": false
+}
+```
+
+### `rename`
+Rename the workspace blueprint (does not take `construct_index`).
+```json
+{
+  "type": "rename",
+  "name": "Refitted Hull"
+}
+```
+
+## 4. Verified `BLR` Rotation Indices (`0..23`)
+
+Exact rotated local basis vectors `(R @ +X, R @ +Y, R @ +Z)` verified against `backend/ftd_cad/rotations.py` (`BLR_MATRICES`). Every matrix is proper orthogonal (`det = +1`).
+
+| BLR | Right (`+X`) | Up (`+Y`) | Forward (`+Z`) | Group |
+| ---: | --- | --- | --- | --- |
+| 0 | `(1, 0, 0)` | `(0, 1, 0)` | `(0, 0, 1)` | Upright, Fwd `+Z` (Bow) |
+| 1 | `(0, 0, -1)` | `(0, 1, 0)` | `(1, 0, 0)` | Upright, Fwd `+X` (Stbd) |
+| 2 | `(-1, 0, 0)` | `(0, 1, 0)` | `(0, 0, -1)` | Upright, Fwd `-Z` (Stern) |
+| 3 | `(0, 0, 1)` | `(0, 1, 0)` | `(-1, 0, 0)` | Upright, Fwd `-X` (Port) |
+| 4 | `(1, 0, 0)` | `(0, 0, 1)` | `(0, -1, 0)` | Fwd `-Y` (Down), Up `+Z` |
+| 5 | `(0, 0, -1)` | `(1, 0, 0)` | `(0, -1, 0)` | Fwd `-Y` (Down), Up `+X` |
+| 6 | `(-1, 0, 0)` | `(0, 0, -1)` | `(0, -1, 0)` | Fwd `-Y` (Down), Up `-Z` |
+| 7 | `(0, 0, 1)` | `(-1, 0, 0)` | `(0, -1, 0)` | Fwd `-Y` (Down), Up `-X` |
+| 8 | `(-1, 0, 0)` | `(0, 0, 1)` | `(0, 1, 0)` | Fwd `+Y` (Up), Up `+Z` |
+| 9 | `(0, 0, 1)` | `(1, 0, 0)` | `(0, 1, 0)` | Fwd `+Y` (Up), Up `+X` |
+| 10 | `(1, 0, 0)` | `(0, 0, -1)` | `(0, 1, 0)` | Fwd `+Y` (Up), Up `-Z` |
+| 11 | `(0, 0, -1)` | `(-1, 0, 0)` | `(0, 1, 0)` | Fwd `+Y` (Up), Up `-X` |
+| 12 | `(-1, 0, 0)` | `(0, -1, 0)` | `(0, 0, 1)` | Inverted (`-Y`), Fwd `+Z` |
+| 13 | `(0, 0, 1)` | `(0, -1, 0)` | `(1, 0, 0)` | Inverted (`-Y`), Fwd `+X` |
+| 14 | `(1, 0, 0)` | `(0, -1, 0)` | `(0, 0, -1)` | Inverted (`-Y`), Fwd `-Z` |
+| 15 | `(0, 0, -1)` | `(0, -1, 0)` | `(-1, 0, 0)` | Inverted (`-Y`), Fwd `-X` |
+| 16 | `(0, -1, 0)` | `(1, 0, 0)` | `(0, 0, 1)` | Rolled Up `+X`, Fwd `+Z` |
+| 17 | `(0, 1, 0)` | `(1, 0, 0)` | `(0, 0, -1)` | Rolled Up `+X`, Fwd `-Z` |
+| 18 | `(0, 1, 0)` | `(-1, 0, 0)` | `(0, 0, 1)` | Rolled Up `-X`, Fwd `+Z` |
+| 19 | `(0, -1, 0)` | `(-1, 0, 0)` | `(0, 0, -1)` | Rolled Up `-X`, Fwd `-Z` |
+| 20 | `(0, 1, 0)` | `(0, 0, 1)` | `(1, 0, 0)` | Rolled Up `+Z`, Fwd `+X` |
+| 21 | `(0, -1, 0)` | `(0, 0, 1)` | `(-1, 0, 0)` | Rolled Up `+Z`, Fwd `-X` |
+| 22 | `(0, -1, 0)` | `(0, 0, -1)` | `(1, 0, 0)` | Rolled Up `-Z`, Fwd `+X` |
+| 23 | `(0, 1, 0)` | `(0, 0, -1)` | `(-1, 0, 0)` | Rolled Up `-Z`, Fwd `-X` |
+
+## 5. `BlockData`, `inspect_block`, & Subsystems Guide
+
+### Construct Subsystems
+`load_blueprint` populates `constructs[i].subsystems` with:
+- `counts`: catalog-derived bucket counts (non-zero keys only), including `aps_autoloaders`, `aps_clips`, `aps_ammo_intakes`, `aps_barrels`, `aps_coolers_recoil`, `ammo_controllers`, `cram_parts`, `missile_parts`, `plasma_parts`, `particle_cannon_parts`, `laser_parts`, `turrets`, `spinblocks_pistons`, `ai_mainframes`, `ai_cards_connectors`, `sensors_detection`, `shields_defenses`, `engines_generators`, `propulsion`.
+- `top_components`: up to 12 most frequent non-structural, non-decoration components (`display_name`, `class_name`, `count`).
+
+### Detecting & Inspecting `BlockData`
+- `query_region` returns `has_block_data` (bool) for every returned block.
+- `inspect_block` accepts `construct_index`, `block_index`, and either `blueprint_id` or `workspace_id`. It returns catalog metadata, `string_data`, `has_block_data`, `block_data_bytes`, and `block_data_tlv`.
+- When `include_block_data_tlv=true` and binary `BlockData` is present:
+  - Valid framing returns `format: "ftd_tlv_v1"` with `total_bytes`, `len_a`, `len_b`, `section_count`, `truncated`, and `sections[]` (`tag_id`, `reserved`, `fields[]` containing `field_id`, `length`, `hex`, optional `int32_le`/`float32_le`, `int64_le`/`float64_le`, `vec3_i32`/`vec3_f32` for finite values, and optional `ascii_preview` up to 120 chars). Default output caps: `max_sections=64`, `max_fields_per_section=128`, `max_total_payload_bytes=8192`.
+  - Unknown or malformed framing never raises; it returns `format: "raw_hex_fallback"` with `total_bytes`, `raw_hex` (up to 1024 bytes), `truncated`, and `note`.
+  - No unverified semantic field names are guessed.
+
+### Local Coordinate Caveat on Move/Copy
+`move_region` and `copy_paste_region` preserve binary `BlockData` bytes verbatim. Some blocks (e.g. `AdvCannonAmmoIntake` linking to `AdvAmmoController`) may embed construct-local coordinates inside binary `BlockData`; those references are **not** rewritten automatically and may require re-linking in-game. Always inspect `moved_with_block_data` / `copied_with_block_data` and the returned `warning` string.
+
+## 6. Safety, Limits, & Error Recovery
+
+- **Undo / Redo:** `undo_redo_workspace(workspace_id=..., action="undo"|"redo", steps=1..20)`. Workspace undo stack depth is `MAX_UNDO_DEPTH = 50`.
+- **Atomic collision checks:** `move_region` validates all destination voxels before mutating any slot. With `overwrite=false`, collisions abort cleanly with no partial edit.
+- **Batch failure note:** `apply_cad_ops` validates op count (`<= 50`) and JSON shapes upfront, then executes `ops` sequentially. If op `i > 0` fails mid-batch, the error reports `i` applied op(s); undo `i` steps with `undo_redo_workspace` to roll back.
+- **Security invariants (HTTP/MCP parity):**
+  - `403`: any read/export path outside configured `blueprint_dirs`.
+  - `409`: `export_blueprint(mode="save_copy")` refuses to overwrite an existing file (atomic non-overwriting write).
+  - `413`: blueprint read/export exceeds `64 MB` (`MAX_BLUEPRINT_BYTES`).
+  - `400`: path traversal (`..`, separators), invalid/control-char filenames, or invalid op/spatial parameters.
+  - `404`: unknown `blueprint_id`, `workspace_id`, `diff_id`, `lint_id`, or `block_index`.
+  - `-32002`: MCP `resources/read` requested an unknown resource URI.
+- **Spatial & render bounds:**
+  - `query_region`: `MAX_REGION_SPAN = 200` per axis, `MAX_REGION_VOLUME = 125000`, `limit` `1..2000` (default `500`).
+  - `query_slice`: `MAX_SLICE_GRID_DIM = 256` (pass `min_u..max_u`, `min_v..max_v` crop window for megaships).
+  - `render_slice_png` / `render_views_png`: `width`/`height` in `128..2048`.
+- **Protocol framing:** JSON-RPC 2.0 newline-delimited stdio (`MAX_MCP_MESSAGE_BYTES = 16 MB`). Finite numbers only (`NaN`/`Infinity` rejected).
+"""
 
 MAX_MCP_MESSAGE_BYTES = 16 * 1024 * 1024  # 16 MB per JSON-RPC frame
 MAX_LIST_BLUEPRINTS_LIMIT = 500
@@ -224,7 +530,7 @@ def _compact_workspace_payload(
 
 
 def _tool_definitions() -> list[dict[str, Any]]:
-    """Return full MCP JSON Schema definitions for all 13 Tier 5 tools."""
+    """Return full MCP JSON Schema definitions for all 14 Tier 5 tools."""
     lint_props = _lint_options_schema_props()
     return [
         {
@@ -482,10 +788,47 @@ def _tool_definitions() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "inspect_block",
+            "description": (
+                "Inspect a single block by construct_index and block_index on a loaded blueprint or active workspace, "
+                "including catalog metadata, string_data, has_block_data/block_data_bytes, and optional lossless "
+                "ftd_tlv_v1 binary BlockData breakdown."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "blueprint_id": {"type": "string", "description": "Loaded blueprint ID (exclusive with workspace_id)."},
+                    "workspace_id": {"type": "string", "description": "Active editor workspace ID (exclusive with blueprint_id)."},
+                    "construct_index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Target construct index (0 = Main Hull, >= 1 = sub-construct).",
+                    },
+                    "block_index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Block slot index within the construct.",
+                    },
+                    "include_block_data_tlv": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "When true and the block carries binary BlockData, include parsed ftd_tlv_v1 sections/fields (or raw_hex_fallback).",
+                    },
+                },
+                "required": ["construct_index", "block_index"],
+                "additionalProperties": False,
+            },
+        },
+        {
             "name": "apply_cad_ops",
             "description": (
                 "Apply a single Tier 4 CAD operation (op) or sequential batch (ops, max 50) on a workspace, "
-                "returning compact revision, dirty flag, summary, and per-op results."
+                "returning compact revision, dirty flag, summary, and per-op results. "
+                "Supported ops (10): place_blocks, delete_blocks, delete_region, fill_box, refit_material, "
+                "paint_region, copy_paste_region, move_region, mirror_region, rename. "
+                "Use move_region (NOT copy_paste_region + delete_region) to relocate blocks, especially across "
+                "overlapping regions; move_region preserves binary BlockData, BlockStringData, BP1/BP2, and "
+                "block states atomically."
             ),
             "inputSchema": {
                 "type": "object",
@@ -493,14 +836,21 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "workspace_id": {"type": "string", "description": "Active editor workspace ID."},
                     "op": {
                         "type": "object",
-                        "description": "Single Tier 4 CAD operation object (exclusive with ops).",
+                        "description": (
+                            "Single Tier 4 CAD operation object (exclusive with ops). "
+                            "op.type must be one of: place_blocks, delete_blocks, delete_region, fill_box, "
+                            "refit_material, paint_region, copy_paste_region, move_region, mirror_region, rename."
+                        ),
                     },
                     "ops": {
                         "type": "array",
                         "items": {"type": "object"},
                         "minItems": 1,
                         "maxItems": MAX_BATCH_OPS,
-                        "description": f"Sequential list of Tier 4 CAD operations (max {MAX_BATCH_OPS}, exclusive with op).",
+                        "description": (
+                            f"Sequential list of Tier 4 CAD operations (max {MAX_BATCH_OPS}, exclusive with op). "
+                            "Use move_region (not copy_paste_region + delete_region) to relocate blocks across overlapping regions."
+                        ),
                     },
                 },
                 "required": ["workspace_id"],
@@ -588,6 +938,7 @@ class FtdCadMcpServer:
             "search_catalog_palette": self._tool_search_catalog_palette,
             "query_region": self._tool_query_region,
             "query_slice": self._tool_query_slice,
+            "inspect_block": self._tool_inspect_block,
             "diff_blueprints": self._tool_diff_blueprints,
             "lint_blueprint": self._tool_lint_blueprint,
             "render_slice_png": self._tool_render_slice_png,
@@ -697,6 +1048,12 @@ class FtdCadMcpServer:
         if method == "tools/call":
             return self._handle_tools_call(req_id, params_dict)
 
+        if method == "resources/list":
+            return self._ok(req_id, self._handle_resources_list())
+
+        if method == "resources/read":
+            return self._handle_resources_read(req_id, params_dict)
+
         return self._err(req_id, JSONRPC_METHOD_NOT_FOUND, f"Method not found: {method}")
 
     def _handle_initialize(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -709,12 +1066,45 @@ class FtdCadMcpServer:
             "protocolVersion": protocol_version,
             "capabilities": {
                 "tools": {"listChanged": False},
+                "resources": {"subscribe": False, "listChanged": False},
             },
             "serverInfo": {
                 "name": "ftd-cad-mcp",
                 "version": __version__,
             },
+            "instructions": MCP_SERVER_INSTRUCTIONS,
         }
+
+    def _handle_resources_list(self) -> dict[str, Any]:
+        return {
+            "resources": [
+                {
+                    "uri": AGENT_GUIDE_URI,
+                    "name": AGENT_GUIDE_NAME,
+                    "description": AGENT_GUIDE_DESCRIPTION,
+                    "mimeType": "text/markdown",
+                }
+            ]
+        }
+
+    def _handle_resources_read(self, req_id: Any, params: dict[str, Any]) -> dict[str, Any]:
+        uri = params.get("uri")
+        if not isinstance(uri, str) or not uri.strip():
+            return self._err(req_id, JSONRPC_INVALID_PARAMS, "resources/read requires a non-empty string 'uri'.")
+        if uri != AGENT_GUIDE_URI:
+            return self._err(req_id, MCP_RESOURCE_NOT_FOUND, f"Resource not found: {uri}")
+        return self._ok(
+            req_id,
+            {
+                "contents": [
+                    {
+                        "uri": AGENT_GUIDE_URI,
+                        "mimeType": "text/markdown",
+                        "text": MCP_AGENT_GUIDE_MARKDOWN,
+                    }
+                ]
+            },
+        )
 
     def _handle_tools_call(self, req_id: Any, params: dict[str, Any]) -> dict[str, Any]:
         tool_name = params.get("name")
@@ -868,7 +1258,7 @@ class FtdCadMcpServer:
         return loaded_diff, loaded_lint
 
     # ------------------------------------------------------------------
-    # Tool implementations (13 tools per docs/tier5-contract.md §5.2)
+    # Tool implementations (14 tools per docs/tier5-contract.md §5.2)
     # ------------------------------------------------------------------
 
     def _tool_list_blueprints(self, args: dict[str, Any]) -> list[dict[str, Any]]:
@@ -988,6 +1378,53 @@ class FtdCadMcpServer:
         )
         if ws_id is not None:
             result = {**result, "workspace_id": ws_id}
+        return self._text_content(result)
+
+    def _tool_inspect_block(self, args: dict[str, Any]) -> list[dict[str, Any]]:
+        bp_id = _require_optional_str(args, "blueprint_id", non_empty=True)
+        ws_id = _require_optional_str(args, "workspace_id", non_empty=True)
+        if (bp_id is None) == (ws_id is None):
+            raise ValueError("Provide exactly one of blueprint_id or workspace_id.")
+        construct_index = _require_int(args.get("construct_index"), "construct_index", min_value=0)
+        block_index = _require_int(args.get("block_index"), "block_index", min_value=0)
+        include_tlv = _require_bool(args.get("include_block_data_tlv", False), "include_block_data_tlv")
+
+        if ws_id is not None:
+            workspace = self.state.get_workspace(ws_id)
+            if workspace is None:
+                raise HTTPException(status_code=404, detail=f"Editor workspace not found: {ws_id}")
+            if include_tlv:
+                detail, raw_body = workspace.get_block_with_raw_data(construct_index, block_index)
+            else:
+                detail, raw_body = workspace.get_block(construct_index, block_index), None
+            if detail is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Block not found: construct={construct_index}, block={block_index}",
+                )
+            result = dict(detail)
+            result["block_data_tlv"] = (
+                parse_block_data_tlv(raw_body) if (include_tlv and raw_body is not None) else None
+            )
+            result["workspace_id"] = ws_id
+            return self._text_content(result)
+
+        assert bp_id is not None
+        loaded = self.state.get_blueprint_strict(bp_id)
+        if loaded is None:
+            raise HTTPException(status_code=404, detail=f"Blueprint not loaded: {bp_id}")
+        detail = loaded.get_block(construct_index, block_index)
+        if detail is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Block not found: construct={construct_index}, block={block_index}",
+            )
+        result = dict(detail)
+        if include_tlv:
+            raw_body = loaded.get_block_data_map(construct_index).get(block_index)
+            result["block_data_tlv"] = parse_block_data_tlv(raw_body) if raw_body is not None else None
+        else:
+            result["block_data_tlv"] = None
         return self._text_content(result)
 
     def _tool_diff_blueprints(self, args: dict[str, Any]) -> list[dict[str, Any]]:

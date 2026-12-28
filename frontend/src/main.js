@@ -126,6 +126,15 @@ const dom = {
   editMirrorEnabled: $("edit-mirror-enabled"),
   editMirrorAxis: $("edit-mirror-axis"),
   editMirrorPlane: $("edit-mirror-plane"),
+  editRegionBoxLabel: $("edit-region-box-label"),
+  btnEditRegionClear: $("btn-edit-region-clear"),
+  editRegionDx: $("edit-region-dx"),
+  editRegionDy: $("edit-region-dy"),
+  editRegionDz: $("edit-region-dz"),
+  editRegionIncludeDecos: $("edit-region-include-decos"),
+  btnEditMoveRegion: $("btn-edit-move-region"),
+  btnEditCopyRegion: $("btn-edit-copy-region"),
+  editRegionFeedback: $("edit-region-feedback"),
   editRefitFrom: $("edit-refit-from"),
   editRefitTo: $("edit-refit-to"),
   editRefitUseBox: $("edit-refit-use-box"),
@@ -474,15 +483,26 @@ function setActiveEditTool(tool) {
     "place",
     "delete",
     "eyedropper",
+    "box_select",
     "box_fill",
     "box_hollow",
     "box_delete",
     "paint",
   ]);
   if (!validTools.has(tool)) return;
+  const prevTool = state.editTool;
   state.editTool = tool;
   if (dom.editToolSelect) {
     dom.editToolSelect.value = tool;
+  }
+  const mutatingBoxTools = new Set(["box_fill", "box_hollow", "box_delete"]);
+  const crossingBoxSelectAndMutate =
+    (prevTool === "box_select" && mutatingBoxTools.has(tool)) ||
+    (mutatingBoxTools.has(prevTool) && tool === "box_select");
+  if (crossingBoxSelectAndMutate && state.editBoxCornerA && !state.editBoxCornerB) {
+    state.editBoxCornerA = null;
+    ui.setEditRegionFeedback("");
+    syncEditChrome(false);
   }
   syncViewportEditConfig();
   refreshControlsUi();
@@ -1666,12 +1686,20 @@ function displayEditScene(
 
   const opLabel = wsData.last_op?.label || null;
   const skipped = Number(wsData.last_op?.skipped ?? 0);
+  const opWarning =
+    typeof wsData.last_op?.warning === "string" && wsData.last_op.warning.trim()
+      ? wsData.last_op.warning.trim()
+      : null;
   const skippedSuffix =
     skipped > 0 ? ` (${skipped.toLocaleString()} skipped due to collision)` : "";
+  const warningSuffix = opWarning ? ` · ⚠ ${opWarning}` : "";
   const statusBase = opLabel
-    ? `${opLabel}${skippedSuffix} · ${totalBlocks} blocks`
+    ? `${opLabel}${skippedSuffix} · ${totalBlocks} blocks${warningSuffix}`
     : `Editing "${wsData.name || sceneData.name || "Workspace"}" (${totalBlocks} blocks)`;
-  const statusTone = skipped > 0 ? "warn" : "ok";
+  const statusTone = opWarning || skipped > 0 ? "warn" : "ok";
+  if (opWarning) {
+    ui.setEditRegionFeedback(opWarning, "warn");
+  }
 
   if (meshGuids.length > 0) {
     loadMeshesForScene(sceneData, meshGuids, activeSeq, editTitle, {
@@ -1802,19 +1830,20 @@ async function applyWorkspaceDeltaResponse(wsData, opSeq, epoch) {
   if (prevSelectedSlot !== null) {
     if (viewport.selectedInstanceIndex === null) {
       ui.clearInspector();
-      dom.workspace?.classList.remove("inspector-open");
+      dom.inspectorPane?.classList.remove("inspector-open");
     } else if (
       Array.isArray(patch?.updated?.instance_indices) &&
       patch.updated.instance_indices.includes(prevSelectedSlot)
     ) {
       const cIdx = viewport.constructIndices?.[prevSelectedSlot];
       const bIdx = viewport.blockIndices?.[prevSelectedSlot];
-      if (Number.isInteger(cIdx) && Number.isInteger(bIdx)) {
-        handleSelectBlock({
-          instanceIndex: prevSelectedSlot,
-          constructIndex: cIdx,
-          blockIndex: bIdx,
-        });
+      if (
+        Number.isInteger(cIdx) &&
+        cIdx >= 0 &&
+        Number.isInteger(bIdx) &&
+        bIdx >= 0
+      ) {
+        handleSelectBlock(cIdx, bIdx, prevSelectedSlot);
       }
     }
   }
@@ -1830,12 +1859,20 @@ async function applyWorkspaceDeltaResponse(wsData, opSeq, epoch) {
   ).toLocaleString();
   const opLabel = wsData.last_op?.label || null;
   const skipped = Number(wsData.last_op?.skipped ?? 0);
+  const opWarning =
+    typeof wsData.last_op?.warning === "string" && wsData.last_op.warning.trim()
+      ? wsData.last_op.warning.trim()
+      : null;
   const skippedSuffix =
     skipped > 0 ? ` (${skipped.toLocaleString()} skipped due to collision)` : "";
+  const warningSuffix = opWarning ? ` · ⚠ ${opWarning}` : "";
   const statusBase = opLabel
-    ? `${opLabel}${skippedSuffix} · ${totalBlocks} blocks`
+    ? `${opLabel}${skippedSuffix} · ${totalBlocks} blocks${warningSuffix}`
     : `Editing "${wsData.name || mergedScene.name || "Workspace"}" (${totalBlocks} blocks)`;
-  ui.setStatus(statusBase, skipped > 0 ? "warn" : "ok");
+  ui.setStatus(statusBase, opWarning || skipped > 0 ? "warn" : "ok");
+  if (opWarning) {
+    ui.setEditRegionFeedback(opWarning, "warn");
+  }
   return true;
 }
 
@@ -2306,6 +2343,7 @@ async function handleOpenEditCopy() {
     state.editActiveConstructIndex = 0;
     state.editBoxCornerA = null;
     state.editBoxCornerB = null;
+    ui.setEditRegionFeedback("");
     applyWorkspaceResponse(wsData, {
       preserveCamera: false,
       resetHidden: true,
@@ -2343,6 +2381,7 @@ async function handleNewBlankWorkspace() {
     state.editActiveConstructIndex = 0;
     state.editBoxCornerA = null;
     state.editBoxCornerB = null;
+    ui.setEditRegionFeedback("");
     applyWorkspaceResponse(wsData, {
       preserveCamera: false,
       resetHidden: true,
@@ -2360,11 +2399,13 @@ async function handleNewBlankWorkspace() {
   }
 }
 
-async function executeEditorOp(op) {
+async function executeEditorOp(op, { onError = null } = {}) {
   if (state.editOpInFlight) return null;
   const ws = state.activeWorkspace;
   if (!ws?.workspace_id) {
-    ui.setStatus("Open a blueprint copy or New Blank craft first.", "warn");
+    const msg = "Open a blueprint copy or New Blank craft first.";
+    ui.setStatus(msg, "warn");
+    if (typeof onError === "function") onError(msg, null);
     return null;
   }
 
@@ -2388,7 +2429,9 @@ async function executeEditorOp(op) {
     return wsData;
   } catch (err) {
     if (seq !== state.editOpSeq || epoch !== state.catalogEpoch) return null;
-    ui.setStatus(`Edit failed: ${err?.message || err}`, "error");
+    const errMsg = err?.message || String(err);
+    ui.setStatus(`Edit failed: ${errMsg}`, "error");
+    if (typeof onError === "function") onError(errMsg, err);
     return null;
   } finally {
     if (seq === state.editOpSeq) {
@@ -2411,6 +2454,7 @@ async function handleEditUndo() {
   try {
     const wsData = await undoEditorWorkspace(ws.workspace_id, true, "delta");
     if (seq !== state.editOpSeq || epoch !== state.catalogEpoch) return;
+    ui.setEditRegionFeedback("");
     if (wsData?.response_mode === "delta" && wsData.patch) {
       await applyWorkspaceDeltaResponse(wsData, seq, epoch);
     } else {
@@ -2445,6 +2489,7 @@ async function handleEditRedo() {
   try {
     const wsData = await redoEditorWorkspace(ws.workspace_id, true, "delta");
     if (seq !== state.editOpSeq || epoch !== state.catalogEpoch) return;
+    ui.setEditRegionFeedback("");
     if (wsData?.response_mode === "delta" && wsData.patch) {
       await applyWorkspaceDeltaResponse(wsData, seq, epoch);
     } else {
@@ -2590,9 +2635,14 @@ async function handleEditClick(info) {
     return;
   }
 
-  if (tool === "box_fill" || tool === "box_hollow" || tool === "box_delete") {
+  if (
+    tool === "box_select" ||
+    tool === "box_fill" ||
+    tool === "box_hollow" ||
+    tool === "box_delete"
+  ) {
     const corner =
-      tool === "box_delete"
+      tool === "box_delete" || tool === "box_select"
         ? hitPosition || placePosition
         : placePosition || hitPosition;
     if (!Array.isArray(corner)) return;
@@ -2625,6 +2675,15 @@ async function handleEditClick(info) {
       Math.max(cornerA[1], cornerB[1]),
       Math.max(cornerA[2], cornerB[2]),
     ];
+
+    if (tool === "box_select") {
+      ui.setEditRegionFeedback("");
+      ui.setStatus(
+        `Box selected (${minPos[0]}, ${minPos[1]}, ${minPos[2]})..(${maxPos[0]}, ${maxPos[1]}, ${maxPos[2]}). Ready to Move, Copy, or Refit.`,
+        "ok"
+      );
+      return;
+    }
 
     if (tool === "box_delete") {
       await executeEditorOp({
@@ -2725,6 +2784,142 @@ async function handleEditStroke(info) {
       block_indices: blockIndices,
       mirror,
     });
+  }
+}
+
+async function handleEditRegionTransform(opType) {
+  const ws = state.activeWorkspace;
+  if (!ws?.workspace_id) {
+    const msg = "Open a blueprint copy or New Blank craft first.";
+    ui.setStatus(msg, "warn");
+    ui.setEditRegionFeedback(msg, "warn");
+    return;
+  }
+
+  if (!state.editBoxCornerA || !state.editBoxCornerB) {
+    const msg = "Select a 2-corner box first using the Box Select (2-click) tool.";
+    ui.setStatus(msg, "warn");
+    ui.setEditRegionFeedback(msg, "warn");
+    return;
+  }
+
+  const strDx = String(dom.editRegionDx?.value ?? "").trim();
+  const strDy = String(dom.editRegionDy?.value ?? "").trim();
+  const strDz = String(dom.editRegionDz?.value ?? "").trim();
+  const rawDx = Number(strDx);
+  const rawDy = Number(strDy);
+  const rawDz = Number(strDz);
+  if (
+    !strDx ||
+    !strDy ||
+    !strDz ||
+    !Number.isFinite(rawDx) ||
+    !Number.isFinite(rawDy) ||
+    !Number.isFinite(rawDz) ||
+    !Number.isInteger(rawDx) ||
+    !Number.isInteger(rawDy) ||
+    !Number.isInteger(rawDz)
+  ) {
+    const msg = "Offset values (dX, dY, dZ) must be finite integers.";
+    ui.setStatus(msg, "warn");
+    ui.setEditRegionFeedback(msg, "warn");
+    return;
+  }
+
+  const offset = [rawDx, rawDy, rawDz];
+  if (offset[0] === 0 && offset[1] === 0 && offset[2] === 0) {
+    const msg = "Offset is (0, 0, 0); enter a non-zero dX, dY, or dZ.";
+    ui.setStatus(msg, "warn");
+    ui.setEditRegionFeedback(msg, "warn");
+    return;
+  }
+
+  const minPos = [
+    Math.min(state.editBoxCornerA[0], state.editBoxCornerB[0]),
+    Math.min(state.editBoxCornerA[1], state.editBoxCornerB[1]),
+    Math.min(state.editBoxCornerA[2], state.editBoxCornerB[2]),
+  ];
+  const maxPos = [
+    Math.max(state.editBoxCornerA[0], state.editBoxCornerB[0]),
+    Math.max(state.editBoxCornerA[1], state.editBoxCornerB[1]),
+    Math.max(state.editBoxCornerA[2], state.editBoxCornerB[2]),
+  ];
+
+  const payload =
+    opType === "move_region"
+      ? {
+          type: "move_region",
+          construct_index: state.editActiveConstructIndex,
+          min_pos: minPos,
+          max_pos: maxPos,
+          offset,
+          overwrite: Boolean(state.editOverwrite),
+          include_decorations: dom.editRegionIncludeDecos
+            ? Boolean(dom.editRegionIncludeDecos.checked)
+            : true,
+        }
+      : {
+          type: "copy_paste_region",
+          construct_index: state.editActiveConstructIndex,
+          min_pos: minPos,
+          max_pos: maxPos,
+          offset,
+          overwrite: Boolean(state.editOverwrite),
+        };
+
+  ui.setEditRegionFeedback("");
+  if (dom.btnEditMoveRegion) dom.btnEditMoveRegion.disabled = true;
+  if (dom.btnEditCopyRegion) dom.btnEditCopyRegion.disabled = true;
+  let opErrMsg = null;
+  try {
+    const wsData = await executeEditorOp(payload, {
+      onError: (msg) => {
+        opErrMsg = msg;
+      },
+    });
+    if (!wsData) {
+      if (opErrMsg) {
+        ui.setEditRegionFeedback(opErrMsg, "error");
+      }
+      return;
+    }
+
+    const op = wsData.last_op || {};
+    const warning =
+      typeof op.warning === "string" && op.warning.trim()
+        ? op.warning.trim()
+        : "";
+    const skipped = Number(op.skipped ?? 0);
+    const changed = Number(op.changed ?? 0);
+
+    if (opType === "move_region" && changed > 0 && state.editBoxCornerA && state.editBoxCornerB) {
+      state.editBoxCornerA = [
+        state.editBoxCornerA[0] + offset[0],
+        state.editBoxCornerA[1] + offset[1],
+        state.editBoxCornerA[2] + offset[2],
+      ];
+      state.editBoxCornerB = [
+        state.editBoxCornerB[0] + offset[0],
+        state.editBoxCornerB[1] + offset[1],
+        state.editBoxCornerB[2] + offset[2],
+      ];
+      syncEditChrome(false);
+      syncViewportEditConfig();
+    }
+
+    if (warning) {
+      ui.setEditRegionFeedback(warning, "warn");
+    } else if (skipped > 0) {
+      const label = op.label || "Region updated";
+      ui.setEditRegionFeedback(
+        `${label} (${skipped.toLocaleString()} skipped due to collision).`,
+        "warn"
+      );
+    } else if (op.label) {
+      ui.setEditRegionFeedback(op.label, "ok");
+    }
+  } finally {
+    syncEditChrome(false);
   }
 }
 
@@ -3000,6 +3195,7 @@ async function handleRebuildCatalog() {
     state.editBoxCornerA = null;
     state.editBoxCornerB = null;
     state.editSelectedBlock = null;
+    ui.setEditRegionFeedback("");
     state.inspectReloadPending =
       (wasDiffMode || wasLintMode || wasEditMode) && Boolean(savedLastLoadPath);
     if (wasDiffMode || wasLintMode || wasEditMode) {
@@ -3378,6 +3574,7 @@ function wireControls() {
     state.editActiveConstructIndex = Number.isInteger(parsed) && parsed >= 0 ? parsed : 0;
     state.editBoxCornerA = null;
     state.editBoxCornerB = null;
+    ui.setEditRegionFeedback("");
     syncEditChrome(false);
     syncViewportEditConfig();
   });
@@ -3386,9 +3583,7 @@ function wireControls() {
   dom.btnEditRedo?.addEventListener("click", handleEditRedo);
 
   dom.editToolSelect?.addEventListener("change", () => {
-    state.editTool = dom.editToolSelect.value || "place";
-    syncViewportEditConfig();
-    refreshControlsUi();
+    setActiveEditTool(dom.editToolSelect.value || "place");
   });
 
   dom.editOverwrite?.addEventListener("change", () => {
@@ -3441,6 +3636,21 @@ function wireControls() {
   dom.editMirrorAxis?.addEventListener("change", syncMirrorFromInputs);
   dom.editMirrorPlane?.addEventListener("input", syncMirrorFromInputs);
   dom.editMirrorPlane?.addEventListener("change", syncMirrorFromInputs);
+
+  dom.btnEditMoveRegion?.addEventListener("click", () =>
+    handleEditRegionTransform("move_region")
+  );
+  dom.btnEditCopyRegion?.addEventListener("click", () =>
+    handleEditRegionTransform("copy_paste_region")
+  );
+  dom.btnEditRegionClear?.addEventListener("click", () => {
+    state.editBoxCornerA = null;
+    state.editBoxCornerB = null;
+    ui.setEditRegionFeedback("");
+    syncEditChrome(false);
+    syncViewportEditConfig();
+    ui.setStatus("Cleared box selection.", "info");
+  });
 
   dom.btnEditRefit?.addEventListener("click", handleEditRefit);
   dom.btnEditPreviewDiff?.addEventListener("click", handleEditPreviewDiff);
@@ -3518,6 +3728,7 @@ function wireControls() {
         event.preventDefault();
         state.editBoxCornerA = null;
         state.editBoxCornerB = null;
+        ui.setEditRegionFeedback("");
         syncEditChrome(false);
         syncViewportEditConfig();
         ui.setStatus("Cleared box selection.", "info");

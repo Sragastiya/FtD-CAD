@@ -14,11 +14,14 @@ from ftd_cad import __version__
 from ftd_cad.catalog import load_or_build_catalog
 from ftd_cad.config import Settings
 from ftd_cad.mcp_server import (
+    AGENT_GUIDE_URI,
     JSONRPC_INVALID_PARAMS,
     JSONRPC_INVALID_REQUEST,
     JSONRPC_METHOD_NOT_FOUND,
     JSONRPC_PARSE_ERROR,
     MAX_BATCH_OPS,
+    MCP_RESOURCE_NOT_FOUND,
+    MCP_SERVER_INSTRUCTIONS,
     FtdCadMcpServer,
 )
 
@@ -46,6 +49,7 @@ EXPECTED_TOOLS: frozenset[str] = frozenset({
     "search_catalog_palette",
     "query_region",
     "query_slice",
+    "inspect_block",
     "diff_blueprints",
     "lint_blueprint",
     "render_slice_png",
@@ -263,8 +267,12 @@ def test_jsonrpc_protocol_lifecycle_and_errors(mcp_env: dict[str, Any]) -> None:
     assert init_resp is not None
     assert init_resp["id"] == 1
     assert init_resp["result"]["protocolVersion"] == "2025-03-26"
-    assert init_resp["result"]["capabilities"] == {"tools": {"listChanged": False}}
+    assert init_resp["result"]["capabilities"] == {
+        "tools": {"listChanged": False},
+        "resources": {"subscribe": False, "listChanged": False},
+    }
     assert init_resp["result"]["serverInfo"] == {"name": "ftd-cad-mcp", "version": __version__}
+    assert init_resp["result"]["instructions"] == MCP_SERVER_INSTRUCTIONS
 
     # Initialize echoing 2024-11-05
     init_legacy = server.handle_message(
@@ -286,19 +294,19 @@ def test_jsonrpc_protocol_lifecycle_and_errors(mcp_env: dict[str, Any]) -> None:
     ping_resp = server.handle_message({"jsonrpc": "2.0", "id": 2, "method": "ping"})
     assert ping_resp == {"jsonrpc": "2.0", "id": 2, "result": {}}
 
-    # tools/list returns all 13 typed tools with JSON schemas
+    # tools/list returns all 14 typed tools with JSON schemas
     list_resp = server.handle_message({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
     assert list_resp is not None
     tools = list_resp["result"]["tools"]
     names = {t["name"] for t in tools}
     assert names == EXPECTED_TOOLS
-    assert len(tools) == 13
+    assert len(tools) == 14
     for tool in tools:
         assert isinstance(tool["description"], str) and tool["description"]
         assert tool["inputSchema"]["type"] == "object"
 
     # Unknown method -> -32601
-    unknown_resp = server.handle_message({"jsonrpc": "2.0", "id": 4, "method": "resources/list"})
+    unknown_resp = server.handle_message({"jsonrpc": "2.0", "id": 4, "method": "unknown/method"})
     assert unknown_resp is not None
     assert unknown_resp["error"]["code"] == JSONRPC_METHOD_NOT_FOUND
     assert unknown_resp["id"] == 4
@@ -796,7 +804,7 @@ def test_stdio_roundtrip_and_loop_resilience(mcp_env: dict[str, Any]) -> None:
     assert parsed[2]["error"]["code"] == JSONRPC_PARSE_ERROR
 
     assert parsed[3]["id"] == 3
-    assert len(parsed[3]["result"]["tools"]) == 13
+    assert len(parsed[3]["result"]["tools"]) == 14
 
     assert parsed[4]["id"] == 4
     assert parsed[4]["result"]["isError"] is False
@@ -859,3 +867,221 @@ def test_stdio_oversized_line_and_utf8_roundtrip(
     assert utf8_payload["files"] == []
 
     assert parsed[2] == {"jsonrpc": "2.0", "id": 12, "result": {}}
+
+
+def test_inspect_block_mcp_tool_and_move_region_schema(mcp_env: dict[str, Any]) -> None:
+    import struct
+    from ftd_cad.serializer import encode_block_data_records
+
+    server: FtdCadMcpServer = mcp_env["server"]
+    bp_dir: Path = mcp_env["bp_dir"]
+
+    # Check apply_cad_ops description advertises move_region
+    list_resp = server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    assert list_resp is not None
+    tools_by_name = {t["name"]: t for t in list_resp["result"]["tools"]}
+    apply_desc = tools_by_name["apply_cad_ops"]["description"]
+    assert "move_region" in apply_desc
+    assert "place_blocks" in apply_desc
+    assert "copy_paste_region" in apply_desc
+
+    # Create a blueprint with BlockData + BlockStringData
+    ai_body = struct.pack("<IH", 7, 13) + b"\x05\x00\x00\x00\x00\x00\x00" + struct.pack("<HB", 2, 10) + b"TestTag123"
+    raw = _blueprint_dict(
+        [(2, (0, 0, 0), 0), (4, (0, 1, 0), 0)],
+        name="Inspect Block Test",
+    )
+    raw["Blueprint"]["BlockData"] = encode_block_data_records({1: ai_body})
+    raw["Blueprint"]["BlockStringDataIds"] = [1]
+    raw["Blueprint"]["BlockStringData"] = ["Main Brain"]
+    bp_path = bp_dir / "inspect_block.blueprint"
+    bp_path.write_text(json.dumps(raw), encoding="utf-8")
+
+    loaded = _parse_text_json(_rpc_call_tool(server, "load_blueprint", {"path": str(bp_path)}))
+    bp_id = loaded["blueprint_id"]
+
+    # inspect_block on loaded blueprint (without and with TLV)
+    plain = _parse_text_json(
+        _rpc_call_tool(server, "inspect_block", {"blueprint_id": bp_id, "construct_index": 0, "block_index": 1})
+    )
+    assert plain["has_block_data"] is True
+    assert plain["block_data_bytes"] == len(ai_body)
+    assert plain["string_data"] == ["Main Brain"]
+    assert plain["block_data_tlv"] is None
+
+    with_tlv = _parse_text_json(
+        _rpc_call_tool(
+            server,
+            "inspect_block",
+            {"blueprint_id": bp_id, "construct_index": 0, "block_index": 1, "include_block_data_tlv": True},
+        )
+    )
+    assert with_tlv["block_data_tlv"]["format"] == "ftd_tlv_v1"
+    assert with_tlv["block_data_tlv"]["sections"][0]["tag_id"] == 5
+    assert with_tlv["block_data_tlv"]["sections"][0]["fields"][0]["ascii_preview"] == "TestTag123"
+
+    # inspect_block on active workspace after move_region
+    ws = _parse_text_json(_rpc_call_tool(server, "open_workspace", {"blueprint_id": bp_id}))
+    ws_id = ws["workspace_id"]
+    moved = _parse_text_json(
+        _rpc_call_tool(
+            server,
+            "apply_cad_ops",
+            {
+                "workspace_id": ws_id,
+                "op": {
+                    "type": "move_region",
+                    "construct_index": 0,
+                    "min_pos": [0, 1, 0],
+                    "max_pos": [0, 1, 0],
+                    "offset": [2, 0, 0],
+                },
+            },
+        )
+    )
+    assert moved["results"][0]["moved_with_block_data"] == 1
+    assert "warning" in moved["results"][0]
+
+    ws_blk = _parse_text_json(
+        _rpc_call_tool(
+            server,
+            "inspect_block",
+            {"workspace_id": ws_id, "construct_index": 0, "block_index": 1, "include_block_data_tlv": True},
+        )
+    )
+    assert ws_blk["workspace_id"] == ws_id
+    assert ws_blk["local_position"] == [2, 1, 0]
+    assert ws_blk["has_block_data"] is True
+    assert ws_blk["block_data_tlv"]["format"] == "ftd_tlv_v1"
+
+    # Error handling: both or neither of blueprint_id/workspace_id
+    err_both = _rpc_call_tool(
+        server,
+        "inspect_block",
+        {"blueprint_id": bp_id, "workspace_id": ws_id, "construct_index": 0, "block_index": 0},
+    )
+    assert err_both["isError"] is True
+    err_none = _rpc_call_tool(server, "inspect_block", {"construct_index": 0, "block_index": 0})
+    assert err_none["isError"] is True
+
+
+def test_initialize_instructions_and_agent_guide_resource(mcp_env: dict[str, Any]) -> None:
+    import re
+    from ftd_cad.editor import _SUPPORTED_OPS
+    from ftd_cad.rotations import BLR_MATRICES, mat_apply
+
+    server: FtdCadMcpServer = mcp_env["server"]
+    base_path: Path = mcp_env["base_path"]
+
+    # 1. initialize returns concise instructions and resources capability
+    init_resp = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2024-11-05"},
+        }
+    )
+    assert init_resp is not None
+    result = init_resp["result"]
+    assert result["protocolVersion"] == "2024-11-05"
+    assert result["capabilities"]["resources"] == {"subscribe": False, "listChanged": False}
+    instructions = result["instructions"]
+    assert isinstance(instructions, str) and 500 <= len(instructions) <= 2000
+    assert "move_region" in instructions
+    assert AGENT_GUIDE_URI in instructions
+    assert "ftd_tlv_v1" in instructions
+    assert "subsystems" in instructions
+    assert "save_copy" in instructions
+
+    # 2. resources/list exposes ftd-cad://guide/agent as text/markdown
+    list_resp = server.handle_message({"jsonrpc": "2.0", "id": 2, "method": "resources/list"})
+    assert list_resp is not None
+    resources = list_resp["result"]["resources"]
+    assert len(resources) == 1
+    assert resources[0]["uri"] == AGENT_GUIDE_URI
+    assert resources[0]["mimeType"] == "text/markdown"
+    assert resources[0]["name"] == "FtD CAD Agent Guide"
+
+    # 3. resources/read returns full guide covering all 10 CAD ops and all 24 BLR rows
+    read_resp = server.handle_message(
+        {"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": AGENT_GUIDE_URI}}
+    )
+    assert read_resp is not None
+    contents = read_resp["result"]["contents"]
+    assert len(contents) == 1
+    assert contents[0]["uri"] == AGENT_GUIDE_URI
+    assert contents[0]["mimeType"] == "text/markdown"
+    guide_text = contents[0]["text"]
+
+    for op_name in _SUPPORTED_OPS:
+        assert op_name in guide_text, f"Missing op {op_name!r} in agent guide"
+    assert "AdvCannonAmmoIntake" in guide_text
+    assert "ftd_tlv_v1" in guide_text
+    assert "raw_hex_fallback" in guide_text
+    assert "has_block_data" in guide_text
+
+    # Verify every BLR row 0..23 matches rotations.py BLR_MATRICES
+    for i in range(24):
+        m = BLR_MATRICES[i]
+        r = mat_apply(m, (1, 0, 0))
+        u = mat_apply(m, (0, 1, 0))
+        f = mat_apply(m, (0, 0, 1))
+        expected_row = f"| {i} | `{r}` | `{u}` | `{f}` |"
+        assert expected_row in guide_text, f"BLR row mismatch or missing: {expected_row}"
+
+    # 4. Verify every JSON op example in Section 3 matches _SUPPORTED_OPS and executes cleanly
+    json_blocks = re.findall(r"```json\s*(\{.*?\})\s*```", guide_text, flags=re.DOTALL)
+    parsed_ops = [json.loads(blk) for blk in json_blocks]
+    assert {op["type"] for op in parsed_ops} == _SUPPORTED_OPS
+    assert len(parsed_ops) == len(_SUPPORTED_OPS)
+
+    ws = _parse_text_json(_rpc_call_tool(server, "open_workspace", {"path": str(base_path)}))
+    ws_id = ws["workspace_id"]
+    for op_example in parsed_ops:
+        op_payload = dict(op_example)
+        if op_payload["type"] == "place_blocks":
+            op_payload["blocks"] = [
+                {**blk, "guid": METAL, "position": [5, 5, 5]} for blk in op_payload["blocks"]
+            ]
+        elif op_payload["type"] == "fill_box":
+            op_payload["guid"] = METAL
+            op_payload["min_pos"] = [6, 0, 6]
+            op_payload["max_pos"] = [7, 0, 7]
+        elif op_payload["type"] == "move_region":
+            op_payload["min_pos"] = [6, 0, 6]
+            op_payload["max_pos"] = [7, 0, 7]
+            op_payload["offset"] = [1, 0, 0]
+        elif op_payload["type"] == "copy_paste_region":
+            op_payload["min_pos"] = [0, 0, 0]
+            op_payload["max_pos"] = [0, 0, 0]
+            op_payload["offset"] = [10, 0, 0]
+        elif op_payload["type"] == "mirror_region":
+            op_payload["min_pos"] = [10, 0, 0]
+            op_payload["max_pos"] = [10, 0, 0]
+            op_payload["axis"] = "x"
+            op_payload["plane"] = 0.0
+        elif op_payload["type"] == "delete_blocks":
+            op_payload["block_indices"] = [0]
+        res = _rpc_call_tool(server, "apply_cad_ops", {"workspace_id": ws_id, "op": op_payload})
+        assert res["isError"] is False, f"Example op {op_payload['type']} failed: {res}"
+
+    # 5. Error handling for resources/read
+    for bad_params in ({}, {"uri": ""}, {"uri": "   "}, {"uri": 123}, {"uri": None}):
+        err_resp = server.handle_message(
+            {"jsonrpc": "2.0", "id": 10, "method": "resources/read", "params": bad_params}
+        )
+        assert err_resp is not None
+        assert err_resp["error"]["code"] == JSONRPC_INVALID_PARAMS
+
+    not_found = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "resources/read",
+            "params": {"uri": "ftd-cad://guide/does-not-exist"},
+        }
+    )
+    assert not_found is not None
+    assert not_found["error"]["code"] == MCP_RESOURCE_NOT_FOUND
+    assert "ftd-cad://guide/does-not-exist" in not_found["error"]["message"]

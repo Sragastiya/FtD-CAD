@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote
 
-from fastapi import Body, FastAPI, File, HTTPException, Response, UploadFile
+from fastapi import Body, FastAPI, File, HTTPException, Query, Response, UploadFile
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -25,6 +25,7 @@ from .diff import LoadedDiff, diff_blueprints
 from .editor import BlueprintWorkspace, empty_instances_payload, strip_scene_instances
 from .linter import LintOptions, LoadedLint, lint_blueprint
 from .meshes import MeshTooLargeError, clear_mesh_cache, load_mesh_geometry
+from .serializer import parse_block_data_tlv
 
 
 def strip_diff_instances(scene: dict[str, Any]) -> dict[str, Any]:
@@ -147,6 +148,17 @@ class BlueprintSummary(BaseModel):
     by_material: list[MaterialBreakdownRow]
 
 
+class ConstructTopComponentRow(BaseModel):
+    display_name: str
+    class_name: str
+    count: int
+
+
+class ConstructSubsystems(BaseModel):
+    counts: dict[str, int] = Field(default_factory=dict)
+    top_components: list[ConstructTopComponentRow] = Field(default_factory=list)
+
+
 class ConstructEntry(BaseModel):
     index: int
     parent_index: int | None
@@ -156,6 +168,7 @@ class ConstructEntry(BaseModel):
     block_count: int
     local_position: list[float]
     local_rotation: list[float]
+    subsystems: ConstructSubsystems | None = None
 
 
 class InstancesPayload(BaseModel):
@@ -234,6 +247,10 @@ class BlockDetailResponse(BaseModel):
     roles: list[str] = Field(default_factory=list)
     mirror_lateral_guid: str | None = None
     mirror_vertical_guid: str | None = None
+    has_block_data: bool = False
+    block_data_bytes: int = 0
+    string_data: list[str] = Field(default_factory=list)
+    block_data_tlv: dict[str, Any] | None = None
 
 
 class DiffRequest(BaseModel):
@@ -599,6 +616,9 @@ class EditorLastOp(BaseModel):
     deleted: int = 0
     changed: int = 0
     skipped: int = 0
+    moved_with_block_data: int | None = None
+    copied_with_block_data: int | None = None
+    warning: str | None = None
 
 
 class EditorWorkspaceResponse(BaseModel):
@@ -699,6 +719,8 @@ class AppState:
         blueprint_id: str,
         construct_index: int,
         block_index: int,
+        *,
+        include_block_data_tlv: bool = False,
     ) -> tuple[bool, dict[str, Any] | None]:
         """Fast O(1) block lookup (checks live workspace slots before cached LoadedBlueprints)."""
         with self._lock:
@@ -708,12 +730,29 @@ class AppState:
                 self._blueprints.move_to_end(blueprint_id)
         for ws in workspaces:
             if ws.owns_current_blueprint_id(blueprint_id):
-                return True, ws.get_block(construct_index, block_index)
+                if include_block_data_tlv:
+                    detail, raw_body = ws.get_block_with_raw_data(construct_index, block_index)
+                    if detail is not None:
+                        detail = dict(detail)
+                        detail["block_data_tlv"] = parse_block_data_tlv(raw_body) if raw_body is not None else None
+                else:
+                    detail = ws.get_block(construct_index, block_index)
+                return True, detail
         if loaded is not None:
-            return True, loaded.get_block(construct_index, block_index)
+            detail = loaded.get_block(construct_index, block_index)
+            if detail is not None and include_block_data_tlv:
+                raw_body = loaded.get_block_data_map(construct_index).get(block_index)
+                detail = dict(detail)
+                detail["block_data_tlv"] = parse_block_data_tlv(raw_body) if raw_body is not None else None
+            return True, detail
         for ws in workspaces:
             if ws.original_loaded.blueprint_id == blueprint_id:
-                return True, ws.original_loaded.get_block(construct_index, block_index)
+                detail = ws.original_loaded.get_block(construct_index, block_index)
+                if detail is not None and include_block_data_tlv:
+                    raw_body = ws.original_loaded.get_block_data_map(construct_index).get(block_index)
+                    detail = dict(detail)
+                    detail["block_data_tlv"] = parse_block_data_tlv(raw_body) if raw_body is not None else None
+                return True, detail
         return False, None
 
     def cache_diff(self, loaded: LoadedDiff, *, generation: int | None = None) -> None:
@@ -1208,8 +1247,18 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
         "/api/blueprints/{blueprint_id}/block/{construct_index}/{block_index}",
         response_model=BlockDetailResponse,
     )
-    def get_block_detail(blueprint_id: str, construct_index: int, block_index: int) -> dict[str, Any]:
-        found_bp, detail = state.get_block_detail(blueprint_id, construct_index, block_index)
+    def get_block_detail(
+        blueprint_id: str,
+        construct_index: int,
+        block_index: int,
+        include_block_data_tlv: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        found_bp, detail = state.get_block_detail(
+            blueprint_id,
+            construct_index,
+            block_index,
+            include_block_data_tlv=include_block_data_tlv,
+        )
         if not found_bp:
             raise HTTPException(status_code=404, detail=f"Blueprint not loaded: {blueprint_id}")
         if detail is None:

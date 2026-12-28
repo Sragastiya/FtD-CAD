@@ -18,6 +18,7 @@ from .blueprint import (
     _parse_palette,
     armour_color_for,
     parse_blueprint_data,
+    summarize_construct_subsystems,
 )
 from .catalog import Catalog, CatalogItem, DEFAULT_ATTACH, DEFAULT_FLAGS
 from .diff import LoadedDiff, diff_blueprints
@@ -58,6 +59,7 @@ _SUPPORTED_OPS: frozenset[str] = frozenset({
     "refit_material",
     "paint_region",
     "copy_paste_region",
+    "move_region",
     "mirror_region",
     "rename",
 })
@@ -925,6 +927,7 @@ class _ConstructState:
         "max_z",
         "has_bounds",
         "bounds_dirty",
+        "subsystems_cache",
     )
 
     def __init__(
@@ -966,6 +969,7 @@ class _ConstructState:
         self.max_z = -math.inf
         self.has_bounds = False
         self.bounds_dirty = False
+        self.subsystems_cache: dict[str, Any] | None = None
 
     def expand_bounds(self, wx: float, wy: float, wz: float, ax: float, ay: float, az: float) -> None:
         bx0 = wx - ax
@@ -1009,7 +1013,7 @@ class _ConstructState:
         ):
             self.bounds_dirty = True
 
-    def to_summary_dict(self) -> dict[str, Any]:
+    def to_summary_dict(self, subsystems: dict[str, Any] | None = None) -> dict[str, Any]:
         return {
             "index": self.index,
             "parent_index": self.parent_index,
@@ -1019,6 +1023,7 @@ class _ConstructState:
             "block_count": self.live_count,
             "local_position": self.local_position,
             "local_rotation": self.local_rotation,
+            "subsystems": subsystems if subsystems is not None else {"counts": {}, "top_components": []},
         }
 
 
@@ -1752,8 +1757,43 @@ class BlueprintWorkspace:
             "by_material": material_rows,
         }
 
+    def _construct_subsystems_locked(self, cs: _ConstructState) -> dict[str, Any]:
+        cached = cs.subsystems_cache
+        if cached is not None:
+            return cached
+        guid_counts: dict[str, int] = {}
+        for blk in cs.slots:
+            if blk is None or not blk.guid:
+                continue
+            guid_counts[blk.guid] = guid_counts.get(blk.guid, 0) + 1
+        if not guid_counts:
+            result: dict[str, Any] = {"counts": {}, "top_components": []}
+            cs.subsystems_cache = result
+            return result
+        get_info = self._get_item_info
+        entries: list[tuple[int, str, str, str, tuple[str, ...], bool, bool]] = []
+        for guid, cnt in guid_counts.items():
+            info = get_info(guid)
+            if info is None:
+                continue
+            item = info.item
+            entries.append(
+                (
+                    cnt,
+                    info.category,
+                    item.class_name,
+                    item.display_name,
+                    tuple(item.roles),
+                    info.is_deco,
+                    True,
+                )
+            )
+        result = summarize_construct_subsystems(entries)
+        cs.subsystems_cache = result
+        return result
+
     def _get_constructs_summary_locked(self) -> list[dict[str, Any]]:
-        return [cs.to_summary_dict() for cs in self._constructs]
+        return [cs.to_summary_dict(self._construct_subsystems_locked(cs)) for cs in self._constructs]
 
     def _build_scene_locked(self, *, include_instances: bool = True) -> dict[str, Any]:
         summary = self._get_summary_locked()
@@ -2015,8 +2055,108 @@ class BlueprintWorkspace:
             base["patch"] = None
         return base
 
+    def _get_block_locked(
+        self, construct_index: int, block_index: int
+    ) -> tuple[dict[str, Any] | None, bytes | None]:
+        if construct_index < 0 or construct_index >= len(self._constructs):
+            return None, None
+        cs = self._constructs[construct_index]
+        if block_index < 0 or block_index >= len(cs.slots):
+            return None, None
+        blk = cs.slots[block_index]
+        if blk is None:
+            return None, None
+        info = self._get_item_info(blk.guid)
+        wx, wy, wz, _, _, _, _, _, _, _ = _block_world_geom(cs, info, blk.position, blk.rotation_index)
+        if info is not None:
+            item = info.item
+            detail = {
+                "construct_index": cs.index,
+                "construct_name": cs.name,
+                "block_index": blk.block_index,
+                "block_id": blk.block_id,
+                "guid": blk.guid,
+                "mesh_guid": item.mesh_guid,
+                "display_name": item.display_name,
+                "raw_name": item.raw_name,
+                "category": item.category,
+                "category_label": item.category_label,
+                "material_group": item.material_group,
+                "local_position": [blk.position[0], blk.position[1], blk.position[2]],
+                "world_center": [_round4(wx), _round4(wy), _round4(wz)],
+                "rotation_index": blk.rotation_index,
+                "color_index": blk.color_index,
+                "size_neg": list(item.size_neg),
+                "size_pos": list(item.size_pos),
+                "voxel_count": item.voxel_count,
+                "cost": _round4(item.cost),
+                "weight": _round4(item.weight),
+                "health": _round4(item.health),
+                "armour_class": _round4(item.armour_class),
+                "flags": item.flags,
+                "attach_directions": item.attach_directions,
+                "mapped": True,
+                "class_name": item.class_name,
+                "roles": list(item.roles),
+                "mirror_lateral_guid": item.mirror_lateral_guid,
+                "mirror_vertical_guid": item.mirror_vertical_guid,
+                "has_block_data": blk.block_data is not None,
+                "block_data_bytes": len(blk.block_data) if blk.block_data is not None else 0,
+                "string_data": list(blk.string_data_entries) if blk.string_data_entries is not None else [],
+            }
+            return detail, blk.block_data
+        display_name = f"Unmapped ({blk.guid[:8]})" if blk.guid else f"Unmapped (ID {blk.block_id})"
+        detail = {
+            "construct_index": cs.index,
+            "construct_name": cs.name,
+            "block_index": blk.block_index,
+            "block_id": blk.block_id,
+            "guid": blk.guid,
+            "mesh_guid": None,
+            "display_name": display_name,
+            "raw_name": blk.guid or f"id_{blk.block_id}",
+            "category": UNMAPPED_CATEGORY,
+            "category_label": UNMAPPED_CATEGORY,
+            "material_group": UNMAPPED_CATEGORY,
+            "local_position": [blk.position[0], blk.position[1], blk.position[2]],
+            "world_center": [_round4(wx), _round4(wy), _round4(wz)],
+            "rotation_index": blk.rotation_index,
+            "color_index": blk.color_index,
+            "size_neg": [0, 0, 0],
+            "size_pos": [0, 0, 0],
+            "voxel_count": 1,
+            "cost": 0.0,
+            "weight": 0.0,
+            "health": 0.0,
+            "armour_class": 0.0,
+            "flags": dict(DEFAULT_FLAGS),
+            "attach_directions": dict(DEFAULT_ATTACH),
+            "mapped": False,
+            "class_name": "",
+            "roles": [],
+            "mirror_lateral_guid": None,
+            "mirror_vertical_guid": None,
+            "has_block_data": blk.block_data is not None,
+            "block_data_bytes": len(blk.block_data) if blk.block_data is not None else 0,
+            "string_data": list(blk.string_data_entries) if blk.string_data_entries is not None else [],
+        }
+        return detail, blk.block_data
+
     def get_block(self, construct_index: int, block_index: int) -> dict[str, Any] | None:
         """O(1) direct block detail lookup against live workspace slots."""
+        with self._lock:
+            detail, _ = self._get_block_locked(construct_index, block_index)
+            return detail
+
+    def get_block_with_raw_data(
+        self, construct_index: int, block_index: int
+    ) -> tuple[dict[str, Any] | None, bytes | None]:
+        """O(1) atomic lookup returning block detail and raw binary `BlockData` under one lock."""
+        with self._lock:
+            return self._get_block_locked(construct_index, block_index)
+
+    def get_block_raw_data(self, construct_index: int, block_index: int) -> bytes | None:
+        """Return the lossless binary `BlockData` record body for a live workspace block, or None."""
         with self._lock:
             if construct_index < 0 or construct_index >= len(self._constructs):
                 return None
@@ -2024,75 +2164,9 @@ class BlueprintWorkspace:
             if block_index < 0 or block_index >= len(cs.slots):
                 return None
             blk = cs.slots[block_index]
-            if blk is None:
+            if blk is None or blk.block_data is None:
                 return None
-            info = self._get_item_info(blk.guid)
-            wx, wy, wz, _, _, _, _, _, _, _ = _block_world_geom(cs, info, blk.position, blk.rotation_index)
-            if info is not None:
-                item = info.item
-                return {
-                    "construct_index": cs.index,
-                    "construct_name": cs.name,
-                    "block_index": blk.block_index,
-                    "block_id": blk.block_id,
-                    "guid": blk.guid,
-                    "mesh_guid": item.mesh_guid,
-                    "display_name": item.display_name,
-                    "raw_name": item.raw_name,
-                    "category": item.category,
-                    "category_label": item.category_label,
-                    "material_group": item.material_group,
-                    "local_position": [blk.position[0], blk.position[1], blk.position[2]],
-                    "world_center": [_round4(wx), _round4(wy), _round4(wz)],
-                    "rotation_index": blk.rotation_index,
-                    "color_index": blk.color_index,
-                    "size_neg": list(item.size_neg),
-                    "size_pos": list(item.size_pos),
-                    "voxel_count": item.voxel_count,
-                    "cost": _round4(item.cost),
-                    "weight": _round4(item.weight),
-                    "health": _round4(item.health),
-                    "armour_class": _round4(item.armour_class),
-                    "flags": item.flags,
-                    "attach_directions": item.attach_directions,
-                    "mapped": True,
-                    "class_name": item.class_name,
-                    "roles": list(item.roles),
-                    "mirror_lateral_guid": item.mirror_lateral_guid,
-                    "mirror_vertical_guid": item.mirror_vertical_guid,
-                }
-            display_name = f"Unmapped ({blk.guid[:8]})" if blk.guid else f"Unmapped (ID {blk.block_id})"
-            return {
-                "construct_index": cs.index,
-                "construct_name": cs.name,
-                "block_index": blk.block_index,
-                "block_id": blk.block_id,
-                "guid": blk.guid,
-                "mesh_guid": None,
-                "display_name": display_name,
-                "raw_name": blk.guid or f"id_{blk.block_id}",
-                "category": UNMAPPED_CATEGORY,
-                "category_label": UNMAPPED_CATEGORY,
-                "material_group": UNMAPPED_CATEGORY,
-                "local_position": [blk.position[0], blk.position[1], blk.position[2]],
-                "world_center": [_round4(wx), _round4(wy), _round4(wz)],
-                "rotation_index": blk.rotation_index,
-                "color_index": blk.color_index,
-                "size_neg": [0, 0, 0],
-                "size_pos": [0, 0, 0],
-                "voxel_count": 1,
-                "cost": 0.0,
-                "weight": 0.0,
-                "health": 0.0,
-                "armour_class": 0.0,
-                "flags": dict(DEFAULT_FLAGS),
-                "attach_directions": dict(DEFAULT_ATTACH),
-                "mapped": False,
-                "class_name": "",
-                "roles": [],
-                "mirror_lateral_guid": None,
-                "mirror_vertical_guid": None,
-            }
+            return blk.block_data
 
     def _materialize_raw_locked(self) -> dict[str, Any]:
         if self._materialized_revision == self.revision and self._materialized_raw is not None:
@@ -2171,7 +2245,8 @@ class BlueprintWorkspace:
             source_path=self.source_path,
             name=self.name,
             blueprint_id=self.current_blueprint_id,
-            keep_raw=False,
+            keep_raw=True,
+            copy_raw=False,
         )
         self._loaded_revision = self.revision
         self._loaded_cache = loaded
@@ -2285,6 +2360,7 @@ class BlueprintWorkspace:
             is_block_edit=True,
         )
         cs.edit_count += 1
+        cs.subsystems_cache = None
         self._block_edit_count += 1
         self._push_undo(delta)
 
@@ -2333,6 +2409,8 @@ class BlueprintWorkspace:
             return self._op_paint_region_locked(cs, op, want_patch=want_patch)
         if op_type == "copy_paste_region":
             return self._op_copy_paste_region_locked(cs, op, want_patch=want_patch)
+        if op_type == "move_region":
+            return self._op_move_region_locked(cs, op, want_patch=want_patch)
         if op_type == "mirror_region":
             return self._op_mirror_region_locked(cs, op, want_patch=want_patch)
         raise ValueError(f"Unsupported operation type: {op_type!r}")
@@ -3122,6 +3200,7 @@ class BlueprintWorkspace:
                     "deleted": 0,
                     "changed": 0,
                     "skipped": len(sources),
+                    "copied_with_block_data": 0,
                 },
                 patch,
                 0,
@@ -3135,6 +3214,7 @@ class BlueprintWorkspace:
         placed = 0
         deleted = 0
         skipped = 0
+        copied_with_block_data = 0
         for src in sources:
             new_pos = (
                 src.position[0] + offset[0],
@@ -3167,6 +3247,8 @@ class BlueprintWorkspace:
             skipped += ds
             if n_idx is not None:
                 batch_indices.add(n_idx)
+                if src.block_data is not None:
+                    copied_with_block_data += 1
 
         label = f"Copied {placed} block{'s' if placed != 1 else ''}"
         patch: dict[str, Any] | None = None
@@ -3183,18 +3265,182 @@ class BlueprintWorkspace:
             )
         elif want_patch:
             patch = _empty_patch(cs.index, self._total_blocks, self._next_instance_index)
+        result: dict[str, Any] = {
+            "type": "copy_paste_region",
+            "label": label,
+            "placed": placed,
+            "deleted": deleted,
+            "changed": 0,
+            "skipped": skipped,
+            "copied_with_block_data": copied_with_block_data,
+        }
+        if copied_with_block_data > 0:
+            result["warning"] = (
+                f"Copied {copied_with_block_data} block(s) with binary BlockData; embedded local "
+                "coordinate references (e.g. ammo intakes) are preserved verbatim and may require re-linking in-game."
+            )
         return (
-            {
-                "type": "copy_paste_region",
-                "label": label,
-                "placed": placed,
-                "deleted": deleted,
-                "changed": 0,
-                "skipped": skipped,
-            },
+            result,
             patch,
             touched,
         )
+
+    def _op_move_region_locked(
+        self,
+        cs: _ConstructState,
+        op: dict[str, Any],
+        *,
+        want_patch: bool,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None, int]:
+        lo, hi = _normalize_box(
+            _require_pos(op.get("min_pos"), "min_pos"),
+            _require_pos(op.get("max_pos"), "max_pos"),
+        )
+        offset = _require_pos(op.get("offset"), "offset")
+        overwrite = bool(op.get("overwrite", False))
+        include_decorations = bool(op.get("include_decorations", True))
+
+        get_info = self._get_item_info
+        slot_voxels = cs.occ.slot_voxels
+        slot_is_deco = cs.occ.slot_is_deco
+        source_indices: list[int] = []
+        for idx, blk in enumerate(cs.slots):
+            if blk is None:
+                continue
+            if not include_decorations and slot_is_deco[idx]:
+                continue
+            info = get_info(blk.guid)
+            item = info.item if info is not None else None
+            if _block_intersects_box(
+                item,
+                blk.position,
+                blk.rotation_index,
+                lo,
+                hi,
+                voxels=slot_voxels[idx],
+                is_deco=slot_is_deco[idx],
+            ):
+                source_indices.append(idx)
+
+        if len(source_indices) > MAX_OPS_BLOCKS_PER_CALL:
+            raise ValueError(
+                f"move_region exceeds maximum of {MAX_OPS_BLOCKS_PER_CALL} blocks ({len(source_indices)})"
+            )
+
+        if offset == (0, 0, 0) or not source_indices:
+            patch = _empty_patch(cs.index, self._total_blocks, self._next_instance_index) if want_patch else None
+            label = "Move skipped (zero offset)" if offset == (0, 0, 0) else "Move skipped (no blocks in region)"
+            return (
+                {
+                    "type": "move_region",
+                    "label": label,
+                    "placed": 0,
+                    "deleted": 0,
+                    "changed": 0,
+                    "skipped": len(source_indices),
+                    "moved_with_block_data": 0,
+                },
+                patch,
+                0,
+            )
+
+        # Phase 1: validate ALL destination voxels before mutating anything.
+        dx, dy, dz = offset
+        source_set = set(source_indices)
+        external_hits: set[int] = set()
+        first_conflict_coord: tuple[int, int, int] | None = None
+        solid_occ = cs.occ.solid_occ
+        deco_occ = cs.occ.deco_occ
+        for idx in source_indices:
+            occ_table = deco_occ if slot_is_deco[idx] else solid_occ
+            voxels = slot_voxels[idx]
+            if not voxels:
+                blk = cs.slots[idx]
+                assert blk is not None
+                voxels = (blk.position,)
+            for vx, vy, vz in voxels:
+                dest_vx = (vx + dx, vy + dy, vz + dz)
+                cur = occ_table.get(dest_vx)
+                if cur is None:
+                    continue
+                if isinstance(cur, set):
+                    ext = cur - source_set
+                    if ext:
+                        if first_conflict_coord is None:
+                            first_conflict_coord = dest_vx
+                        external_hits.update(ext)
+                elif cur not in source_set:
+                    if first_conflict_coord is None:
+                        first_conflict_coord = dest_vx
+                    external_hits.add(cur)
+
+        if external_hits and not overwrite:
+            raise ValueError(
+                f"move_region destination collides with {len(external_hits)} existing block(s) "
+                f"(first at {list(first_conflict_coord) if first_conflict_coord is not None else 'unknown'}); "
+                "set overwrite=true to replace them."
+            )
+
+        # Phase 2: atomic in-place mutation preserving orig_index, BlockData, StringData, BP1/BP2, state.
+        orig_removed: dict[int, _WorkspaceBlock] = {}
+        affected_slots: set[int] = set()
+        if overwrite and external_hits:
+            for hit_idx in sorted(external_hits):
+                hit_blk = cs.slots[hit_idx]
+                if hit_blk is None:
+                    continue
+                hit_info = get_info(hit_blk.guid)
+                orig_removed[hit_idx] = hit_blk.clone()
+                cs.occ.remove_block(hit_idx, collect_neighbors=affected_slots)
+                self._agg_remove(cs, hit_blk, hit_info)
+                cs.slots[hit_idx] = None
+
+        snapshots: list[tuple[int, _BlockMutState, _ItemCacheEntry | None]] = []
+        for idx in source_indices:
+            blk = cs.slots[idx]
+            assert blk is not None
+            info = get_info(blk.guid)
+            snapshots.append((idx, blk.mut_state(), info))
+            cs.occ.remove_block(idx, collect_neighbors=affected_slots)
+            self._agg_remove(cs, blk, info)
+
+        mutated: list[tuple[int, _BlockMutState, _BlockMutState]] = []
+        moved_with_block_data = 0
+        for idx, before, info in snapshots:
+            blk = cs.slots[idx]
+            assert blk is not None
+            blk.position = (before.position[0] + dx, before.position[1] + dy, before.position[2] + dz)
+            cs.occ.add_block(idx, blk.position, blk.rotation_index, info, collect_neighbors=affected_slots)
+            self._agg_add(cs, blk, info)
+            mutated.append((idx, before, blk.mut_state()))
+            if blk.block_data is not None:
+                moved_with_block_data += 1
+
+        label = f"Moved {len(source_indices)} block{'s' if len(source_indices) != 1 else ''}"
+        patch, touched = self._finalize_block_op_locked(
+            cs,
+            label=label,
+            orig_removed=orig_removed,
+            final_added={},
+            mutated=mutated,
+            affected_slots=affected_slots,
+            want_patch=want_patch,
+        )
+        result = {
+            "type": "move_region",
+            "label": label,
+            "placed": 0,
+            "deleted": len(orig_removed),
+            "changed": len(source_indices),
+            "skipped": 0,
+            "moved_with_block_data": moved_with_block_data,
+        }
+        if moved_with_block_data > 0:
+            result["warning"] = (
+                f"Moved {moved_with_block_data} block(s) with binary BlockData; embedded local "
+                "coordinate references (e.g. ammo intakes) are preserved verbatim and may require re-linking in-game."
+            )
+        return result, patch, touched
 
     def _op_mirror_region_locked(
         self,
@@ -3349,46 +3595,66 @@ class BlueprintWorkspace:
             cs.slots[slot_idx] = None
             removed_insts.append(live_blk.instance_index)
 
-        restored_blocks: list[_WorkspaceBlock] = []
-        for snap in to_restore:
-            slot_idx = snap.block_index
-            if slot_idx >= len(cs.slots):
-                cs.slots.extend([None] * (slot_idx + 1 - len(cs.slots)))
-            restored = snap.clone()
-            info = get_info(restored.guid)
-            cs.slots[slot_idx] = restored
-            cs.occ.add_block(slot_idx, restored.position, restored.rotation_index, info, collect_neighbors=affected_slots)
-            self._agg_add(cs, restored, info)
-            restored_blocks.append(restored)
-
-        updated_blocks: list[_WorkspaceBlock] = []
-        for slot_idx, before, after in delta.mutated:
-            blk = cs.slots[slot_idx]
-            if blk is None:
-                continue
-            target_state = before if reverse else after
-            geom_changed = (
-                blk.guid != target_state.guid
-                or blk.position != target_state.position
-                or blk.rotation_index != target_state.rotation_index
-            )
-            if geom_changed:
-                old_info = get_info(blk.guid)
-                new_info = get_info(target_state.guid)
-                self._agg_remove(cs, blk, old_info)
+        def _apply_mutated() -> list[_WorkspaceBlock]:
+            updated_local: list[_WorkspaceBlock] = []
+            # Remove all geometry-changing mutated slots first so overlapping moves never collide transiently.
+            staged: list[tuple[int, _WorkspaceBlock, _BlockMutState, _ItemCacheEntry | None]] = []
+            for slot_idx, before, after in delta.mutated:
+                blk = cs.slots[slot_idx]
+                if blk is None:
+                    continue
+                target_state = before if reverse else after
+                geom_changed = (
+                    blk.guid != target_state.guid
+                    or blk.position != target_state.position
+                    or blk.rotation_index != target_state.rotation_index
+                )
+                if geom_changed:
+                    old_info = get_info(blk.guid)
+                    new_info = get_info(target_state.guid)
+                    self._agg_remove(cs, blk, old_info)
+                    cs.occ.remove_block(slot_idx, collect_neighbors=affected_slots)
+                    staged.append((slot_idx, blk, target_state, new_info))
+                else:
+                    blk.color_index = target_state.color_index
+                    updated_local.append(blk)
+            for slot_idx, blk, target_state, new_info in staged:
                 blk.guid = target_state.guid
                 blk.block_id = target_state.block_id
                 blk.position = target_state.position
                 blk.rotation_index = target_state.rotation_index
                 blk.color_index = target_state.color_index
-                cs.occ.update_block(slot_idx, blk.position, blk.rotation_index, new_info, collect_neighbors=affected_slots)
+                cs.occ.add_block(slot_idx, blk.position, blk.rotation_index, new_info, collect_neighbors=affected_slots)
                 self._agg_add(cs, blk, new_info)
-            else:
-                blk.color_index = target_state.color_index
-            updated_blocks.append(blk)
+                updated_local.append(blk)
+            return updated_local
+
+        def _apply_restore() -> list[_WorkspaceBlock]:
+            restored_local: list[_WorkspaceBlock] = []
+            for snap in to_restore:
+                slot_idx = snap.block_index
+                if slot_idx >= len(cs.slots):
+                    cs.slots.extend([None] * (slot_idx + 1 - len(cs.slots)))
+                restored = snap.clone()
+                info = get_info(restored.guid)
+                cs.slots[slot_idx] = restored
+                cs.occ.add_block(slot_idx, restored.position, restored.rotation_index, info, collect_neighbors=affected_slots)
+                self._agg_add(cs, restored, info)
+                restored_local.append(restored)
+            return restored_local
+
+        # On undo (reverse=True), vacate moved slots BEFORE restoring overwritten external blocks
+        # so destination voxels never transiently overlap in cs.occ.
+        if reverse:
+            updated_blocks = _apply_mutated()
+            restored_blocks = _apply_restore()
+        else:
+            restored_blocks = _apply_restore()
+            updated_blocks = _apply_mutated()
 
         occ_changes = cs.occ.recompute_occlusion_for_slots(affected_slots, cs.slots)
         if delta.is_block_edit:
+            cs.subsystems_cache = None
             if reverse:
                 cs.edit_count = max(0, cs.edit_count - 1)
                 self._block_edit_count = max(0, self._block_edit_count - 1)

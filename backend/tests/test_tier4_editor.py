@@ -23,6 +23,7 @@ from ftd_cad.serializer import (
     encode_block_data_records,
     encode_block_states,
     get_construct_node,
+    parse_block_data_tlv,
 )
 
 MESH_CUBE = "0351e648-f409-430d-b45f-ec58f7b1623f"
@@ -884,3 +885,427 @@ def test_legacy_bp_bei_multi_string_workspace_inspect_unicode_and_guards(editor_
     for bad_name in (".blueprint", ".hidden", "CON.blueprint", "nul", "ship:1.blueprint", "a" * 260 + ".blueprint"):
         resp = client.post(f"/api/editor/{ws_id}/save-copy", json={"filename": bad_name})
         assert resp.status_code == 400, f"Expected 400 for {bad_name!r}, got {resp.status_code}: {resp.text}"
+
+
+def _build_tlv_body(sections: list[tuple[int, int, list[tuple[int, bytes]]]]) -> bytes:
+    """Build a valid ftd_tlv_v1 BlockData record body (without outer 3-byte block_index)."""
+    directory = bytearray()
+    payload = bytearray()
+    for tag_id, reserved, fields in sections:
+        pb_off = len(payload)
+        directory.append(tag_id & 0xFF)
+        directory.append((tag_id >> 8) & 0xFF)
+        directory.append((tag_id >> 16) & 0xFF)
+        directory.extend(struct.pack("<HH", reserved, pb_off))
+        for field_id, val in fields:
+            directory_len_check = len(val)
+            assert directory_len_check <= 255
+            payload.extend(struct.pack("<HB", field_id, len(val)))
+            payload.extend(val)
+    return struct.pack("<IH", len(directory), len(payload)) + bytes(directory) + bytes(payload)
+
+
+def test_parse_block_data_tlv_synthetic_fallback_and_real_data():
+    # 1. Valid synthetic ftd_tlv_v1 body with 4B, 8B, 12B, non-finite float, and ASCII preview fields
+    f4_finite = struct.pack("<f", 3.5)
+    f4_nan = struct.pack("<I", 0x7FC00000)
+    f8_val = struct.pack("<d", 42.25)
+    v12_i32 = struct.pack("<3i", 1, -2, 3)  # -2 (0xFFFFFFFE) is NaN as float32
+    v12_f32 = struct.pack("<3f", 1.5, -2.5, 3.0)
+    ascii_val = b"RangeFinder_A"
+    body = _build_tlv_body([
+        (100, 7, [(1, f4_finite), (2, f4_nan), (3, f8_val)]),
+        (200, 0, [(10, v12_i32), (11, v12_f32), (12, ascii_val)]),
+    ])
+    parsed = parse_block_data_tlv(body)
+    assert parsed["format"] == "ftd_tlv_v1"
+    assert parsed["total_bytes"] == len(body)
+    assert parsed["section_count"] == 2
+    assert parsed["truncated"] is False
+    assert len(parsed["sections"]) == 2
+    s0 = parsed["sections"][0]
+    assert s0["tag_id"] == 100 and s0["reserved"] == 7
+    assert s0["fields"][0]["float32_le"] == pytest.approx(3.5)
+    assert "int32_le" in s0["fields"][0]
+    assert "float32_le" not in s0["fields"][1]  # NaN omitted
+    assert s0["fields"][2]["float64_le"] == pytest.approx(42.25)
+    assert "int64_le" in s0["fields"][2]
+    s1 = parsed["sections"][1]
+    assert s1["tag_id"] == 200
+    assert s1["fields"][0]["vec3_i32"] == [1, -2, 3]
+    assert "vec3_f32" not in s1["fields"][0]  # 0xFFFFFFFE is NaN as float32
+    assert s1["fields"][1]["vec3_f32"] == [1.5, -2.5, 3.0]
+    assert "vec3_i32" in s1["fields"][1]
+    assert s1["fields"][2]["ascii_preview"] == "RangeFinder_A"
+
+    # C1 control characters (0x80..0x9F) excluded from UTF-8 ascii_preview
+    c1_body = _build_tlv_body([(300, 0, [(1, "abc\u009bdef".encode("utf-8"))])])
+    c1_parsed = parse_block_data_tlv(c1_body)
+    c1_field = c1_parsed["sections"][0]["fields"][0]
+    assert c1_field.get("ascii_preview") in ("abc", "def")  # regex fallback extracts clean ASCII run only
+    c1_only_body = _build_tlv_body([(301, 0, [(1, "\u0080\u0085\u009f".encode("utf-8"))])])
+    assert "ascii_preview" not in parse_block_data_tlv(c1_only_body)["sections"][0]["fields"][0]
+
+    # Empty valid body
+    empty_parsed = parse_block_data_tlv(struct.pack("<IH", 0, 0))
+    assert empty_parsed["format"] == "ftd_tlv_v1"
+    assert empty_parsed["section_count"] == 0
+    assert empty_parsed["truncated"] is False
+    assert empty_parsed["sections"] == []
+
+    # Oversized valid bodies enforce default caps while preserving exact header metrics
+    many_sections = _build_tlv_body([(i + 1, 0, [(1, b"\x01\x02\x03\x04")]) for i in range(70)])
+    capped_sec = parse_block_data_tlv(many_sections)
+    assert capped_sec["format"] == "ftd_tlv_v1"
+    assert capped_sec["total_bytes"] == len(many_sections)
+    assert capped_sec["len_a"] == 70 * 7
+    assert capped_sec["len_b"] == 70 * 7
+    assert capped_sec["section_count"] == 70
+    assert capped_sec["truncated"] is True
+    assert len(capped_sec["sections"]) == 64
+
+    many_fields = _build_tlv_body([(1, 0, [(j, b"\xaa") for j in range(140)])])
+    capped_fld = parse_block_data_tlv(many_fields)
+    assert capped_fld["format"] == "ftd_tlv_v1"
+    assert capped_fld["total_bytes"] == len(many_fields)
+    assert capped_fld["section_count"] == 1
+    assert capped_fld["truncated"] is True
+    assert len(capped_fld["sections"][0]["fields"]) == 128
+
+    large_payload = _build_tlv_body([
+        (i + 1, 0, [(1, b"\x01" * 200)]) for i in range(50)
+    ])
+    capped_bytes = parse_block_data_tlv(large_payload)
+    assert capped_bytes["format"] == "ftd_tlv_v1"
+    assert capped_bytes["total_bytes"] == len(large_payload)
+    assert capped_bytes["len_a"] == 50 * 7
+    assert capped_bytes["len_b"] == 50 * 203
+    assert capped_bytes["section_count"] == 50
+    assert capped_bytes["truncated"] is True
+    rendered_bytes = sum(
+        f["length"] for s in capped_bytes["sections"] for f in s["fields"]
+    )
+    assert rendered_bytes <= 8192
+
+    # Corrupt framing past the section cap MUST still fall back to raw_hex_fallback
+    bad_tail_dir = bytearray()
+    bad_tail_pb = bytearray()
+    for i in range(65):
+        off = len(bad_tail_pb)
+        bad_tail_dir.extend(struct.pack("<B", (i + 1) & 0xFF) + b"\x00\x00\x00\x00" + struct.pack("<H", off))
+        if i < 64:
+            bad_tail_pb.extend(struct.pack("<HB", 1, 1) + b"\x00")
+        else:
+            bad_tail_pb.extend(b"\x01\x00")  # truncated 2-byte TLV header
+    bad_tail = struct.pack("<IH", len(bad_tail_dir), len(bad_tail_pb)) + bytes(bad_tail_dir) + bytes(bad_tail_pb)
+    assert parse_block_data_tlv(bad_tail)["format"] == "raw_hex_fallback"
+
+    # 2. Malformed/corrupt bodies fall back cleanly without raising
+    for bad in (
+        b"\x01\x02",  # too short
+        struct.pack("<IH", 10, 0) + b"\x00" * 10,  # len_a not multiple of 7
+        struct.pack("<IH", 7, 1) + b"\x00" * 7,  # header length mismatch
+        struct.pack("<IH", 7, 5) + b"\x01\x00\x00\x00\x00\x01\x00" + b"\x00" * 5,  # first pb_offset != 0
+        struct.pack("<IH", 7, 2) + b"\x01\x00\x00\x00\x00\x00\x00" + b"\x01\x00",  # truncated TLV header
+        struct.pack("<IH", 7, 4) + b"\x01\x00\x00\x00\x00\x00\x00" + b"\x01\x00\x05\xAA",  # truncated TLV value
+        b"\xFF" * 2048,  # truncated hex cap at 1024 bytes
+    ):
+        fb = parse_block_data_tlv(bad)
+        assert fb["format"] == "raw_hex_fallback"
+        assert fb["total_bytes"] == len(bad)
+        assert fb["truncated"] is (len(bad) > 1024)
+        assert len(fb["raw_hex"]) == min(len(bad), 1024) * 2
+        assert fb["note"]
+
+    # 3. Verify real FtD blueprint BlockData records parse cleanly as ftd_tlv_v1
+    settings = Settings.from_env()
+    mods_dir = settings.resolved_mods_dir()
+    if not mods_dir.exists():
+        pytest.skip("Local From The Depths install not found")
+    files = discover_blueprint_files(settings.blueprint_dirs)
+    checked = 0
+    for entry in sorted(files, key=lambda f: f["size_bytes"]):
+        if entry["size_bytes"] < 20_000 or entry["size_bytes"] > 500_000:
+            continue
+        raw = json.loads(Path(entry["path"]).read_bytes().decode("utf-8-sig"))
+        bd = (raw.get("Blueprint") or {}).get("BlockData") or ""
+        if not bd:
+            continue
+        for _, rbody in list(decode_block_data_records(bd).items())[:20]:
+            res = parse_block_data_tlv(rbody)
+            assert res["format"] == "ftd_tlv_v1"
+            checked += 1
+        if checked >= 20:
+            break
+    if checked == 0:
+        pytest.skip("No real blueprints with BlockData found")
+
+
+def test_workspace_get_block_with_raw_data_single_lock(editor_env):
+    client, bp_dir = editor_env
+    ai_body = _build_tlv_body([(42, 0, [(1, struct.pack("<f", 9.0))])])
+    raw_bp = _blueprint(
+        [(1, (0, 0, 0), 0), (9, (1, 0, 0), 0)],
+        name="Locked Lookup",
+        block_data=encode_block_data_records({1: ai_body}),
+    )
+    p = bp_dir / "locked_lookup.blueprint"
+    p.write_text(json.dumps(raw_bp), encoding="utf-8")
+
+    ws_resp = client.post("/api/editor/open", json={"path": str(p)})
+    assert ws_resp.status_code == 200
+    ws_id = ws_resp.json()["workspace_id"]
+    ws = client.app.state.ftd_cad.get_workspace(ws_id)
+    assert ws is not None
+
+    detail0, raw0 = ws.get_block_with_raw_data(0, 0)
+    assert detail0 is not None and detail0["has_block_data"] is False
+    assert raw0 is None
+    assert ws.get_block(0, 0) == detail0
+
+    detail1, raw1 = ws.get_block_with_raw_data(0, 1)
+    assert detail1 is not None and detail1["has_block_data"] is True
+    assert detail1["block_data_bytes"] == len(ai_body)
+    assert raw1 == ai_body
+    assert ws.get_block(0, 1) == detail1
+
+    assert ws.get_block_with_raw_data(99, 0) == (None, None)
+    assert ws.get_block_with_raw_data(0, 99) == (None, None)
+
+    # Also exercise API detail endpoint with include_block_data_tlv=True on the workspace blueprint_id
+    bp_id = ws.current_blueprint_id
+    api_resp = client.get(f"/api/blueprints/{bp_id}/block/0/1?include_block_data_tlv=true")
+    assert api_resp.status_code == 200
+    payload = api_resp.json()
+    assert payload["has_block_data"] is True
+    assert payload["block_data_tlv"]["format"] == "ftd_tlv_v1"
+    assert payload["block_data_tlv"]["section_count"] == 1
+    assert payload["block_data_tlv"]["truncated"] is False
+
+
+def test_move_region_overlapping_overwrite_undo_redo_multivoxel_subconstruct_and_blockdata(editor_env):
+    client, bp_dir = editor_env
+
+    # Main hull: 3-block overlapping row (0,0,0), (1,0,0), (2,0,0) with AI BlockData at slot 1,
+    # plus an external obstacle at (3,0,0), plus a 4m beam at (0,3,0) BLR=0 (occupies z=0..3),
+    # plus StringData, BP1, BP2, BEI, and a Sub-Construct with its own BlockData.
+    ai_body = _build_tlv_body([(42, 0, [(1, struct.pack("<3i", 10, 20, 30))])])
+    sc_body = _build_tlv_body([(99, 0, [(2, b"TurretData")])])
+    raw_bp = _blueprint(
+        [
+            (1, (0, 0, 0), 0),  # 0: Wood
+            (9, (1, 0, 0), 0),  # 1: AI Mainframe with BlockData + StringData
+            (1, (2, 0, 0), 0),  # 2: Wood
+            (3, (3, 0, 0), 0),  # 3: External Metal blocker
+            (8, (0, 3, 0), 0),  # 4: 4m Alloy Beam occupying (0,3,0)..(0,3,3)
+        ],
+        block_data=encode_block_data_records({1: ai_body}),
+        block_string_data_ids=[1],
+        block_string_data=["Core AI"],
+        scs=[_subconstruct([(9, (0, 0, 0), 0), (1, (1, 0, 0), 0)], block_data=encode_block_data_records({0: sc_body}))],
+        name="Move Test Craft",
+    )
+    raw_bp["Blueprint"]["BP1"] = ["1,0,0,0", "2,0,0,0", "3,0,0,0", "4,0,0,0", "5,0,0,0"]
+    raw_bp["Blueprint"]["BP2"] = ["10,0,0,0", "20,0,0,0", "30,0,0,0", "40,0,0,0", "50,0,0,0"]
+    raw_bp["Blueprint"]["BEI"] = [1.0, 1.0, 77.5]
+    src_path = bp_dir / "move_test.blueprint"
+    src_path.write_text(json.dumps(raw_bp), encoding="utf-8")
+
+    ws_id = client.post("/api/editor/open", json={"path": str(src_path)}).json()["workspace_id"]
+
+    # 1. Overlapping move_region with empty cutout (slot 0..2 shifted by +1 -> hits external Metal at (3,0,0))
+    # With overwrite=False -> MUST abort atomically (400) with zero mutation!
+    abort_res = client.post(
+        f"/api/editor/{ws_id}/ops",
+        json={
+            "op": {
+                "type": "move_region",
+                "construct_index": 0,
+                "min_pos": [0, 0, 0],
+                "max_pos": [2, 0, 0],
+                "offset": [1, 0, 0],
+                "overwrite": False,
+            }
+        },
+    )
+    assert abort_res.status_code == 400
+    assert "collides" in abort_res.json()["detail"].lower()
+    assert client.get(f"/api/editor/{ws_id}").json()["revision"] == 0
+
+    # 2. Overlapping move_region shifting left by [-1, 0, 0] (no external hit, overlapping internal voxels!)
+    left_res = client.post(
+        f"/api/editor/{ws_id}/ops",
+        json={
+            "op": {
+                "type": "move_region",
+                "construct_index": 0,
+                "min_pos": [0, 0, 0],
+                "max_pos": [2, 0, 0],
+                "offset": [-1, 0, 0],
+                "overwrite": False,
+            },
+            "response_mode": "delta",
+        },
+    )
+    assert left_res.status_code == 200, left_res.text
+    left_op = left_res.json()["last_op"]
+    assert left_op["type"] == "move_region"
+    assert left_op["changed"] == 3
+    assert left_op["deleted"] == 0
+    assert left_op["moved_with_block_data"] == 1
+    assert "warning" in left_op
+
+    # Undo restores exact original positions
+    u1 = client.post(f"/api/editor/{ws_id}/undo", json={"response_mode": "delta"})
+    assert u1.status_code == 200
+    exp_u1 = json.loads(client.get(f"/api/editor/{ws_id}/export").content)
+    assert exp_u1["Blueprint"]["BLP"][:4] == ["0,0,0", "1,0,0", "2,0,0", "3,0,0"]
+
+    # 3. Overlapping move_region with overwrite=True onto external Metal at (3,0,0)
+    ov_res = client.post(
+        f"/api/editor/{ws_id}/ops",
+        json={
+            "op": {
+                "type": "move_region",
+                "construct_index": 0,
+                "min_pos": [0, 0, 0],
+                "max_pos": [2, 0, 0],
+                "offset": [1, 0, 0],
+                "overwrite": True,
+            },
+            "response_mode": "delta",
+        },
+    )
+    assert ov_res.status_code == 200, ov_res.text
+    ov_op = ov_res.json()["last_op"]
+    assert ov_op["changed"] == 3
+    assert ov_op["deleted"] == 1
+    assert ov_op["moved_with_block_data"] == 1
+
+    exp_ov = json.loads(client.get(f"/api/editor/{ws_id}/export").content)
+    bp_ov = exp_ov["Blueprint"]
+    assert bp_ov["BlockCount"] == 4
+    assert bp_ov["BLP"] == ["1,0,0", "2,0,0", "3,0,0", "0,3,0"]
+    assert decode_block_data_records(bp_ov["BlockData"]) == {1: ai_body}
+    assert bp_ov["BlockStringDataIds"] == [1]
+    assert bp_ov["BlockStringData"] == ["Core AI"]
+    assert bp_ov["BP1"] == ["1,0,0,0", "2,0,0,0", "3,0,0,0", "5,0,0,0"]
+    assert bp_ov["BP2"] == ["10,0,0,0", "20,0,0,0", "30,0,0,0", "50,0,0,0"]
+    assert bp_ov["BEI"] == [1.0, 1.0, 77.5]
+
+    # Undo of overwrite=True MUST cleanly restore the overwritten Metal block AND move all 3 back without overlap!
+    u2 = client.post(f"/api/editor/{ws_id}/undo", json={"response_mode": "delta"})
+    assert u2.status_code == 200
+    exp_u2 = json.loads(client.get(f"/api/editor/{ws_id}/export").content)
+    assert exp_u2["Blueprint"]["BlockCount"] == 5
+    assert exp_u2["Blueprint"]["BLP"][:4] == ["0,0,0", "1,0,0", "2,0,0", "3,0,0"]
+    assert decode_block_data_records(exp_u2["Blueprint"]["BlockData"]) == {1: ai_body}
+
+    # Redo re-applies cleanly
+    r2 = client.post(f"/api/editor/{ws_id}/redo", json={"response_mode": "delta"})
+    assert r2.status_code == 200
+    exp_r2 = json.loads(client.get(f"/api/editor/{ws_id}/export").content)
+    assert exp_r2["Blueprint"]["BlockCount"] == 4
+    assert exp_r2["Blueprint"]["BLP"] == ["1,0,0", "2,0,0", "3,0,0", "0,3,0"]
+
+    # 4. Multi-voxel 4m beam move overlapping itself (z=0..3 -> z=2..5)
+    beam_res = client.post(
+        f"/api/editor/{ws_id}/ops",
+        json={
+            "op": {
+                "type": "move_region",
+                "construct_index": 0,
+                "min_pos": [0, 3, 2],
+                "max_pos": [0, 3, 2],
+                "offset": [0, 0, 2],
+                "overwrite": False,
+            }
+        },
+    )
+    assert beam_res.status_code == 200, beam_res.text
+    assert beam_res.json()["last_op"]["changed"] == 1
+    exp_beam = json.loads(client.get(f"/api/editor/{ws_id}/export").content)
+    assert exp_beam["Blueprint"]["BLP"][3] == "0,3,2"
+    assert exp_beam["Blueprint"]["MaxCords"] == "3,3,5"
+
+    # 5. Sub-construct local move preserves SC BlockData
+    sc_move = client.post(
+        f"/api/editor/{ws_id}/ops",
+        json={
+            "op": {
+                "type": "move_region",
+                "construct_index": 1,
+                "min_pos": [0, 0, 0],
+                "max_pos": [1, 0, 0],
+                "offset": [0, 1, 0],
+            }
+        },
+    )
+    assert sc_move.status_code == 200, sc_move.text
+    assert sc_move.json()["last_op"]["moved_with_block_data"] == 1
+    exp_sc = json.loads(client.get(f"/api/editor/{ws_id}/export").content)
+    assert exp_sc["Blueprint"]["SCs"][0]["BLP"] == ["0,1,0", "1,1,0"]
+    assert decode_block_data_records(exp_sc["Blueprint"]["SCs"][0]["BlockData"]) == {0: sc_body}
+
+    # 6. copy_paste_region reports copied_with_block_data and warning
+    cp_res = client.post(
+        f"/api/editor/{ws_id}/ops",
+        json={
+            "op": {
+                "type": "copy_paste_region",
+                "construct_index": 0,
+                "min_pos": [1, 0, 0],
+                "max_pos": [3, 0, 0],
+                "offset": [0, 5, 0],
+                "overwrite": False,
+            }
+        },
+    )
+    assert cp_res.status_code == 200, cp_res.text
+    cp_op = cp_res.json()["last_op"]
+    assert cp_op["placed"] == 3
+    assert cp_op["copied_with_block_data"] == 1
+    assert "warning" in cp_op
+
+
+def test_construct_subsystems_summary_synthetic_and_real(editor_env):
+    client, bp_dir = editor_env
+    raw_bp = _blueprint(
+        [(1, (0, 0, 0), 0), (9, (0, 1, 0), 0), (10, (1, 1, 0), 0)],
+        scs=[_subconstruct([(9, (0, 0, 0), 0), (1, (1, 0, 0), 0)])],
+        name="Subsystems Check",
+    )
+    p = bp_dir / "subsystems.blueprint"
+    p.write_text(json.dumps(raw_bp), encoding="utf-8")
+
+    ws_resp = client.post("/api/editor/open", json={"path": str(p)})
+    assert ws_resp.status_code == 200
+    c0_sub = ws_resp.json()["scene"]["constructs"][0]["subsystems"]
+    assert c0_sub["counts"]["ai_mainframes"] == 1
+    assert all(c["class_name"] != "Block" for c in c0_sub["top_components"])  # structural excluded
+    assert any(c["class_name"] == "AIMainframe" and c["count"] == 1 for c in c0_sub["top_components"])
+
+    # Real blueprint subsystem check
+    settings = Settings.from_env()
+    mods_dir = settings.resolved_mods_dir()
+    if not mods_dir.exists():
+        pytest.skip("Local From The Depths install not found")
+    files = discover_blueprint_files(settings.blueprint_dirs)
+    if not files:
+        pytest.skip("No local blueprints discovered")
+    catalog = load_or_build_catalog(settings)
+    checked = False
+    for entry in sorted(files, key=lambda f: f["size_bytes"]):
+        if entry["size_bytes"] < 20_000 or entry["size_bytes"] > 500_000:
+            continue
+        loaded = parse_blueprint_file(entry["path"], catalog)
+        sub0 = loaded.scene["constructs"][0]["subsystems"]
+        assert "counts" in sub0 and "top_components" in sub0
+        assert len(sub0["top_components"]) <= 12
+        ws = BlueprintWorkspace.from_loaded(loaded, catalog)
+        ws_sub0 = ws.build_scene(include_instances=False)["constructs"][0]["subsystems"]
+        assert ws_sub0 == sub0
+        checked = True
+        break
+    if not checked:
+        pytest.skip("No suitable medium real blueprint found")

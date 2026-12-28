@@ -1578,6 +1578,17 @@ export class UIController {
           : null,
         detail.mapped === false
           ? el("span", { className: "badge badge-warn", text: "Unmapped GUID" })
+          : null,
+        detail.has_block_data === true
+          ? el("span", {
+              className: "badge badge-warn",
+              title: "Block carries binary BlockData",
+              text:
+                Number.isFinite(Number(detail.block_data_bytes)) &&
+                Number(detail.block_data_bytes) >= 0
+                  ? `BlockData: ${fmtBytes(Number(detail.block_data_bytes))}`
+                  : "BlockData",
+            })
           : null
       )
     );
@@ -1626,7 +1637,24 @@ export class UIController {
           "Mesh GUID",
           detail.mesh_guid || "None (box fallback)",
           true
-        )
+        ),
+        detail.has_block_data === true
+          ? gridItem(
+              "Binary BlockData",
+              Number.isFinite(Number(detail.block_data_bytes)) &&
+                Number(detail.block_data_bytes) >= 0
+                ? fmtBytes(Number(detail.block_data_bytes))
+                : "Present",
+              true
+            )
+          : null,
+        Array.isArray(detail.string_data) && detail.string_data.length > 0
+          ? gridItem(
+              "String Data",
+              `${fmtInt(detail.string_data.length)} ${detail.string_data.length === 1 ? "entry" : "entries"}`,
+              true
+            )
+          : null
       )
     );
 
@@ -2545,7 +2573,9 @@ export class UIController {
                 : "Paint"
               : editTool === "select"
                 ? "Select"
-                : "Tool";
+                : editTool === "box_select"
+                  ? "Box Select"
+                  : "Tool";
       addChip(primaryKey, toolActionLabel);
       addChip(
         controlsManager.formatAction("edit.quick_delete"),
@@ -3198,6 +3228,12 @@ export class UIController {
     }
 
     const hasWs = Boolean(wsData);
+    if (this.dom.btnEditMoveRegion) {
+      this.dom.btnEditMoveRegion.disabled = !hasWs;
+    }
+    if (this.dom.btnEditCopyRegion) {
+      this.dom.btnEditCopyRegion.disabled = !hasWs;
+    }
     if (this.dom.btnEditRefit) this.dom.btnEditRefit.disabled = !hasWs;
     if (this.dom.btnEditPreviewDiff) {
       this.dom.btnEditPreviewDiff.disabled = !hasWs;
@@ -3207,6 +3243,28 @@ export class UIController {
     }
     if (this.dom.btnEditDownload) this.dom.btnEditDownload.disabled = !hasWs;
     if (this.dom.btnEditSaveCopy) this.dom.btnEditSaveCopy.disabled = !hasWs;
+
+    if (this.dom.editRegionBoxLabel) {
+      if (boxCornerA && boxCornerB) {
+        const minX = Math.min(boxCornerA[0], boxCornerB[0]);
+        const minY = Math.min(boxCornerA[1], boxCornerB[1]);
+        const minZ = Math.min(boxCornerA[2], boxCornerB[2]);
+        const maxX = Math.max(boxCornerA[0], boxCornerB[0]);
+        const maxY = Math.max(boxCornerA[1], boxCornerB[1]);
+        const maxZ = Math.max(boxCornerA[2], boxCornerB[2]);
+        const dx = maxX - minX + 1;
+        const dy = maxY - minY + 1;
+        const dz = maxZ - minZ + 1;
+        this.dom.editRegionBoxLabel.textContent = `Box: (${minX}, ${minY}, ${minZ}) .. (${maxX}, ${maxY}, ${maxZ}) (${dx}×${dy}×${dz}m)`;
+      } else if (boxCornerA) {
+        this.dom.editRegionBoxLabel.textContent = `Corner A: ${fmtIntVec3(boxCornerA)} — pick Corner B`;
+      } else {
+        this.dom.editRegionBoxLabel.textContent = "Box: none (use Box Select)";
+      }
+    }
+    if (this.dom.btnEditRegionClear) {
+      this.dom.btnEditRegionClear.hidden = !(boxCornerA || boxCornerB);
+    }
 
     if (this.dom.editRotationLabel) {
       const boxSuffix = boxCornerA
@@ -3226,6 +3284,22 @@ export class UIController {
           "blueprint";
         this.dom.editExportFilename.value = `${safeBase}_edited.blueprint`;
       }
+    }
+  }
+
+  setEditRegionFeedback(message, level = "info") {
+    const node = this.dom.editRegionFeedback;
+    if (!node) return;
+    const text = typeof message === "string" ? message.trim() : "";
+    node.className = "edit-region-feedback";
+    if (!text) {
+      node.textContent = "";
+      node.classList.add("hidden");
+      return;
+    }
+    node.textContent = text;
+    if (level === "ok" || level === "warn" || level === "error") {
+      node.classList.add(level);
     }
   }
 }

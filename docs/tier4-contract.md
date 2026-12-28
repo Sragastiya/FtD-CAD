@@ -25,6 +25,8 @@ This document locks the shared backend/frontend contract for **Tier 4 (Structura
 
 ### 1.3 `blueprint.py`
 - `LoadedBlueprint` adds `raw_data: dict[str, Any] | None = None` storing a deep copy of the raw parsed `.blueprint` JSON dict so both disk-loaded and uploaded blueprints can be opened losslessly in Tier 4 workspaces.
+- `LoadedBlueprint` provides lazy cached `get_block_data_map(construct_index)` and `get_block_string_data_map(construct_index)` helpers without inflating `ConstructBlockList` memory.
+- Construct summary dicts in both `blueprint.py` (`scene["constructs"]`) and `BlueprintWorkspace` (`_get_constructs_summary_locked`) include a compact catalog-derived `"subsystems"` dict (`{"counts": {bucket: count}, "top_components": [{"display_name", "class_name", "count"}]}` up to top 12 non-structural, non-decoration components).
 
 ---
 
@@ -42,6 +44,8 @@ Exact public functions in `serializer.py`:
   - Decodes `BlockData` into `{block_index: raw_body_bytes}` where `raw_body_bytes = bytes[3 : 9 + len_a + len_b]` (preserving `len_a`, `len_b`, and payload bit-for-bit!). If `b64_str` is empty/None, returns `{}`. Raises `ValueError` on corrupted framing.
 - `encode_block_data_records(records: dict[int, bytes]) -> str`
   - Encodes `{block_index: raw_body_bytes}` sorted by ascending `block_index` back into Base64, writing each 3-byte little-endian `block_index` header followed verbatim by `raw_body_bytes`. Returns `""` if empty.
+- `parse_block_data_tlv(body: bytes) -> dict[str, Any]`
+  - Pure, read-only lossless TLV inspector for one `BlockData` record body (`bytes[3 : 9 + len_a + len_b]`). Validates header lengths, 7-byte directory alignment (`tag_id: uint24 LE`, `reserved: uint16 LE`, `pb_offset: uint16 LE`), monotonic offsets starting at `0`, and exact `<HB` TLV field consumption per section. Returns `format: "ftd_tlv_v1"` with neutral decoded previews (`int32_le`/`float32_le` for 4B, `int64_le`/`float64_le` for 8B, `vec3_i32`/`vec3_f32` for 12B, finite floats only, plus `ascii_preview` capped at 120 chars when a >=3-char printable substring exists), or `format: "raw_hex_fallback"` (first 1024 bytes hex + `truncated` + `note`) on unknown/corrupt framing without ever raising.
 - `decode_block_states(raw_state: str | None, count: int) -> list[str]`
   - Decodes either FtD RLE `"=0,154"` or per-block string `"000..."` into a length-`count` list of single-char state codes (default `"0"`).
 - `encode_block_states(states: list[str]) -> str`
@@ -85,7 +89,8 @@ Exact public types & methods:
       - `"fill_box"`: `{construct_index, min_pos: [x,y,z], max_pos: [x,y,z], guid, rotation_index, color_index, overwrite: bool, hollow: bool, mirror: MirrorConfig | None}` — fills solid box or 1m outer shell (stepping by block extents or 1m grid with collision guard, capped at `MAX_OPS_BLOCKS_PER_CALL`).
       - `"refit_material"`: `{construct_index, from_material: str, to_material: str, min_pos: [x,y,z] | None, max_pos: [x,y,z] | None}` — swaps every matching block via `catalog.find_refit_target(guid, to_material)` (preserving exact `BLP`, `BLR`, `BCI`, and `BlockData`!), returning `changed_count` and `skipped_count`.
       - `"paint_region"`: `{construct_index, color_index: int, block_indices: list[int] | None, min_pos: [x,y,z] | None, max_pos: [x,y,z] | None, mirror: MirrorConfig | None}` — updates `BCI` on targeted blocks.
-      - `"copy_paste_region"`: `{construct_index, min_pos: [x,y,z], max_pos: [x,y,z], offset: [dx,dy,dz], overwrite: bool}` — duplicates blocks inside `[min_pos..max_pos]` shifted by `offset` (preserving relative `BLR`, `BCI`, and `BlockData`!).
+      - `"copy_paste_region"`: `{construct_index, min_pos: [x,y,z], max_pos: [x,y,z], offset: [dx,dy,dz], overwrite: bool}` — duplicates blocks inside `[min_pos..max_pos]` shifted by `offset` (preserving relative `BLR`, `BCI`, and `BlockData`!). Reports `copied_with_block_data` and includes an optional `warning` when `> 0`.
+      - `"move_region"`: `{construct_index, min_pos: [x,y,z], max_pos: [x,y,z], offset: [dx,dy,dz], overwrite: bool = false, include_decorations: bool = true}` — atomically relocates matching blocks in place via `_UndoDelta.mutated`, supporting overlapping source/destination regions (including empty cutouts) and preserving `orig_index`, `BlockData`, `BlockStringData`, `BP1`/`BP2`, and `BlockState`. Validates all destinations before mutating (`overwrite=False` aborts atomically with `ValueError` on external collision); reports `moved_with_block_data` and includes an optional `warning` when `> 0`.
       - `"mirror_region"`: `{construct_index, min_pos: [x,y,z], max_pos: [x,y,z], axis: "x"|"y"|"z", plane: float, overwrite: bool}` — mirrors all blocks inside `[min_pos..max_pos]` across `plane`.
       - `"rename"`: `{name: str}` — updates workspace export name.
     - `undo() -> dict[str, Any]` / `redo() -> dict[str, Any]`

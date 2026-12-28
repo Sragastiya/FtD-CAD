@@ -369,3 +369,57 @@ def test_region_slice_and_png_render_endpoints_including_workspace(tmp_path: Pat
         json={"path": str(bp_a) + "\x00.blueprint"},
     ).status_code == 400
 
+
+def test_block_detail_tlv_and_workspace_endpoint(tmp_path: Path) -> None:
+    import struct
+    from ftd_cad.serializer import encode_block_data_records
+
+    client, bp_a, _ = _setup_client(tmp_path)
+    bp_raw = json.loads(bp_a.read_text(encoding="utf-8"))
+    ai_body = struct.pack("<IH", 7, 7) + b"\x0a\x00\x00\x00\x00\x00\x00" + struct.pack("<HB", 3, 4) + struct.pack("<f", 9.0)
+    bp_raw["Blueprint"]["BlockData"] = encode_block_data_records({9: ai_body})
+    bp_raw["Blueprint"]["BlockStringDataIds"] = [9]
+    bp_raw["Blueprint"]["BlockStringData"] = ["Bridge AI"]
+    bp_with_bd = bp_a.parent / "craft_bd.blueprint"
+    bp_with_bd.write_text(json.dumps(bp_raw), encoding="utf-8")
+
+    loaded = client.post("/api/blueprints/load", json={"path": str(bp_with_bd), "include_instances": False}).json()
+    bp_id = loaded["blueprint_id"]
+
+    # Default: no TLV payload, but metadata flags populated
+    d_plain = client.get(f"/api/blueprints/{bp_id}/block/0/9").json()
+    assert d_plain["has_block_data"] is True
+    assert d_plain["block_data_bytes"] == len(ai_body)
+    assert d_plain["string_data"] == ["Bridge AI"]
+    assert d_plain["block_data_tlv"] is None
+
+    # include_block_data_tlv=true populates parsed ftd_tlv_v1
+    d_tlv = client.get(f"/api/blueprints/{bp_id}/block/0/9", params={"include_block_data_tlv": "true"}).json()
+    assert d_tlv["block_data_tlv"]["format"] == "ftd_tlv_v1"
+    assert d_tlv["block_data_tlv"]["sections"][0]["tag_id"] == 10
+    assert d_tlv["block_data_tlv"]["sections"][0]["fields"][0]["float32_le"] == 9.0
+
+    # Works identically on an edited workspace after move_region
+    ws = client.post("/api/editor/open", json={"blueprint_id": bp_id, "include_instances": False}).json()
+    ws_id = ws["workspace_id"]
+    moved = client.post(
+        f"/api/editor/{ws_id}/ops",
+        json={
+            "op": {
+                "type": "move_region",
+                "construct_index": 0,
+                "min_pos": [0, 1, 0],
+                "max_pos": [0, 1, 0],
+                "offset": [0, 3, 0],
+            },
+            "include_instances": False,
+        },
+    ).json()
+    ws_bp_id = moved["scene"]["blueprint_id"]
+    ws_d = client.get(f"/api/blueprints/{ws_bp_id}/block/0/9", params={"include_block_data_tlv": "true"}).json()
+    assert ws_d["local_position"] == [0, 4, 0]
+    assert ws_d["has_block_data"] is True
+    assert ws_d["block_data_bytes"] == len(ai_body)
+    assert ws_d["string_data"] == ["Bridge AI"]
+    assert ws_d["block_data_tlv"]["format"] == "ftd_tlv_v1"
+
