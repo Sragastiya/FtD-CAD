@@ -284,6 +284,8 @@ export function getCatalogPalette({
   category = "",
   material = "",
   limit = 120,
+  offset = 0,
+  guids = null,
 } = {}) {
   const params = new URLSearchParams();
   if (typeof q === "string" && q.trim()) {
@@ -298,6 +300,19 @@ export function getCatalogPalette({
   const numLimit = Number(limit);
   if (Number.isFinite(numLimit) && numLimit > 0) {
     params.set("limit", String(Math.round(numLimit)));
+  }
+  const numOffset = Number(offset);
+  if (Number.isFinite(numOffset) && numOffset > 0) {
+    params.set("offset", String(Math.round(numOffset)));
+  }
+  if (Array.isArray(guids) && guids.length > 0) {
+    const cleanGuids = guids
+      .map((g) => (typeof g === "string" ? g.trim() : ""))
+      .filter(Boolean)
+      .slice(0, 64);
+    if (cleanGuids.length > 0) {
+      params.set("guids", cleanGuids.join(","));
+    }
   }
   const qs = params.toString();
   return request(qs ? `/api/catalog/palette?${qs}` : "/api/catalog/palette", {

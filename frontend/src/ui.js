@@ -7,6 +7,8 @@ import {
   SETTING_LIMITS,
   formatBinding,
 } from "./controls.js";
+import { applyBlockThumbnailToImg, getCachedThumbnail } from "./block_thumbnails.js";
+import { HOTBAR_SLOT_COUNT } from "./hotbar.js";
 
 function el(tag, props = {}, ...children) {
   const node = document.createElement(tag);
@@ -2594,6 +2596,12 @@ export class UIController {
         .join("/");
       if (rotKeys) addChip(rotKeys, "Rotate");
       addChip(controlsManager.formatAction("edit.toggle_mirror"), "Mirror");
+      addChip(controlsManager.formatAction("edit.open_block_picker"), "Blocks");
+      const slot1Key = controlsManager.formatAction("hotbar.slot_1");
+      const slot10Key = controlsManager.formatAction("hotbar.slot_10");
+      if (slot1Key !== "Unbound" && slot10Key !== "Unbound") {
+        addChip(`${slot1Key}-${slot10Key}`, "Hotbar");
+      }
     } else {
       addChip(controlsManager.formatAction("camera.frame_craft"), "Frame");
       addChip(controlsManager.formatAction("view.toggle_slicer"), "Slice");
@@ -3094,6 +3102,10 @@ export class UIController {
   renderEditBlockPalette(items, { selectedGuid = null, onSelectItem = null } = {}) {
     const container = this.dom.editBlockList;
     if (!container) return;
+    if (this._sidebarThumbObserver) {
+      this._sidebarThumbObserver.disconnect();
+      this._sidebarThumbObserver = null;
+    }
     clear(container);
 
     const list = Array.isArray(items) ? items : [];
@@ -3105,6 +3117,24 @@ export class UIController {
         })
       );
       return;
+    }
+
+    let observer = null;
+    if (typeof IntersectionObserver !== "undefined") {
+      observer = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (!entry.isIntersecting) continue;
+            const imgEl = entry.target;
+            observer.unobserve(imgEl);
+            if (imgEl._thumbItem) {
+              applyBlockThumbnailToImg(imgEl, imgEl._thumbItem);
+            }
+          }
+        },
+        { root: container, rootMargin: "80px 0px" }
+      );
+      this._sidebarThumbObserver = observer;
     }
 
     const frag = document.createDocumentFragment();
@@ -3126,10 +3156,12 @@ export class UIController {
           : null,
       ].filter(Boolean);
 
-      const lod = Array.isArray(item.lod_color) && item.lod_color.length >= 3
-        ? item.lod_color
-        : [0.5, 0.56, 0.65];
-      const swatchColor = `rgb(${Math.round(Math.max(0, Math.min(1, lod[0])) * 255)}, ${Math.round(Math.max(0, Math.min(1, lod[1])) * 255)}, ${Math.round(Math.max(0, Math.min(1, lod[2])) * 255)})`;
+      const { img: thumbImg, fallback: thumbFallback } = this._buildThumbNode(item, {
+        lazy: Boolean(observer),
+        observer,
+      });
+      thumbFallback.style.width = "12px";
+      thumbFallback.style.height = "12px";
 
       const row = el(
         "div",
@@ -3137,6 +3169,7 @@ export class UIController {
           role: "button",
           tabIndex: 0,
           className: isSelected ? "edit-palette-item active" : "edit-palette-item",
+          dataset: { guid: item.guid },
           title: `${item.display_name || item.guid} (${item.guid})`,
           onClick: () => {
             if (typeof onSelectItem === "function") {
@@ -3152,17 +3185,12 @@ export class UIController {
             }
           },
         },
-        el("span", {
-          className: "edit-palette-swatch",
-          style: {
-            width: "10px",
-            height: "10px",
-            borderRadius: "3px",
-            background: swatchColor,
-            border: "1px solid rgba(255,255,255,0.22)",
-            flex: "0 0 auto",
-          },
-        }),
+        el(
+          "span",
+          { className: "edit-palette-thumb-box", style: { position: "relative" } },
+          thumbImg,
+          thumbFallback
+        ),
         el(
           "div",
           { style: { minWidth: "0", flex: "1" } },
@@ -3193,6 +3221,862 @@ export class UIController {
       frag.appendChild(row);
     }
     container.appendChild(frag);
+  }
+
+  updateEditBlockPaletteSelection(selectedGuid) {
+    const container = this.dom.editBlockList;
+    if (!container) return;
+    for (const row of container.querySelectorAll(".edit-palette-item")) {
+      const isSelected = Boolean(selectedGuid && row.dataset.guid === selectedGuid);
+      row.classList.toggle("active", isSelected);
+      const nameEl = row.querySelector(".edit-palette-name");
+      if (nameEl) {
+        nameEl.style.fontWeight = isSelected ? "650" : "500";
+      }
+    }
+  }
+
+  _itemSwatchCss(item) {
+    const lod =
+      Array.isArray(item?.lod_color) && item.lod_color.length >= 3
+        ? item.lod_color
+        : [0.46, 0.54, 0.64];
+    const r = Math.round(Math.max(0, Math.min(1, Number(lod[0]) || 0)) * 255);
+    const g = Math.round(Math.max(0, Math.min(1, Number(lod[1]) || 0)) * 255);
+    const b = Math.round(Math.max(0, Math.min(1, Number(lod[2]) || 0)) * 255);
+    return `rgb(${r}, ${g}, ${b})`;
+  }
+
+  _buildThumbNode(item, { lazy = false, observer = null } = {}) {
+    const img = el("img", {
+      className: "block-thumb-img",
+      alt: item?.display_name || item?.guid || "Block",
+      decoding: "async",
+    });
+    const fallback = el("span", {
+      className: "block-thumb-fallback",
+      style: { background: this._itemSwatchCss(item) },
+    });
+
+    if (!item) {
+      return { img, fallback };
+    }
+
+    const cached = getCachedThumbnail(item);
+    if (cached) {
+      img.src = cached;
+      img.classList.add("loaded");
+    } else if (lazy && observer) {
+      img._thumbItem = item;
+      observer.observe(img);
+    } else {
+      applyBlockThumbnailToImg(img, item);
+    }
+
+    return { img, fallback };
+  }
+
+  _shortHotbarLabel(name) {
+    if (typeof name !== "string" || !name.trim()) return "";
+    return name
+      .replace(/\bHeavy Armour\b/gi, "HA")
+      .replace(/\bHeavy Armor\b/gi, "HA")
+      .replace(/\bReinforced\b/gi, "Reinf.")
+      .replace(/\bInverted\b/gi, "Inv.")
+      .replace(/\bTriangle\b/gi, "Tri")
+      .replace(/\bCorner\b/gi, "Crn")
+      .replace(/\bTransition\b/gi, "Trans")
+      .trim();
+  }
+
+  renderActiveBlockCard(item, controlsManager) {
+    const card = this.dom.editActiveBlockCard;
+    const openBtn = this.dom.btnOpenBlockPicker;
+    const pickerKey = controlsManager
+      ? controlsManager.formatAction("edit.open_block_picker")
+      : "E";
+    if (openBtn) {
+      openBtn.textContent =
+        pickerKey && pickerKey !== "Unbound"
+          ? `Browse (${pickerKey})`
+          : "Browse…";
+      openBtn.title =
+        pickerKey && pickerKey !== "Unbound"
+          ? `Open pop-up block selector (${pickerKey})`
+          : "Open pop-up block selector";
+    }
+    if (!card) return;
+    clear(card);
+
+    if (!item) {
+      card.appendChild(
+        el(
+          "div",
+          { className: "edit-active-block-info" },
+          el("div", {
+            className: "edit-active-block-name",
+            text: "No block selected",
+          }),
+          el("div", {
+            className: "edit-active-block-hint",
+            text: `Click to open Block Selector (${pickerKey})`,
+          })
+        )
+      );
+      return;
+    }
+
+    const ex =
+      Array.isArray(item.extents) && item.extents.length >= 3
+        ? item.extents
+        : [1, 1, 1];
+    const sizeText = `${Math.round(ex[0])}×${Math.round(ex[1])}×${Math.round(ex[2])}m`;
+    const meta = [
+      item.material_group || item.category_label || "",
+      Number(item.armour_class) > 0
+        ? `AC ${fmtFloat(Number(item.armour_class), 0)}`
+        : null,
+      sizeText,
+      Number.isFinite(Number(item.cost))
+        ? `${fmtFloat(Number(item.cost), 0)} mat`
+        : null,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+
+    const { img, fallback } = this._buildThumbNode(item);
+    card.appendChild(
+      el("div", { className: "edit-active-thumb-wrap" }, img, fallback)
+    );
+    card.appendChild(
+      el(
+        "div",
+        { className: "edit-active-block-info" },
+        el("div", {
+          className: "edit-active-block-name",
+          text: item.display_name || item.guid,
+        }),
+        el("div", { className: "edit-active-block-meta", text: meta }),
+        el("div", {
+          className: "edit-active-block-hint",
+          text:
+            pickerKey && pickerKey !== "Unbound"
+              ? `Click or press ${pickerKey} to browse blocks`
+              : "Click to browse blocks",
+        })
+      )
+    );
+  }
+
+  _buildHotbarSlotElement(
+    slotIndex,
+    item,
+    keyLabel,
+    {
+      isActive = false,
+      isArmed = false,
+      inPickerModal = false,
+      onSlotClick = null,
+      onSlotClear = null,
+      onDropBlockOnSlot = null,
+      onSwapSlots = null,
+    } = {}
+  ) {
+    const isEmpty = !item;
+    const classes = ["cad-hotbar-slot"];
+    if (isEmpty) classes.push("empty");
+    if (isActive) classes.push("active");
+    if (isArmed) classes.push("target-armed");
+
+    const titleText = isEmpty
+      ? inPickerModal
+        ? `Slot ${slotIndex + 1} (${keyLabel}) — Click to assign selected block here`
+        : `Slot ${slotIndex + 1} (${keyLabel}) — Empty (click to pick a block)`
+      : `${item.display_name || item.guid} · ${item.material_group || item.category_label || ""} · AC ${fmtFloat(Number(item.armour_class || 0), 0)} · Slot ${slotIndex + 1} (${keyLabel})${inPickerModal ? " — Click to replace, drag to reorder, right-click to clear" : " — Drag to reorder, right-click to clear"}`;
+
+    const children = [
+      el("span", { className: "cad-hotbar-key", text: keyLabel }),
+    ];
+
+    if (isEmpty) {
+      children.push(
+        el("span", { className: "cad-hotbar-empty-plus", text: "+" })
+      );
+      children.push(el("span", { className: "cad-hotbar-name", text: "Empty" }));
+    } else {
+      const { img, fallback } = this._buildThumbNode(item);
+      children.push(
+        el("div", { className: "cad-hotbar-thumb-box" }, img, fallback)
+      );
+      children.push(
+        el("span", {
+          className: "cad-hotbar-name",
+          text: this._shortHotbarLabel(item.display_name || item.guid),
+        })
+      );
+      children.push(
+        el("button", {
+          type: "button",
+          className: "cad-hotbar-clear",
+          title: `Clear slot ${slotIndex + 1}`,
+          "aria-label": `Clear hotbar slot ${slotIndex + 1}`,
+          text: "×",
+          onClick: (ev) => {
+            ev.stopPropagation();
+            if (typeof onSlotClear === "function") {
+              onSlotClear(slotIndex);
+            }
+          },
+        })
+      );
+    }
+
+    const slotEl = el(
+      "div",
+      {
+        role: "button",
+        tabIndex: 0,
+        className: classes.join(" "),
+        title: titleText,
+        draggable: !isEmpty,
+        dataset: { slotIndex: String(slotIndex) },
+        onClick: () => {
+          if (typeof onSlotClick === "function") {
+            onSlotClick(slotIndex);
+          }
+        },
+        onKeydown: (ev) => {
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            if (typeof onSlotClick === "function") {
+              onSlotClick(slotIndex);
+            }
+          } else if (ev.key === "Delete" || ev.key === "Backspace") {
+            if (!isEmpty && typeof onSlotClear === "function") {
+              ev.preventDefault();
+              onSlotClear(slotIndex);
+            }
+          }
+        },
+        onContextmenu: (ev) => {
+          ev.preventDefault();
+          if (!isEmpty && typeof onSlotClear === "function") {
+            onSlotClear(slotIndex);
+          }
+        },
+        onDragstart: (ev) => {
+          if (isEmpty || !ev.dataTransfer) return;
+          ev.dataTransfer.effectAllowed = "move";
+          ev.dataTransfer.setData("application/x-ftd-hotbar-slot", String(slotIndex));
+        },
+        onDragover: (ev) => {
+          const types = ev.dataTransfer?.types;
+          if (
+            types &&
+            (types.includes("application/x-ftd-block-guid") ||
+              types.includes("application/x-ftd-hotbar-slot"))
+          ) {
+            ev.preventDefault();
+            if (ev.dataTransfer) {
+              ev.dataTransfer.dropEffect = types.includes(
+                "application/x-ftd-hotbar-slot"
+              )
+                ? "move"
+                : "copy";
+            }
+            slotEl.classList.add("drag-over");
+          }
+        },
+        onDragleave: () => {
+          slotEl.classList.remove("drag-over");
+        },
+        onDrop: (ev) => {
+          slotEl.classList.remove("drag-over");
+          if (!ev.dataTransfer) return;
+          const fromSlotStr = ev.dataTransfer.getData(
+            "application/x-ftd-hotbar-slot"
+          );
+          if (fromSlotStr !== "") {
+            ev.preventDefault();
+            const fromIdx = Number.parseInt(fromSlotStr, 10);
+            if (Number.isInteger(fromIdx) && typeof onSwapSlots === "function") {
+              onSwapSlots(fromIdx, slotIndex);
+            }
+            return;
+          }
+          const blockGuid = ev.dataTransfer.getData(
+            "application/x-ftd-block-guid"
+          );
+          if (blockGuid) {
+            ev.preventDefault();
+            if (typeof onDropBlockOnSlot === "function") {
+              onDropBlockOnSlot(slotIndex, blockGuid);
+            }
+          }
+        },
+      },
+      ...children
+    );
+
+    return slotEl;
+  }
+
+  renderCadHotbar(
+    hotbarManager,
+    controlsManager,
+    {
+      visible = false,
+      selectedBlockGuid = null,
+      onSelectSlot = null,
+      onClearSlot = null,
+      onSwapSlots = null,
+      onDropBlockOnSlot = null,
+    } = {}
+  ) {
+    const bar = this.dom.cadHotbar;
+    const slotsWrap = this.dom.cadHotbarSlots;
+    if (!bar || !slotsWrap) return;
+
+    bar.classList.toggle("hidden", !visible);
+
+    const pickerKey = controlsManager
+      ? controlsManager.formatAction("edit.open_block_picker")
+      : "E";
+    if (this.dom.hotbarPickerKey) {
+      this.dom.hotbarPickerKey.textContent =
+        pickerKey && pickerKey !== "Unbound" ? pickerKey : "…";
+    }
+    if (this.dom.btnHotbarOpenPicker) {
+      this.dom.btnHotbarOpenPicker.title =
+        pickerKey && pickerKey !== "Unbound"
+          ? `Open Block Selector Menu (${pickerKey})`
+          : "Open Block Selector Menu";
+    }
+
+    if (!visible || !hotbarManager) return;
+
+    clear(slotsWrap);
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < HOTBAR_SLOT_COUNT; i += 1) {
+      const item = hotbarManager.getSlotItem(i);
+      const keyLabel = controlsManager
+        ? controlsManager.formatAction(`hotbar.slot_${i + 1}`)
+        : i === 9
+          ? "0"
+          : String(i + 1);
+      const displayKey = keyLabel === "Unbound" ? `#${i + 1}` : keyLabel;
+      const isActive =
+        Boolean(item?.guid && selectedBlockGuid && item.guid === selectedBlockGuid) &&
+        hotbarManager.activeSlot === i;
+      frag.appendChild(
+        this._buildHotbarSlotElement(i, item, displayKey, {
+          isActive,
+          inPickerModal: false,
+          onSlotClick: onSelectSlot,
+          onSlotClear: onClearSlot,
+          onSwapSlots,
+          onDropBlockOnSlot,
+        })
+      );
+    }
+    slotsWrap.appendChild(frag);
+  }
+
+  disposeBlockPickerObserver() {
+    if (this._pickerThumbObserver) {
+      this._pickerThumbObserver.disconnect();
+      this._pickerThumbObserver = null;
+    }
+  }
+
+  _ensurePickerObserver(grid) {
+    if (this._pickerThumbObserver) return this._pickerThumbObserver;
+    if (typeof IntersectionObserver === "undefined" || !grid) return null;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const imgEl = entry.target;
+          observer.unobserve(imgEl);
+          const itemData = imgEl._thumbItem;
+          if (itemData) {
+            applyBlockThumbnailToImg(imgEl, itemData);
+          }
+        }
+      },
+      {
+        root: grid.parentElement || null,
+        rootMargin: "160px 0px",
+      }
+    );
+    this._pickerThumbObserver = observer;
+    return observer;
+  }
+
+  _buildBlockPickerTile(
+    item,
+    {
+      selectedItem = null,
+      slotByGuid = new Map(),
+      controlsManager = null,
+      observer = null,
+      onHoverTile = null,
+      onSelectTile = null,
+      onConfirmTile = null,
+    } = {}
+  ) {
+    const isSelected = Boolean(selectedItem?.guid && selectedItem.guid === item.guid);
+    const pinnedIdx = slotByGuid.has(item.guid) ? slotByGuid.get(item.guid) : -1;
+    const pinnedKey =
+      pinnedIdx >= 0
+        ? controlsManager
+          ? controlsManager.formatAction(`hotbar.slot_${pinnedIdx + 1}`)
+          : pinnedIdx === 9
+            ? "0"
+            : String(pinnedIdx + 1)
+        : null;
+
+    const ex =
+      Array.isArray(item.extents) && item.extents.length >= 3
+        ? item.extents
+        : [1, 1, 1];
+    const sizeText = `${Math.round(ex[0])}×${Math.round(ex[1])}×${Math.round(ex[2])}m`;
+    const acVal = Number(item.armour_class);
+    const costVal = Number(item.cost);
+
+    const { img, fallback } = this._buildThumbNode(item, {
+      lazy: Boolean(observer),
+      observer,
+    });
+
+    return el(
+      "div",
+      {
+        role: "option",
+        tabIndex: 0,
+        "aria-selected": String(isSelected),
+        className: isSelected ? "block-tile selected" : "block-tile",
+        title: `${item.display_name || item.guid}\n${item.category_label || item.category} · ${item.material_group || ""}\nAC ${fmtFloat(acVal, 0)} · HP ${fmtFloat(Number(item.health || 0), 0)} · ${fmtFloat(costVal, 0)} mat`,
+        draggable: true,
+        dataset: { guid: item.guid },
+        onMouseenter: () => {
+          if (typeof onHoverTile === "function") onHoverTile(item);
+        },
+        onFocus: () => {
+          if (typeof onHoverTile === "function") onHoverTile(item);
+        },
+        onClick: () => {
+          if (typeof onSelectTile === "function") onSelectTile(item);
+        },
+        onDblclick: () => {
+          if (typeof onConfirmTile === "function") onConfirmTile(item);
+        },
+        onKeydown: (ev) => {
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            if (typeof onConfirmTile === "function") {
+              onConfirmTile(item);
+            }
+          }
+        },
+        onDragstart: (ev) => {
+          if (!ev.dataTransfer) return;
+          ev.dataTransfer.effectAllowed = "copy";
+          ev.dataTransfer.setData("application/x-ftd-block-guid", item.guid);
+        },
+      },
+      el(
+        "div",
+        { className: "block-tile-stage" },
+        img,
+        fallback,
+        pinnedKey && pinnedKey !== "Unbound"
+          ? el("span", {
+              className: "block-tile-hotbar-badge",
+              title: `Pinned to Hotbar Slot ${pinnedIdx + 1} (${pinnedKey})`,
+              text: pinnedKey,
+            })
+          : null,
+        el("span", { className: "block-tile-size-badge", text: sizeText })
+      ),
+      el("div", {
+        className: "block-tile-name",
+        text: item.display_name || item.guid,
+      }),
+      el(
+        "div",
+        { className: "block-tile-meta" },
+        el("span", {
+          className: acVal > 0 ? "block-tile-ac" : "",
+          text: acVal > 0 ? `AC ${fmtFloat(acVal, 0)}` : item.material_group || "",
+        }),
+        el("span", {
+          text: Number.isFinite(costVal) ? `${fmtFloat(costVal, 0)}m` : "",
+        })
+      )
+    );
+  }
+
+  updateBlockPickerSelection(selectedGuid) {
+    const grid = this.dom.blockPickerGrid;
+    if (!grid) return;
+    for (const tile of grid.querySelectorAll(".block-tile")) {
+      const isSelected = Boolean(selectedGuid && tile.dataset.guid === selectedGuid);
+      tile.classList.toggle("selected", isSelected);
+      tile.setAttribute("aria-selected", String(isSelected));
+    }
+  }
+
+  updateBlockPickerHotbarBadges(hotbarManager, controlsManager) {
+    const grid = this.dom.blockPickerGrid;
+    if (!grid) return;
+    const slotByGuid = hotbarManager ? hotbarManager.getSlotMapByGuid() : new Map();
+    for (const tile of grid.querySelectorAll(".block-tile")) {
+      const guid = tile.dataset.guid;
+      const stage = tile.querySelector(".block-tile-stage");
+      if (!stage) continue;
+      let badge = stage.querySelector(".block-tile-hotbar-badge");
+      const pinnedIdx = guid && slotByGuid.has(guid) ? slotByGuid.get(guid) : -1;
+      const pinnedKey =
+        pinnedIdx >= 0
+          ? controlsManager
+            ? controlsManager.formatAction(`hotbar.slot_${pinnedIdx + 1}`)
+            : pinnedIdx === 9
+              ? "0"
+              : String(pinnedIdx + 1)
+          : null;
+      if (pinnedKey && pinnedKey !== "Unbound") {
+        if (!badge) {
+          badge = el("span", { className: "block-tile-hotbar-badge" });
+          stage.appendChild(badge);
+        }
+        badge.textContent = pinnedKey;
+        badge.title = `Pinned to Hotbar Slot ${pinnedIdx + 1} (${pinnedKey})`;
+      } else if (badge) {
+        badge.remove();
+      }
+    }
+  }
+
+  renderBlockPickerModal({
+    items = [],
+    appendItems = null,
+    totalMatched = 0,
+    categories = [],
+    materials = [],
+    activeCategory = "",
+    activeMaterial = "",
+    selectedItem = null,
+    hoveredItem = null,
+    armedSlotIndex = null,
+    hotbarManager = null,
+    controlsManager = null,
+    hasMore = false,
+    loading = false,
+    onSelectCategory = null,
+    onSelectMaterial = null,
+    onSelectTile = null,
+    onConfirmTile = null,
+    onHoverTile = null,
+    onAssignHotbarSlot = null,
+    onClearHotbarSlot = null,
+    onSwapHotbarSlots = null,
+    onDropBlockOnSlot = null,
+  } = {}) {
+    // 1. Count badge
+    if (this.dom.blockPickerCount) {
+      if (loading && items.length === 0) {
+        this.dom.blockPickerCount.textContent = "Loading…";
+      } else if (totalMatched > items.length) {
+        this.dom.blockPickerCount.textContent = `${fmtInt(items.length)} / ${fmtInt(totalMatched)} blocks`;
+      } else {
+        this.dom.blockPickerCount.textContent = `${fmtInt(totalMatched)} block${totalMatched === 1 ? "" : "s"}`;
+      }
+    }
+
+    // 2. Material filter pills
+    const matBar = this.dom.blockPickerMaterials;
+    if (matBar && !appendItems) {
+      clear(matBar);
+      const frag = document.createDocumentFragment();
+      const allBtn = el("button", {
+        type: "button",
+        role: "tab",
+        "aria-selected": String(activeMaterial === ""),
+        className: activeMaterial === "" ? "picker-mat-pill active" : "picker-mat-pill",
+        text: "All Materials",
+        onClick: () => {
+          if (typeof onSelectMaterial === "function") onSelectMaterial("");
+        },
+      });
+      frag.appendChild(allBtn);
+      for (const mat of Array.isArray(materials) ? materials : []) {
+        if (!mat) continue;
+        const isActive = activeMaterial.toLowerCase() === mat.toLowerCase();
+        frag.appendChild(
+          el("button", {
+            type: "button",
+            role: "tab",
+            "aria-selected": String(isActive),
+            className: isActive ? "picker-mat-pill active" : "picker-mat-pill",
+            text: mat,
+            onClick: () => {
+              if (typeof onSelectMaterial === "function") {
+                onSelectMaterial(isActive ? "" : mat);
+              }
+            },
+          })
+        );
+      }
+      matBar.appendChild(frag);
+    }
+
+    // 3. Left Category Rail
+    const catRail = this.dom.blockPickerCategories;
+    if (catRail && !appendItems) {
+      clear(catRail);
+      const frag = document.createDocumentFragment();
+      const totalCatalog = (Array.isArray(categories) ? categories : []).reduce(
+        (acc, c) => acc + (Number(c?.count) || 0),
+        0
+      );
+      frag.appendChild(
+        el(
+          "button",
+          {
+            type: "button",
+            className: activeCategory === "" ? "picker-cat-btn active" : "picker-cat-btn",
+            onClick: () => {
+              if (typeof onSelectCategory === "function") onSelectCategory("");
+            },
+          },
+          el("span", { text: "All Blocks" }),
+          totalCatalog > 0
+            ? el("span", { className: "picker-cat-count", text: fmtInt(totalCatalog) })
+            : null
+        )
+      );
+      for (const cat of Array.isArray(categories) ? categories : []) {
+        if (!cat?.name) continue;
+        const isActive = activeCategory === cat.name;
+        frag.appendChild(
+          el(
+            "button",
+            {
+              type: "button",
+              className: isActive ? "picker-cat-btn active" : "picker-cat-btn",
+              onClick: () => {
+                if (typeof onSelectCategory === "function") onSelectCategory(cat.name);
+              },
+            },
+            el("span", { text: cat.label || cat.name }),
+            Number(cat.count) > 0
+              ? el("span", { className: "picker-cat-count", text: fmtInt(cat.count) })
+              : null
+          )
+        );
+      }
+      catRail.appendChild(frag);
+    }
+
+    // 4. Visual Tile Grid with IntersectionObserver lazy 3D thumbnails
+    const grid = this.dom.blockPickerGrid;
+    if (grid) {
+      const slotByGuid = hotbarManager
+        ? hotbarManager.getSlotMapByGuid()
+        : new Map();
+
+      if (Array.isArray(appendItems)) {
+        if (appendItems.length > 0) {
+          const observer = this._ensurePickerObserver(grid);
+          const frag = document.createDocumentFragment();
+          for (const item of appendItems) {
+            if (!item?.guid) continue;
+            frag.appendChild(
+              this._buildBlockPickerTile(item, {
+                selectedItem,
+                slotByGuid,
+                controlsManager,
+                observer,
+                onHoverTile,
+                onSelectTile,
+                onConfirmTile,
+              })
+            );
+          }
+          grid.appendChild(frag);
+        }
+      } else {
+        this.disposeBlockPickerObserver();
+        clear(grid);
+
+        if (loading && items.length === 0) {
+          grid.appendChild(
+            el("div", { className: "block-picker-empty", text: "Loading catalog blocks…" })
+          );
+        } else if (items.length === 0) {
+          grid.appendChild(
+            el("div", {
+              className: "block-picker-empty",
+              text: "No blocks match the current search and filters.",
+            })
+          );
+        } else {
+          const observer = this._ensurePickerObserver(grid);
+          const frag = document.createDocumentFragment();
+          for (const item of items) {
+            if (!item?.guid) continue;
+            frag.appendChild(
+              this._buildBlockPickerTile(item, {
+                selectedItem,
+                slotByGuid,
+                controlsManager,
+                observer,
+                onHoverTile,
+                onSelectTile,
+                onConfirmTile,
+              })
+            );
+          }
+          grid.appendChild(frag);
+        }
+      }
+    }
+
+    if (this.dom.blockPickerMoreWrap) {
+      this.dom.blockPickerMoreWrap.classList.toggle("hidden", !hasMore);
+    }
+    if (this.dom.btnBlockPickerMore) {
+      this.dom.btnBlockPickerMore.disabled = Boolean(loading);
+      this.dom.btnBlockPickerMore.textContent = loading
+        ? "Loading…"
+        : "Load more blocks";
+    }
+
+    // 5. Preview Bar + Modal Hotbar Dock
+    if (!appendItems) {
+      this.renderBlockPickerFooter({
+        previewItem: hoveredItem || selectedItem,
+        selectedItem,
+        armedSlotIndex,
+        hotbarManager,
+        controlsManager,
+        onAssignHotbarSlot,
+        onClearHotbarSlot,
+        onSwapHotbarSlots,
+        onDropBlockOnSlot,
+      });
+    }
+  }
+
+  updateBlockPickerPreview(previewItem, selectedItem = null) {
+    const previewEl = this.dom.blockPickerPreview;
+    if (previewEl) {
+      clear(previewEl);
+      if (previewItem) {
+        const ex =
+          Array.isArray(previewItem.extents) && previewItem.extents.length >= 3
+            ? previewItem.extents
+            : [1, 1, 1];
+        const sizeText = `${Math.round(ex[0])}×${Math.round(ex[1])}×${Math.round(ex[2])}m`;
+        const stats = [
+          `AC ${fmtFloat(Number(previewItem.armour_class || 0), 0)}`,
+          `HP ${fmtFloat(Number(previewItem.health || 0), 0)}`,
+          `Wt ${fmtFloat(Number(previewItem.weight || 0), 1)}`,
+          `${fmtFloat(Number(previewItem.cost || 0), 0)} mat`,
+          sizeText,
+        ].join(" · ");
+        const { img, fallback } = this._buildThumbNode(previewItem);
+        previewEl.appendChild(
+          el("div", { className: "block-picker-preview-thumb" }, img, fallback)
+        );
+        previewEl.appendChild(
+          el(
+            "div",
+            { className: "block-picker-preview-info" },
+            el("div", {
+              className: "block-picker-preview-name",
+              text: previewItem.display_name || previewItem.guid,
+            }),
+            el("div", { className: "block-picker-preview-stats", text: stats }),
+            el("div", {
+              className: "block-picker-preview-cat",
+              text: `${previewItem.category_label || previewItem.category || ""} · ${previewItem.material_group || ""}`,
+            })
+          )
+        );
+      } else {
+        previewEl.appendChild(
+          el("div", {
+            className: "block-picker-preview-stats",
+            text: "Select a block to preview stats or pin to a hotbar slot.",
+          })
+        );
+      }
+    }
+
+    if (this.dom.btnBlockPickerUse) {
+      this.dom.btnBlockPickerUse.disabled = !selectedItem;
+    }
+  }
+
+  renderBlockPickerFooter({
+    previewItem = null,
+    selectedItem = null,
+    armedSlotIndex = null,
+    hotbarManager = null,
+    controlsManager = null,
+    onAssignHotbarSlot = null,
+    onClearHotbarSlot = null,
+    onSwapHotbarSlots = null,
+    onDropBlockOnSlot = null,
+  } = {}) {
+    this.updateBlockPickerPreview(previewItem, selectedItem);
+
+    if (this.dom.blockPickerHotbarHint) {
+      if (armedSlotIndex !== null && armedSlotIndex >= 0) {
+        const keyLabel = controlsManager
+          ? controlsManager.formatAction(`hotbar.slot_${armedSlotIndex + 1}`)
+          : String(armedSlotIndex + 1);
+        this.dom.blockPickerHotbarHint.textContent = `Assigning Hotbar Slot ${armedSlotIndex + 1} (${keyLabel}) — click any block above to pin it`;
+      } else {
+        this.dom.blockPickerHotbarHint.textContent =
+          "Click a slot to pin selected block · Drag cards onto slots · Hover card + press 1–0 · Right-click clears";
+      }
+    }
+
+    const hotbarWrap = this.dom.blockPickerHotbar;
+    if (hotbarWrap && hotbarManager) {
+      clear(hotbarWrap);
+      const frag = document.createDocumentFragment();
+      for (let i = 0; i < HOTBAR_SLOT_COUNT; i += 1) {
+        const slotItem = hotbarManager.getSlotItem(i);
+        const keyLabel = controlsManager
+          ? controlsManager.formatAction(`hotbar.slot_${i + 1}`)
+          : i === 9
+            ? "0"
+            : String(i + 1);
+        const displayKey = keyLabel === "Unbound" ? `#${i + 1}` : keyLabel;
+        const isActive =
+          Boolean(
+            slotItem?.guid &&
+              selectedItem?.guid &&
+              slotItem.guid === selectedItem.guid
+          ) && hotbarManager.activeSlot === i;
+        frag.appendChild(
+          this._buildHotbarSlotElement(i, slotItem, displayKey, {
+            isActive,
+            isArmed: armedSlotIndex === i,
+            inPickerModal: true,
+            onSlotClick: onAssignHotbarSlot,
+            onSlotClear: onClearHotbarSlot,
+            onSwapSlots: onSwapHotbarSlots,
+            onDropBlockOnSlot,
+          })
+        );
+      }
+      hotbarWrap.appendChild(frag);
+    }
   }
 
   updateEditWorkspaceChrome(

@@ -553,11 +553,14 @@ class PaletteItem(BaseModel):
 class PaletteCategoryRow(BaseModel):
     name: str
     label: str
+    count: int = 0
 
 
 class PaletteResponse(BaseModel):
     items: list[PaletteItem]
+    total_matched: int = 0
     categories: list[PaletteCategoryRow]
+    materials: list[str] = Field(default_factory=list)
     refit_materials: list[str]
 
 
@@ -1378,6 +1381,8 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
         category: str = "",
         material: str = "",
         limit: int = 120,
+        offset: int = 0,
+        guids: str = "",
     ) -> dict[str, Any]:
         try:
             cat = state.get_catalog()
@@ -1385,18 +1390,42 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             raise HTTPException(status_code=500, detail=f"Catalog error: {exc}") from exc
-        items = cat.list_palette_items(query=q, category=category, material=material, limit=limit)
+        parsed_guids: list[str] | None = None
+        if isinstance(guids, str) and guids.strip():
+            if len(guids) > 8192:
+                raise HTTPException(status_code=400, detail="guids parameter exceeds maximum length.")
+            tokens = [part.strip() for part in guids.split(",", 65) if part.strip()]
+            if not tokens:
+                raise HTTPException(status_code=400, detail="guids parameter contains no valid GUIDs.")
+            if len(tokens) > 64:
+                raise HTTPException(status_code=400, detail="At most 64 GUIDs may be requested at once.")
+            parsed_guids = tokens
+        items, total_matched = cat.query_palette_items(
+            query=q,
+            category=category,
+            material=material,
+            limit=limit,
+            offset=offset,
+            guids=parsed_guids,
+        )
         cat_map: dict[str, str] = {}
+        cat_counts: dict[str, int] = {}
+        mat_set: set[str] = set()
         for item in cat.items.values():
             if item.category not in cat_map:
                 cat_map[item.category] = item.category_label
+            cat_counts[item.category] = cat_counts.get(item.category, 0) + 1
+            if item.material_group:
+                mat_set.add(item.material_group)
         categories = [
-            {"name": name, "label": label}
+            {"name": name, "label": label, "count": cat_counts.get(name, 0)}
             for name, label in sorted(cat_map.items(), key=lambda kv: kv[1].lower())
         ]
         return {
             "items": items,
+            "total_matched": total_matched,
             "categories": categories,
+            "materials": sorted(mat_set),
             "refit_materials": cat.refit_materials(),
         }
 

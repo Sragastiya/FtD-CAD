@@ -1,5 +1,5 @@
 export const CONTROLS_STORAGE_KEY = "ftd_cad_controls_v1";
-export const CONTROLS_SCHEMA_VERSION = 1;
+export const CONTROLS_SCHEMA_VERSION = 2;
 
 export const SETTING_LIMITS = {
   flySpeed: { min: 4, max: 120, step: 1, default: 24, label: "Fly speed (m/s)" },
@@ -26,6 +26,7 @@ export const DEFAULT_SETTINGS = {
 export const CONTROL_CATEGORIES = [
   { id: "camera", label: "Camera & Fly" },
   { id: "edit_mouse", label: "Edit Mouse" },
+  { id: "hotbar", label: "Block Picker & Hotbar" },
   { id: "tools", label: "CAD Tools" },
   { id: "orientation", label: "Orientation, Mirror & History" },
   { id: "view", label: "View & Slicer" },
@@ -51,6 +52,19 @@ export const CONTROL_ACTIONS = [
   { id: "edit.primary", category: "edit_mouse", label: "Primary Tool (Click / Hold-Drag)", inputType: "mouse_click", scope: "edit" },
   { id: "edit.quick_delete", category: "edit_mouse", label: "Quick Delete Block", inputType: "mouse_click", scope: "edit" },
   { id: "edit.quick_eyedropper", category: "edit_mouse", label: "Quick Eyedropper", inputType: "mouse_click", scope: "edit" },
+
+  // Block Picker & Hotbar
+  { id: "edit.open_block_picker", category: "hotbar", label: "Open Block Picker Menu", inputType: "key", scope: "edit" },
+  { id: "hotbar.slot_1", category: "hotbar", label: "Hotbar Slot 1", inputType: "key", scope: "edit" },
+  { id: "hotbar.slot_2", category: "hotbar", label: "Hotbar Slot 2", inputType: "key", scope: "edit" },
+  { id: "hotbar.slot_3", category: "hotbar", label: "Hotbar Slot 3", inputType: "key", scope: "edit" },
+  { id: "hotbar.slot_4", category: "hotbar", label: "Hotbar Slot 4", inputType: "key", scope: "edit" },
+  { id: "hotbar.slot_5", category: "hotbar", label: "Hotbar Slot 5", inputType: "key", scope: "edit" },
+  { id: "hotbar.slot_6", category: "hotbar", label: "Hotbar Slot 6", inputType: "key", scope: "edit" },
+  { id: "hotbar.slot_7", category: "hotbar", label: "Hotbar Slot 7", inputType: "key", scope: "edit" },
+  { id: "hotbar.slot_8", category: "hotbar", label: "Hotbar Slot 8", inputType: "key", scope: "edit" },
+  { id: "hotbar.slot_9", category: "hotbar", label: "Hotbar Slot 9", inputType: "key", scope: "edit" },
+  { id: "hotbar.slot_10", category: "hotbar", label: "Hotbar Slot 10", inputType: "key", scope: "edit" },
 
   // CAD Tools
   { id: "tool.place", category: "tools", label: "Tool: Place Block", inputType: "key", scope: "edit" },
@@ -123,14 +137,26 @@ const SHARED_COMMON_BINDINGS = {
   "edit.quick_delete": mouseBind(2, "click"),
   "edit.quick_eyedropper": mouseBind(1, "click"),
 
-  "tool.place": keyBind("Digit1"),
-  "tool.delete": keyBind("Digit2"),
-  "tool.eyedropper": keyBind("Digit3"),
-  "tool.box_fill": keyBind("Digit4"),
-  "tool.box_hollow": keyBind("Digit5"),
-  "tool.box_delete": keyBind("Digit6"),
-  "tool.paint": keyBind("Digit7"),
-  "tool.select": keyBind("Digit8"),
+  "edit.open_block_picker": keyBind("KeyE"),
+  "hotbar.slot_1": keyBind("Digit1"),
+  "hotbar.slot_2": keyBind("Digit2"),
+  "hotbar.slot_3": keyBind("Digit3"),
+  "hotbar.slot_4": keyBind("Digit4"),
+  "hotbar.slot_5": keyBind("Digit5"),
+  "hotbar.slot_6": keyBind("Digit6"),
+  "hotbar.slot_7": keyBind("Digit7"),
+  "hotbar.slot_8": keyBind("Digit8"),
+  "hotbar.slot_9": keyBind("Digit9"),
+  "hotbar.slot_10": keyBind("Digit0"),
+
+  "tool.place": keyBind("Digit1", { shift: true }),
+  "tool.delete": keyBind("Digit2", { shift: true }),
+  "tool.eyedropper": keyBind("Digit3", { shift: true }),
+  "tool.box_fill": keyBind("Digit4", { shift: true }),
+  "tool.box_hollow": keyBind("Digit5", { shift: true }),
+  "tool.box_delete": keyBind("Digit6", { shift: true }),
+  "tool.paint": keyBind("Digit7", { shift: true }),
+  "tool.select": keyBind("Digit8", { shift: true }),
 
   "edit.rotate_yaw_cw": keyBind("KeyR"),
   "edit.rotate_yaw_ccw": keyBind("KeyR", { shift: true }),
@@ -161,19 +187,21 @@ export const PRESET_DEFINITIONS = {
     },
     secondaryBindings: {
       "camera.pan": mouseBind(2, "drag", { shift: true }),
+      "edit.open_block_picker": keyBind("KeyI"),
       "edit.redo": keyBind("KeyZ", { ctrl: true, shift: true }),
     },
   },
   cad: {
     id: "cad",
     label: "CAD / Studio",
-    description: "RMB or Alt+LMB orbit, MMB pan, WASD + E/Q fly, LMB place/drag.",
+    description: "RMB or Alt+LMB orbit, MMB pan, WASD + E/Q fly, LMB place/drag, I block picker.",
     bindings: {
       ...SHARED_COMMON_BINDINGS,
       "camera.orbit": mouseBind(2, "drag"),
       "camera.pan": mouseBind(1, "drag"),
       "camera.fly_up": keyBind("KeyE"),
       "camera.fly_down": keyBind("KeyQ"),
+      "edit.open_block_picker": keyBind("KeyI"),
     },
     secondaryBindings: {
       "camera.orbit": mouseBind(0, "drag", { alt: true }),
@@ -184,13 +212,14 @@ export const PRESET_DEFINITIONS = {
   blender: {
     id: "blender",
     label: "Blender-Style",
-    description: "MMB orbit, Shift+MMB pan, WASD + E/Q fly, LMB place/drag, RMB click quick-delete.",
+    description: "MMB orbit, Shift+MMB pan, WASD + E/Q fly, LMB place/drag, RMB click quick-delete, I block picker.",
     bindings: {
       ...SHARED_COMMON_BINDINGS,
       "camera.orbit": mouseBind(1, "drag"),
       "camera.pan": mouseBind(1, "drag", { shift: true }),
       "camera.fly_up": keyBind("KeyE"),
       "camera.fly_down": keyBind("KeyQ"),
+      "edit.open_block_picker": keyBind("KeyI"),
     },
     secondaryBindings: {
       "edit.redo": keyBind("KeyZ", { ctrl: true, shift: true }),
@@ -207,6 +236,7 @@ export const PRESET_DEFINITIONS = {
     },
     secondaryBindings: {
       "camera.pan": mouseBind(1, "drag"),
+      "edit.open_block_picker": keyBind("KeyI"),
       "edit.redo": keyBind("KeyZ", { ctrl: true, shift: true }),
     },
   },
@@ -521,7 +551,11 @@ export class ControlSchemeManager {
       const rawText = this._storage.getItem(CONTROLS_STORAGE_KEY);
       if (!rawText) return false;
       const parsed = JSON.parse(rawText);
+      const migrated = parsed?.version === 1;
       this._hydrateFromObject(parsed, false);
+      if (migrated) {
+        this.save();
+      }
       return true;
     } catch {
       return false;
@@ -561,8 +595,12 @@ export class ControlSchemeManager {
       if (strict) throw new Error("Controls JSON must be an object.");
       return;
     }
+    const isV1 = raw.version === 1;
+    const isSupportedVersion =
+      raw.version === CONTROLS_SCHEMA_VERSION || isV1;
+
     if (strict) {
-      if (raw.version !== CONTROLS_SCHEMA_VERSION) {
+      if (!isSupportedVersion) {
         throw new Error(
           `Unsupported or missing controls schema version: ${String(raw.version)}`
         );
@@ -590,10 +628,7 @@ export class ControlSchemeManager {
       ) {
         throw new Error("Controls JSON 'secondaryBindings' must be an object.");
       }
-    } else if (
-      raw.version !== undefined &&
-      raw.version !== CONTROLS_SCHEMA_VERSION
-    ) {
+    } else if (raw.version !== undefined && !isSupportedVersion) {
       return;
     }
 
@@ -604,6 +639,19 @@ export class ControlSchemeManager {
     this._applyPresetData(presetId);
     this.settings = sanitizeSettings(raw.settings);
 
+    const v1DefaultToolCodes = isV1
+      ? {
+          "tool.place": "Digit1",
+          "tool.delete": "Digit2",
+          "tool.eyedropper": "Digit3",
+          "tool.box_fill": "Digit4",
+          "tool.box_hollow": "Digit5",
+          "tool.box_delete": "Digit6",
+          "tool.paint": "Digit7",
+          "tool.select": "Digit8",
+        }
+      : null;
+
     if (raw.bindings && typeof raw.bindings === "object" && !Array.isArray(raw.bindings)) {
       for (const action of CONTROL_ACTIONS) {
         if (Object.prototype.hasOwnProperty.call(raw.bindings, action.id)) {
@@ -613,6 +661,20 @@ export class ControlSchemeManager {
           } else {
             const clean = sanitizeBinding(val, action.inputType);
             if (clean) {
+              // Migrate unmodified v1 Digit1..Digit8 tool defaults cleanly to v2 Shift+Digit1..8
+              // so returning users get zero conflicts with the new Digit1..0 hotbar bindings.
+              if (
+                v1DefaultToolCodes &&
+                action.id in v1DefaultToolCodes &&
+                clean.kind === "key" &&
+                clean.code === v1DefaultToolCodes[action.id] &&
+                !clean.ctrl &&
+                !clean.shift &&
+                !clean.alt &&
+                !clean.meta
+              ) {
+                continue;
+              }
               this.bindings[action.id] = clean;
             }
           }
@@ -625,7 +687,23 @@ export class ControlSchemeManager {
       typeof raw.secondaryBindings === "object" &&
       !Array.isArray(raw.secondaryBindings)
     ) {
-      this.secondaryBindings = {};
+      const nextSecondary = {};
+      // For v1 configs, preserve preset secondary bindings ONLY for newly introduced
+      // v2 actions that were absent from raw.bindings (never resurrect cleared v1 secondaries).
+      if (isV1) {
+        const rawBindingsObj =
+          raw.bindings && typeof raw.bindings === "object" && !Array.isArray(raw.bindings)
+            ? raw.bindings
+            : {};
+        for (const action of CONTROL_ACTIONS) {
+          if (
+            !Object.prototype.hasOwnProperty.call(rawBindingsObj, action.id) &&
+            this.secondaryBindings[action.id]
+          ) {
+            nextSecondary[action.id] = cloneBinding(this.secondaryBindings[action.id]);
+          }
+        }
+      }
       for (const action of CONTROL_ACTIONS) {
         if (Object.prototype.hasOwnProperty.call(raw.secondaryBindings, action.id)) {
           const clean = sanitizeBinding(
@@ -633,10 +711,13 @@ export class ControlSchemeManager {
             action.inputType
           );
           if (clean) {
-            this.secondaryBindings[action.id] = clean;
+            nextSecondary[action.id] = clean;
+          } else {
+            delete nextSecondary[action.id];
           }
         }
       }
+      this.secondaryBindings = nextSecondary;
     }
   }
 
@@ -894,6 +975,30 @@ export class ControlSchemeManager {
       }
     }
     return false;
+  }
+
+  matchHotbarSlot(event) {
+    const code = event?.code;
+    if (!code) return -1;
+    let bestIdx = -1;
+    let bestSpec = -1;
+    for (let i = 0; i < 10; i += 1) {
+      const all = this.getAllBindings(`hotbar.slot_${i + 1}`);
+      for (const b of all) {
+        if (b.kind !== "key" || b.code !== code) continue;
+        if (!this._matchesModifiers(b, event)) continue;
+        const spec =
+          (b.ctrl ? 1 : 0) +
+          (b.shift ? 1 : 0) +
+          (b.alt ? 1 : 0) +
+          (b.meta ? 1 : 0);
+        if (spec > bestSpec) {
+          bestSpec = spec;
+          bestIdx = i;
+        }
+      }
+    }
+    return bestIdx;
   }
 
   matchKeyAction(event, { appMode = "inspect" } = {}) {

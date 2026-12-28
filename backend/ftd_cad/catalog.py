@@ -767,18 +767,57 @@ class Catalog:
             return None
         return self.items.get(target_guid)
 
-    def list_palette_items(
+    @staticmethod
+    def _format_palette_item(item: CatalogItem) -> dict[str, Any]:
+        ext = item.extents
+        return {
+            "guid": item.guid,
+            "display_name": item.display_name,
+            "category": item.category,
+            "category_label": item.category_label,
+            "material_group": item.material_group,
+            "cost": round(item.cost, 4),
+            "weight": round(item.weight, 4),
+            "health": round(item.health, 4),
+            "armour_class": round(item.armour_class, 4),
+            "size_neg": list(item.size_neg),
+            "size_pos": list(item.size_pos),
+            "extents": [ext[0], ext[1], ext[2]],
+            "mesh_guid": item.mesh_guid,
+            "lod_color": list(item.lod_color),
+            "mirror_lateral_guid": item.mirror_lateral_guid,
+            "mirror_vertical_guid": item.mirror_vertical_guid,
+            "roles": list(item.roles),
+        }
+
+    def query_palette_items(
         self,
         *,
         query: str = "",
         category: str = "",
         material: str = "",
         limit: int = 120,
-    ) -> list[dict[str, Any]]:
+        offset: int = 0,
+        guids: list[str] | None = None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        if guids is not None:
+            seen: set[str] = set()
+            found: list[dict[str, Any]] = []
+            for raw_guid in guids[:64]:
+                g = str(raw_guid).strip()
+                if not g or g in seen:
+                    continue
+                seen.add(g)
+                item = self.items.get(g)
+                if item is not None:
+                    found.append(self._format_palette_item(item))
+            return found, len(found)
+
         q = query.strip().lower()
         cat_filter = category.strip()
         mat_filter = material.strip().lower()
         capped = max(1, min(500, int(limit)))
+        start = max(0, int(offset))
 
         matched: list[CatalogItem] = []
         for item in self.items.values():
@@ -787,7 +826,10 @@ class Catalog:
             if mat_filter and item.material_group.lower() != mat_filter:
                 continue
             if q:
-                hay = f"{item.display_name} {item.raw_name} {item.category_label} {item.material_group} {item.class_name}".lower()
+                hay = (
+                    f"{item.display_name} {item.raw_name} {item.category_label} "
+                    f"{item.material_group} {item.class_name} {item.guid}"
+                ).lower()
                 if q not in hay:
                     continue
             matched.append(item)
@@ -802,31 +844,27 @@ class Catalog:
                 it.display_name.lower(),
             )
         )
-        out: list[dict[str, Any]] = []
-        for item in matched[:capped]:
-            ext = item.extents
-            out.append(
-                {
-                    "guid": item.guid,
-                    "display_name": item.display_name,
-                    "category": item.category,
-                    "category_label": item.category_label,
-                    "material_group": item.material_group,
-                    "cost": round(item.cost, 4),
-                    "weight": round(item.weight, 4),
-                    "health": round(item.health, 4),
-                    "armour_class": round(item.armour_class, 4),
-                    "size_neg": list(item.size_neg),
-                    "size_pos": list(item.size_pos),
-                    "extents": [ext[0], ext[1], ext[2]],
-                    "mesh_guid": item.mesh_guid,
-                    "lod_color": list(item.lod_color),
-                    "mirror_lateral_guid": item.mirror_lateral_guid,
-                    "mirror_vertical_guid": item.mirror_vertical_guid,
-                    "roles": list(item.roles),
-                }
-            )
-        return out
+        total_matched = len(matched)
+        sliced = matched[start : start + capped]
+        return [self._format_palette_item(item) for item in sliced], total_matched
+
+    def list_palette_items(
+        self,
+        *,
+        query: str = "",
+        category: str = "",
+        material: str = "",
+        limit: int = 120,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        items, _ = self.query_palette_items(
+            query=query,
+            category=category,
+            material=material,
+            limit=limit,
+            offset=offset,
+        )
+        return items
 
     def get(self, guid: str | None) -> CatalogItem | None:
         if not guid:

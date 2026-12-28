@@ -324,13 +324,32 @@ def test_rotation_mirror_and_90deg_step_identities():
 def test_editor_palette_open_place_collision_undo_redo_and_export_guards(editor_env):
     client, bp_dir = editor_env
 
-    # Palette endpoint
+    # Palette endpoint (search, pagination, total_matched, materials, counts, and exact GUID hydration)
     pal = client.get("/api/catalog/palette", params={"q": "alloy"})
     assert pal.status_code == 200, pal.text
     pal_data = pal.json()
     assert any(it["guid"] == ALLOY for it in pal_data["items"])
+    assert pal_data["total_matched"] >= len(pal_data["items"])
     assert "Alloy" in pal_data["refit_materials"]
     assert "Wood" in pal_data["refit_materials"]
+    assert "Alloy" in pal_data["materials"]
+    assert all(cat["count"] >= 1 for cat in pal_data["categories"])
+
+    pal_page = client.get("/api/catalog/palette", params={"limit": 2, "offset": 1})
+    assert pal_page.status_code == 200
+    assert len(pal_page.json()["items"]) <= 2
+    assert pal_page.json()["total_matched"] >= len(pal_page.json()["items"])
+
+    pal_guids = client.get("/api/catalog/palette", params={"guids": f"{ALLOY_BEAM_4M},{WOOD},nonexistent-guid"})
+    assert pal_guids.status_code == 200
+    guid_items = pal_guids.json()["items"]
+    assert [it["guid"] for it in guid_items] == [ALLOY_BEAM_4M, WOOD]
+    assert pal_guids.json()["total_matched"] == 2
+
+    # >64 GUIDs or comma-only GUIDs rejected cleanly with 400
+    too_many = ",".join(f"g-{i}" for i in range(65))
+    assert client.get("/api/catalog/palette", params={"guids": too_many}).status_code == 400
+    assert client.get("/api/catalog/palette", params={"guids": ",,,"}).status_code == 400
 
     # Open validation
     assert client.post("/api/editor/open", json={}).status_code == 400

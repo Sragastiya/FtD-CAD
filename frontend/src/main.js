@@ -29,6 +29,8 @@ import {
   isEditableTarget,
   isModifierCode,
 } from "./controls.js";
+import { clearThumbnailCache } from "./block_thumbnails.js";
+import { HOTBAR_SLOT_COUNT, HotbarManager } from "./hotbar.js";
 import { Slicer } from "./slicer.js";
 import { UIController } from "./ui.js";
 import { Viewport, rotateBlr90 } from "./viewport.js";
@@ -120,9 +122,30 @@ const dom = {
   btnRotPitch: $("btn-rot-pitch"),
   btnRotRoll: $("btn-rot-roll"),
   editColorSelect: $("edit-color-select"),
+  btnOpenBlockPicker: $("btn-open-block-picker"),
+  editActiveBlockCard: $("edit-active-block-card"),
+  editQuickPalette: $("edit-quick-palette"),
   editBlockSearch: $("edit-block-search"),
   editBlockCategory: $("edit-block-category"),
   editBlockList: $("edit-block-list"),
+  cadHotbar: $("cad-hotbar"),
+  cadHotbarSlots: $("cad-hotbar-slots"),
+  btnHotbarOpenPicker: $("btn-hotbar-open-picker"),
+  hotbarPickerKey: $("hotbar-picker-key"),
+  blockPickerModal: $("block-picker-modal"),
+  blockPickerBackdrop: $("block-picker-backdrop"),
+  btnBlockPickerClose: $("btn-block-picker-close"),
+  blockPickerSearch: $("block-picker-search"),
+  blockPickerCount: $("block-picker-count"),
+  blockPickerMaterials: $("block-picker-materials"),
+  blockPickerCategories: $("block-picker-categories"),
+  blockPickerGrid: $("block-picker-grid"),
+  blockPickerMoreWrap: $("block-picker-more-wrap"),
+  btnBlockPickerMore: $("btn-block-picker-more"),
+  blockPickerPreview: $("block-picker-preview"),
+  blockPickerHotbarHint: $("block-picker-hotbar-hint"),
+  blockPickerHotbar: $("block-picker-hotbar"),
+  btnBlockPickerUse: $("btn-block-picker-use"),
   editMirrorEnabled: $("edit-mirror-enabled"),
   editMirrorAxis: $("edit-mirror-axis"),
   editMirrorPlane: $("edit-mirror-plane"),
@@ -252,6 +275,7 @@ const state = {
   editPaletteLoadedEpoch: -1,
   editPaletteItems: [],
   editPaletteCategories: [],
+  editPaletteMaterials: [],
   editRefitMaterials: [],
   editSelectedBlock: null,
   editPaletteSearchTimer: null,
@@ -260,9 +284,23 @@ const state = {
   editOpInFlight: false,
   controlsModalOpen: false,
   capturingActionId: null,
+  blockPickerOpen: false,
+  blockPickerQuery: "",
+  blockPickerCategory: "",
+  blockPickerMaterial: "",
+  blockPickerItems: [],
+  blockPickerTotalMatched: 0,
+  blockPickerOffset: 0,
+  blockPickerLoading: false,
+  blockPickerSeq: 0,
+  blockPickerSearchTimer: null,
+  blockPickerSelectedItem: null,
+  blockPickerHoveredItem: null,
+  blockPickerArmedSlot: null,
 };
 
 const controlsManager = new ControlSchemeManager();
+const hotbarManager = new HotbarManager();
 const ui = new UIController(dom);
 
 const viewport = new Viewport(dom.viewportWrap, {
@@ -437,9 +475,13 @@ function syncModeChrome() {
     }
   }
 
+  if (!isEdit && state.blockPickerOpen) {
+    closeBlockPickerModal();
+  }
   syncColorModeControl();
   syncEmptyOverlayCopy();
   refreshControlsUi();
+  refreshHotbarAndActiveBlock();
 }
 
 function refreshControlsUi() {
@@ -463,6 +505,11 @@ function refreshControlsUi() {
       openKey && openKey !== "Unbound"
         ? `Configure keyboard & mouse controls (${openKey})`
         : "Configure keyboard & mouse controls";
+  }
+  refreshHotbarAndActiveBlock();
+  if (state.blockPickerOpen) {
+    ui.updateBlockPickerHotbarBadges(hotbarManager, controlsManager);
+    renderOpenBlockPickerFooter();
   }
 }
 
@@ -567,6 +614,9 @@ function renderOpenControlsModal() {
 }
 
 function openControlsModal() {
+  if (state.blockPickerOpen) {
+    closeBlockPickerModal();
+  }
   state.controlsModalOpen = true;
   state.capturingActionId = null;
   viewport.clearFlyKeys();
@@ -890,14 +940,390 @@ function syncEditChrome(forceFilename = false) {
   });
 }
 
-function selectEditBlock(item) {
-  if (!item?.guid) return;
-  state.editSelectedBlock = item;
-  ui.renderEditBlockPalette(state.editPaletteItems, {
-    selectedGuid: item.guid,
-    onSelectItem: selectEditBlock,
+function refreshHotbarAndActiveBlock() {
+  ui.renderActiveBlockCard(state.editSelectedBlock, controlsManager);
+  ui.renderCadHotbar(hotbarManager, controlsManager, {
+    visible: state.appMode === "edit",
+    selectedBlockGuid: state.editSelectedBlock?.guid || null,
+    onSelectSlot: (slotIndex) => activateHotbarSlot(slotIndex, { fromClick: true }),
+    onClearSlot: handleHotbarSlotClear,
+    onSwapSlots: handleHotbarSwapSlots,
+    onDropBlockOnSlot: handleHotbarDropBlock,
   });
+}
+
+function syncQuickSidebarPalette({ rebuild = false } = {}) {
+  if (!dom.editQuickPalette?.open) return;
+  if (rebuild) {
+    ui.renderEditBlockPalette(state.editPaletteItems, {
+      selectedGuid: state.editSelectedBlock?.guid || null,
+      onSelectItem: selectEditBlock,
+    });
+  } else {
+    ui.updateEditBlockPaletteSelection(state.editSelectedBlock?.guid || null);
+  }
+}
+
+function selectEditBlock(item, { syncHotbar = true } = {}) {
+  if (!item?.guid) return;
+  hotbarManager.registerItems([item]);
+  state.editSelectedBlock = item;
+  if (syncHotbar) {
+    const existingSlot = hotbarManager.findSlotByGuid(item.guid);
+    if (existingSlot >= 0) {
+      hotbarManager.setActiveSlot(existingSlot);
+    }
+  }
+  syncQuickSidebarPalette({ rebuild: false });
+  refreshHotbarAndActiveBlock();
   syncViewportEditConfig();
+}
+
+function activateHotbarSlot(slotIndex, { fromClick = false } = {}) {
+  if (slotIndex < 0 || slotIndex >= HOTBAR_SLOT_COUNT) return;
+  const item = hotbarManager.getSlotItem(slotIndex);
+  const keyLabel = controlsManager.formatAction(`hotbar.slot_${slotIndex + 1}`);
+  const keyBadge = keyLabel !== "Unbound" ? `[${keyLabel}]` : `#${slotIndex + 1}`;
+
+  if (!item) {
+    hotbarManager.setActiveSlot(slotIndex);
+    refreshHotbarAndActiveBlock();
+    if (fromClick) {
+      openBlockPickerModal({ armedSlot: slotIndex });
+    } else {
+      const pickerKey = controlsManager.formatAction("edit.open_block_picker");
+      ui.setStatus(
+        `Hotbar slot ${slotIndex + 1} ${keyBadge} is empty. Press ${pickerKey} or click the slot to pin a block.`,
+        "info"
+      );
+    }
+    return;
+  }
+
+  hotbarManager.setActiveSlot(slotIndex);
+  selectEditBlock(item, { syncHotbar: false });
+
+  // Keep placement/box-fill tools active; switch out of delete/select/eyedropper/paint into place
+  const blockUsingTools = new Set(["place", "box_fill", "box_hollow", "box_select"]);
+  if (!blockUsingTools.has(state.editTool)) {
+    setActiveEditTool("place");
+  }
+
+  const ex = Array.isArray(item.extents) && item.extents.length >= 3 ? item.extents : [1, 1, 1];
+  const acText = Number(item.armour_class) > 0 ? `, AC ${Math.round(Number(item.armour_class))}` : "";
+  ui.setStatus(
+    `Hotbar ${keyBadge}: ${item.display_name || item.guid} (${Math.round(ex[0])}×${Math.round(ex[1])}×${Math.round(ex[2])}m${acText})`,
+    "info"
+  );
+}
+
+function handleHotbarSlotClear(slotIndex) {
+  if (!hotbarManager.clearSlot(slotIndex)) return;
+  refreshHotbarAndActiveBlock();
+  if (state.blockPickerOpen) {
+    ui.updateBlockPickerHotbarBadges(hotbarManager, controlsManager);
+    renderOpenBlockPickerFooter();
+  }
+  ui.setStatus(`Cleared hotbar slot ${slotIndex + 1}.`, "info");
+}
+
+function handleHotbarSwapSlots(fromIndex, toIndex) {
+  if (!hotbarManager.swapSlots(fromIndex, toIndex)) return;
+  refreshHotbarAndActiveBlock();
+  if (state.blockPickerOpen) {
+    ui.updateBlockPickerHotbarBadges(hotbarManager, controlsManager);
+    renderOpenBlockPickerFooter();
+  }
+}
+
+function resolveBlockItemByGuid(guid) {
+  if (!guid) return null;
+  return (
+    hotbarManager.getItemByGuid(guid) ||
+    state.blockPickerItems.find((it) => it?.guid === guid) ||
+    state.editPaletteItems.find((it) => it?.guid === guid) ||
+    (state.editSelectedBlock?.guid === guid ? state.editSelectedBlock : null) ||
+    null
+  );
+}
+
+function pinBlockToHotbarSlot(slotIndex, item, { selectAfterPin = true } = {}) {
+  if (!item?.guid || slotIndex < 0 || slotIndex >= HOTBAR_SLOT_COUNT) return;
+  hotbarManager.setSlot(slotIndex, item);
+  hotbarManager.setActiveSlot(slotIndex);
+  if (selectAfterPin) {
+    state.blockPickerSelectedItem = item;
+    selectEditBlock(item, { syncHotbar: false });
+  } else {
+    refreshHotbarAndActiveBlock();
+  }
+  const keyLabel = controlsManager.formatAction(`hotbar.slot_${slotIndex + 1}`);
+  ui.setStatus(
+    `Pinned "${item.display_name || item.guid}" to hotbar slot ${slotIndex + 1}${keyLabel !== "Unbound" ? ` (${keyLabel})` : ""}.`,
+    "ok"
+  );
+  if (state.blockPickerOpen) {
+    ui.updateBlockPickerSelection(item.guid);
+    ui.updateBlockPickerHotbarBadges(hotbarManager, controlsManager);
+    renderOpenBlockPickerFooter();
+  }
+}
+
+function handleHotbarDropBlock(slotIndex, guid) {
+  const item = resolveBlockItemByGuid(guid);
+  if (!item) return;
+  state.blockPickerArmedSlot = null;
+  pinBlockToHotbarSlot(slotIndex, item, { selectAfterPin: true });
+}
+
+async function hydrateHotbarSlots(seedCandidates = [], { allowSeeding = true } = {}) {
+  const epoch = state.catalogEpoch;
+  hotbarManager.registerItems(seedCandidates);
+
+  if (allowSeeding && !hotbarManager.hasSavedState) {
+    // Query core structural materials directly so Metal & Wood are always available
+    // for starter seeding even when the initial sorted page only spans Alloy/Glass/HA.
+    let starterPool = [...seedCandidates];
+    try {
+      const results = await Promise.allSettled([
+        getCatalogPalette({ category: "Core_Structural", material: "Metal", limit: 60 }),
+        getCatalogPalette({ category: "Core_Structural", material: "Alloy", limit: 40 }),
+        getCatalogPalette({ category: "Core_Structural", material: "Heavy Armour", limit: 40 }),
+        getCatalogPalette({ category: "Core_Structural", material: "Wood", limit: 40 }),
+      ]);
+      if (epoch !== state.catalogEpoch) return;
+      const seen = new Set(starterPool.map((it) => it?.guid).filter(Boolean));
+      for (const r of results) {
+        if (r.status !== "fulfilled" || !Array.isArray(r.value?.items)) continue;
+        for (const it of r.value.items) {
+          if (it?.guid && !seen.has(it.guid)) {
+            seen.add(it.guid);
+            starterPool.push(it);
+          }
+        }
+      }
+    } catch {
+      // Fallback to seedCandidates if targeted material queries fail
+    }
+    if (epoch !== state.catalogEpoch) return;
+    hotbarManager.seedDefaultSlots(starterPool);
+  }
+
+  const missing = hotbarManager.getMissingGuids();
+  if (missing.length > 0) {
+    try {
+      const res = await getCatalogPalette({ guids: missing });
+      if (epoch !== state.catalogEpoch) return;
+      if (Array.isArray(res?.items)) {
+        hotbarManager.registerItems(res.items);
+      }
+    } catch {
+      // Non-fatal; unresolved GUIDs simply render as empty until catalog is ready
+    }
+  }
+
+  if (!state.editSelectedBlock) {
+    const activeItem =
+      hotbarManager.getSlotItem(hotbarManager.activeSlot) ||
+      (() => {
+        for (let i = 0; i < HOTBAR_SLOT_COUNT; i += 1) {
+          const it = hotbarManager.getSlotItem(i);
+          if (it) return it;
+        }
+        return null;
+      })();
+    if (activeItem) {
+      state.editSelectedBlock = activeItem;
+    }
+  }
+
+  refreshHotbarAndActiveBlock();
+  syncViewportEditConfig();
+}
+
+function renderOpenBlockPickerFooter() {
+  if (!state.blockPickerOpen) return;
+  const selected = state.blockPickerSelectedItem || state.editSelectedBlock;
+  ui.renderBlockPickerFooter({
+    previewItem: state.blockPickerHoveredItem || selected,
+    selectedItem: selected,
+    armedSlotIndex: state.blockPickerArmedSlot,
+    hotbarManager,
+    controlsManager,
+    onAssignHotbarSlot: handlePickerHotbarSlotClick,
+    onClearHotbarSlot: handleHotbarSlotClear,
+    onSwapHotbarSlots: handleHotbarSwapSlots,
+    onDropBlockOnSlot: handleHotbarDropBlock,
+  });
+}
+
+function renderOpenBlockPickerModal({ appendItems = null } = {}) {
+  if (!state.blockPickerOpen) return;
+  const selected = state.blockPickerSelectedItem || state.editSelectedBlock;
+  ui.renderBlockPickerModal({
+    items: state.blockPickerItems,
+    appendItems,
+    totalMatched: state.blockPickerTotalMatched,
+    categories: state.editPaletteCategories,
+    materials: state.editPaletteMaterials,
+    activeCategory: state.blockPickerCategory,
+    activeMaterial: state.blockPickerMaterial,
+    selectedItem: selected,
+    hoveredItem: state.blockPickerHoveredItem,
+    armedSlotIndex: state.blockPickerArmedSlot,
+    hotbarManager,
+    controlsManager,
+    hasMore: state.blockPickerItems.length < state.blockPickerTotalMatched,
+    loading: state.blockPickerLoading,
+    onSelectCategory: (cat) => {
+      state.blockPickerCategory = cat;
+      loadBlockPickerItems({ reset: true });
+    },
+    onSelectMaterial: (mat) => {
+      state.blockPickerMaterial = mat;
+      loadBlockPickerItems({ reset: true });
+    },
+    onSelectTile: (item) => {
+      state.blockPickerSelectedItem = item;
+      state.blockPickerHoveredItem = null;
+      if (state.blockPickerArmedSlot !== null && state.blockPickerArmedSlot >= 0) {
+        const targetSlot = state.blockPickerArmedSlot;
+        state.blockPickerArmedSlot = null;
+        pinBlockToHotbarSlot(targetSlot, item, { selectAfterPin: true });
+        return;
+      }
+      selectEditBlock(item);
+      ui.updateBlockPickerSelection(item.guid);
+      renderOpenBlockPickerFooter();
+    },
+    onConfirmTile: (item) => {
+      state.blockPickerHoveredItem = null;
+      if (state.blockPickerArmedSlot !== null && state.blockPickerArmedSlot >= 0) {
+        const targetSlot = state.blockPickerArmedSlot;
+        state.blockPickerArmedSlot = null;
+        pinBlockToHotbarSlot(targetSlot, item, { selectAfterPin: true });
+      } else {
+        selectEditBlock(item);
+      }
+      closeBlockPickerModal();
+    },
+    onHoverTile: (item) => {
+      state.blockPickerHoveredItem = item;
+      ui.updateBlockPickerPreview(
+        item,
+        state.blockPickerSelectedItem || state.editSelectedBlock
+      );
+    },
+    onAssignHotbarSlot: handlePickerHotbarSlotClick,
+    onClearHotbarSlot: handleHotbarSlotClear,
+    onSwapHotbarSlots: handleHotbarSwapSlots,
+    onDropBlockOnSlot: handleHotbarDropBlock,
+  });
+}
+
+function handlePickerHotbarSlotClick(slotIndex) {
+  if (state.blockPickerArmedSlot === slotIndex) {
+    state.blockPickerArmedSlot = null;
+    renderOpenBlockPickerFooter();
+    return;
+  }
+  const candidate = state.blockPickerSelectedItem || state.editSelectedBlock;
+  if (candidate) {
+    state.blockPickerArmedSlot = null;
+    pinBlockToHotbarSlot(slotIndex, candidate, { selectAfterPin: true });
+  } else {
+    state.blockPickerArmedSlot = slotIndex;
+    renderOpenBlockPickerFooter();
+  }
+}
+
+async function loadBlockPickerItems({ reset = true } = {}) {
+  state.blockPickerSeq += 1;
+  const seq = state.blockPickerSeq;
+  const epoch = state.catalogEpoch;
+  const pageSize = 180;
+  const offset = reset ? 0 : state.blockPickerOffset;
+
+  state.blockPickerLoading = true;
+  if (reset) {
+    state.blockPickerItems = [];
+    state.blockPickerOffset = 0;
+    state.blockPickerHoveredItem = null;
+    renderOpenBlockPickerModal();
+  } else if (dom.btnBlockPickerMore) {
+    dom.btnBlockPickerMore.disabled = true;
+    dom.btnBlockPickerMore.textContent = "Loading…";
+  }
+
+  try {
+    const data = await getCatalogPalette({
+      q: state.blockPickerQuery,
+      category: state.blockPickerCategory,
+      material: state.blockPickerMaterial,
+      limit: pageSize,
+      offset,
+    });
+    if (seq !== state.blockPickerSeq || epoch !== state.catalogEpoch) return;
+
+    const batch = Array.isArray(data?.items) ? data.items : [];
+    hotbarManager.registerItems(batch);
+    if (Array.isArray(data?.categories) && data.categories.length > 0) {
+      state.editPaletteCategories = data.categories;
+    }
+    if (Array.isArray(data?.materials) && data.materials.length > 0) {
+      state.editPaletteMaterials = data.materials;
+    }
+
+    state.blockPickerItems = reset ? batch : [...state.blockPickerItems, ...batch];
+    state.blockPickerOffset = state.blockPickerItems.length;
+    state.blockPickerTotalMatched = Number.isFinite(Number(data?.total_matched))
+      ? Number(data.total_matched)
+      : state.blockPickerItems.length;
+    state.blockPickerLoading = false;
+    renderOpenBlockPickerModal({ appendItems: reset ? null : batch });
+  } catch (err) {
+    if (seq !== state.blockPickerSeq || epoch !== state.catalogEpoch) return;
+    state.blockPickerLoading = false;
+    renderOpenBlockPickerModal({ appendItems: reset ? null : [] });
+    ui.setStatus(`Block picker load failed: ${err?.message || err}`, "error");
+  }
+}
+
+function openBlockPickerModal({ armedSlot = null } = {}) {
+  if (state.controlsModalOpen) {
+    closeControlsModal();
+  }
+  state.blockPickerOpen = true;
+  state.blockPickerArmedSlot =
+    Number.isInteger(armedSlot) && armedSlot >= 0 && armedSlot < HOTBAR_SLOT_COUNT
+      ? armedSlot
+      : null;
+  state.blockPickerSelectedItem = state.editSelectedBlock;
+  state.blockPickerHoveredItem = null;
+  viewport.clearFlyKeys();
+  viewport.cancelEditStroke();
+  dom.blockPickerModal?.classList.remove("hidden");
+  if (dom.blockPickerSearch) {
+    dom.blockPickerSearch.value = state.blockPickerQuery;
+  }
+  loadBlockPickerItems({ reset: true });
+  setTimeout(() => {
+    if (state.blockPickerOpen) {
+      dom.blockPickerSearch?.focus();
+    }
+  }, 0);
+}
+
+function closeBlockPickerModal() {
+  if (state.blockPickerSearchTimer !== null) {
+    clearTimeout(state.blockPickerSearchTimer);
+    state.blockPickerSearchTimer = null;
+  }
+  state.blockPickerOpen = false;
+  state.blockPickerArmedSlot = null;
+  state.blockPickerHoveredItem = null;
+  dom.blockPickerModal?.classList.add("hidden");
+  ui.disposeBlockPickerObserver();
 }
 
 function rotateEditSelection(axis, steps) {
@@ -913,29 +1339,36 @@ async function loadEditPalette({ q = null, category = null } = {}) {
 
   const query = q !== null ? q : dom.editBlockSearch?.value || "";
   const cat = category !== null ? category : dom.editBlockCategory?.value || "";
+  const isUnfiltered = !query.trim() && !cat.trim();
 
   try {
+    const isFirstLoad = state.editPaletteLoadedEpoch !== epoch;
     const data = await getCatalogPalette({
       q: query,
       category: cat,
-      limit: 120,
+      limit: isFirstLoad ? 240 : 120,
     });
     if (seq !== state.editPaletteSeq || epoch !== state.catalogEpoch) return;
 
     const items = Array.isArray(data?.items) ? data.items : [];
     state.editPaletteItems = items;
+    hotbarManager.registerItems(items);
 
-    const isFirstLoad = state.editPaletteLoadedEpoch !== epoch;
     if (isFirstLoad) {
       state.editPaletteLoadedEpoch = epoch;
       state.editPaletteCategories = Array.isArray(data?.categories)
         ? data.categories
+        : [];
+      state.editPaletteMaterials = Array.isArray(data?.materials)
+        ? data.materials
         : [];
       state.editRefitMaterials = Array.isArray(data?.refit_materials)
         ? data.refit_materials
         : [];
       ui.populateEditPaletteCategories(state.editPaletteCategories);
       ui.populateEditRefitMaterials(state.editRefitMaterials);
+      await hydrateHotbarSlots(items, { allowSeeding: isUnfiltered });
+      if (seq !== state.editPaletteSeq || epoch !== state.catalogEpoch) return;
     }
 
     if (!state.editSelectedBlock && items.length > 0) {
@@ -951,14 +1384,15 @@ async function loadEditPalette({ q = null, category = null } = {}) {
       state.editSelectedBlock = preferred;
     }
 
-    ui.renderEditBlockPalette(items, {
-      selectedGuid: state.editSelectedBlock?.guid || null,
-      onSelectItem: selectEditBlock,
-    });
+    syncQuickSidebarPalette({ rebuild: true });
+    refreshHotbarAndActiveBlock();
     syncViewportEditConfig();
   } catch (err) {
     if (seq !== state.editPaletteSeq || epoch !== state.catalogEpoch) return;
-    ui.renderEditBlockPalette([]);
+    if (dom.editQuickPalette?.open) {
+      ui.renderEditBlockPalette([]);
+    }
+    refreshHotbarAndActiveBlock();
     ui.setStatus(`Palette load failed: ${err?.message || err}`, "error");
   }
 }
@@ -2591,12 +3025,22 @@ async function handleEditClick(info) {
         );
       }
       if (detail.guid) {
-        const matched = state.editPaletteItems.find(
-          (item) => item.guid === detail.guid
-        );
+        let matched = resolveBlockItemByGuid(detail.guid);
+        if (!matched) {
+          try {
+            const palRes = await getCatalogPalette({ guids: [detail.guid] });
+            if (seq !== state.detailLoadSeq || state.appMode !== "edit") return;
+            if (Array.isArray(palRes?.items) && palRes.items.length > 0) {
+              matched = palRes.items[0];
+              hotbarManager.registerItems([matched]);
+            }
+          } catch {
+            // Fall back to block detail fields below if catalog hydration fails
+          }
+        }
         const sn = Array.isArray(detail.size_neg) ? detail.size_neg : [0, 0, 0];
         const sp = Array.isArray(detail.size_pos) ? detail.size_pos : [0, 0, 0];
-        state.editSelectedBlock = matched || {
+        const pickedItem = matched || {
           guid: detail.guid,
           display_name: detail.display_name || detail.guid,
           category: detail.category || "",
@@ -2617,10 +3061,7 @@ async function handleEditClick(info) {
           mirror_lateral_guid: detail.mirror_lateral_guid || null,
           mirror_vertical_guid: detail.mirror_vertical_guid || null,
         };
-        ui.renderEditBlockPalette(state.editPaletteItems, {
-          selectedGuid: state.editSelectedBlock.guid,
-          onSelectItem: selectEditBlock,
-        });
+        selectEditBlock(pickedItem);
       }
       syncEditChrome(false);
       syncViewportEditConfig();
@@ -3142,6 +3583,11 @@ async function handleRebuildCatalog() {
   try {
     const status = await rebuildCatalog();
     clearMeshCache();
+    clearThumbnailCache();
+    hotbarManager.clearItemCache();
+    if (state.blockPickerOpen) {
+      closeBlockPickerModal();
+    }
     // Invalidate in-flight requests and backend-evicted scene/diff/lint caches.
     if (state.lintAutoRerunTimer !== null) {
       clearTimeout(state.lintAutoRerunTimer);
@@ -3619,6 +4065,78 @@ function wireControls() {
     loadEditPalette();
   });
 
+  dom.editQuickPalette?.addEventListener("toggle", () => {
+    if (dom.editQuickPalette?.open) {
+      syncQuickSidebarPalette({ rebuild: true });
+    }
+  });
+
+  dom.blockPickerGrid?.addEventListener("mouseleave", () => {
+    if (!state.blockPickerHoveredItem) return;
+    state.blockPickerHoveredItem = null;
+    if (state.blockPickerOpen) {
+      const selected = state.blockPickerSelectedItem || state.editSelectedBlock;
+      ui.updateBlockPickerPreview(selected, selected);
+    }
+  });
+
+  // Pop-up block picker & hotbar triggers
+  dom.btnOpenBlockPicker?.addEventListener("click", () => {
+    openBlockPickerModal();
+  });
+
+  dom.editActiveBlockCard?.addEventListener("click", () => {
+    openBlockPickerModal();
+  });
+
+  dom.editActiveBlockCard?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      openBlockPickerModal();
+    }
+  });
+
+  dom.btnHotbarOpenPicker?.addEventListener("click", () => {
+    openBlockPickerModal();
+  });
+
+  dom.btnBlockPickerClose?.addEventListener("click", () => {
+    closeBlockPickerModal();
+  });
+
+  dom.blockPickerBackdrop?.addEventListener("click", () => {
+    closeBlockPickerModal();
+  });
+
+  dom.blockPickerSearch?.addEventListener("input", () => {
+    state.blockPickerQuery = dom.blockPickerSearch.value || "";
+    if (state.blockPickerSearchTimer !== null) {
+      clearTimeout(state.blockPickerSearchTimer);
+    }
+    state.blockPickerSearchTimer = setTimeout(() => {
+      state.blockPickerSearchTimer = null;
+      loadBlockPickerItems({ reset: true });
+    }, 160);
+  });
+
+  dom.btnBlockPickerMore?.addEventListener("click", () => {
+    loadBlockPickerItems({ reset: false });
+  });
+
+  dom.btnBlockPickerUse?.addEventListener("click", () => {
+    const picked = state.blockPickerSelectedItem || state.editSelectedBlock;
+    if (picked) {
+      if (state.blockPickerArmedSlot !== null && state.blockPickerArmedSlot >= 0) {
+        const slot = state.blockPickerArmedSlot;
+        state.blockPickerArmedSlot = null;
+        pinBlockToHotbarSlot(slot, picked, { selectAfterPin: true });
+      } else {
+        selectEditBlock(picked);
+      }
+    }
+    closeBlockPickerModal();
+  });
+
   const syncMirrorFromInputs = () => {
     const rawPlane = Number(dom.editMirrorPlane?.value ?? 0);
     state.editMirror = {
@@ -3692,6 +4210,37 @@ function wireControls() {
       if (event.code === "Escape") {
         event.preventDefault();
         closeControlsModal();
+      }
+      return;
+    }
+
+    if (state.blockPickerOpen) {
+      if (event.code === "Escape") {
+        event.preventDefault();
+        closeBlockPickerModal();
+        return;
+      }
+      if (!isEditableTarget(event.target)) {
+        const pickerToggleAction = controlsManager.matchKeyAction(event, {
+          appMode: "edit",
+        });
+        if (pickerToggleAction === "edit.open_block_picker") {
+          event.preventDefault();
+          closeBlockPickerModal();
+          return;
+        }
+        const slotIdx = controlsManager.matchHotbarSlot(event);
+        if (slotIdx >= 0) {
+          event.preventDefault();
+          const targetItem =
+            state.blockPickerHoveredItem ||
+            state.blockPickerSelectedItem ||
+            state.editSelectedBlock;
+          if (targetItem) {
+            state.blockPickerArmedSlot = null;
+            pinBlockToHotbarSlot(slotIdx, targetItem, { selectAfterPin: true });
+          }
+        }
       }
       return;
     }
@@ -3782,6 +4331,25 @@ function wireControls() {
       case "ui.open_controls":
         openControlsModal();
         break;
+      case "edit.open_block_picker":
+        openBlockPickerModal();
+        break;
+      case "hotbar.slot_1":
+      case "hotbar.slot_2":
+      case "hotbar.slot_3":
+      case "hotbar.slot_4":
+      case "hotbar.slot_5":
+      case "hotbar.slot_6":
+      case "hotbar.slot_7":
+      case "hotbar.slot_8":
+      case "hotbar.slot_9":
+      case "hotbar.slot_10": {
+        const slotNum = Number.parseInt(actionId.slice("hotbar.slot_".length), 10);
+        if (Number.isInteger(slotNum) && slotNum >= 1 && slotNum <= HOTBAR_SLOT_COUNT) {
+          activateHotbarSlot(slotNum - 1, { fromClick: false });
+        }
+        break;
+      }
       case "tool.place":
         setActiveEditTool("place");
         break;
@@ -3875,18 +4443,22 @@ function wireControls() {
     dom.fileInput?.click();
   });
 
-  // Drag-and-drop on #drop-zone AND full viewport fallback
+  // Drag-and-drop on #drop-zone AND full viewport fallback (files only; ignore hotbar drag)
+  const isFileDrag = (event) =>
+    Boolean(event.dataTransfer?.types && Array.from(event.dataTransfer.types).includes("Files"));
   const dropTargets = [dom.dropZone, dom.viewportWrap].filter(Boolean);
   for (const target of dropTargets) {
     let dragDepth = 0;
 
     target.addEventListener("dragenter", (event) => {
+      if (!isFileDrag(event)) return;
       event.preventDefault();
       dragDepth += 1;
       target.classList.add("drag-over");
     });
 
     target.addEventListener("dragover", (event) => {
+      if (!isFileDrag(event)) return;
       event.preventDefault();
       if (event.dataTransfer) {
         event.dataTransfer.dropEffect = "copy";
@@ -3894,6 +4466,7 @@ function wireControls() {
     });
 
     target.addEventListener("dragleave", (event) => {
+      if (!isFileDrag(event)) return;
       event.preventDefault();
       dragDepth = Math.max(0, dragDepth - 1);
       if (dragDepth === 0) {
@@ -3902,6 +4475,7 @@ function wireControls() {
     });
 
     target.addEventListener("drop", (event) => {
+      if (!isFileDrag(event)) return;
       event.preventDefault();
       dragDepth = 0;
       target.classList.remove("drag-over");

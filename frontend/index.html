@@ -108,7 +108,17 @@
             <div class="edit-rot-row"><span id="edit-rotation-label">Rotation 0°</span><button id="btn-rot-yaw-ccw" class="button button-icon" type="button" aria-label="Yaw counterclockwise">↶</button><button id="btn-rot-yaw-cw" class="button button-icon" type="button" aria-label="Yaw clockwise">↷</button><button id="btn-rot-pitch" class="button button-icon" type="button" aria-label="Pitch">↕</button><button id="btn-rot-roll" class="button button-icon" type="button" aria-label="Roll">↔</button></div>
             <label class="field-label" for="edit-color-select">Paint color</label><select id="edit-color-select" class="full-select"></select>
           </section>
-          <section class="sidebar-section"><div class="section-heading"><h2>Block Palette</h2></div><input id="edit-block-search" class="search-input full-select" type="search" placeholder="Search blocks…" aria-label="Search blocks"><label class="field-label" for="edit-block-category">Category</label><select id="edit-block-category" class="full-select"></select><div id="edit-block-list" class="edit-block-list"></div></section>
+          <section class="sidebar-section">
+            <div class="section-heading"><h2>Active Block</h2><button id="btn-open-block-picker" class="button button-primary edit-picker-trigger" type="button" title="Open pop-up block selector (E)">Browse…</button></div>
+            <div id="edit-active-block-card" class="edit-active-block-card" role="button" tabindex="0" title="Click to open block selector"></div>
+            <details id="edit-quick-palette" class="edit-quick-palette">
+              <summary class="edit-quick-palette-summary">Quick sidebar filter</summary>
+              <input id="edit-block-search" class="search-input full-select" type="search" placeholder="Search blocks…" aria-label="Search blocks">
+              <label class="field-label" for="edit-block-category">Category</label>
+              <select id="edit-block-category" class="full-select"></select>
+              <div id="edit-block-list" class="edit-block-list"></div>
+            </details>
+          </section>
           <section class="sidebar-section"><div class="section-heading"><h2>Mirror Plane</h2></div><label class="check-control edit-check" for="edit-mirror-enabled"><input id="edit-mirror-enabled" type="checkbox"><span>Mirror symmetry</span></label><div class="edit-mirror-row"><select id="edit-mirror-axis" aria-label="Mirror axis"><option value="x">X axis</option><option value="y">Y axis</option><option value="z">Z axis</option></select><input id="edit-mirror-plane" type="number" step="0.5" value="0" aria-label="Mirror plane"></div></section>
           <section class="sidebar-section"><div class="section-heading"><h2>Region Transform</h2><button id="btn-edit-region-clear" class="edit-link-btn" type="button" hidden>Clear</button></div><div id="edit-region-box-label" class="edit-region-box-label">Box: none (use Box Select)</div><div class="edit-offset-row"><label class="edit-offset-field" for="edit-region-dx"><span>dX</span><input id="edit-region-dx" type="number" step="1" value="0" aria-label="Region offset X"></label><label class="edit-offset-field" for="edit-region-dy"><span>dY</span><input id="edit-region-dy" type="number" step="1" value="1" aria-label="Region offset Y"></label><label class="edit-offset-field" for="edit-region-dz"><span>dZ</span><input id="edit-region-dz" type="number" step="1" value="0" aria-label="Region offset Z"></label></div><label class="check-control edit-check" for="edit-region-include-decos"><input id="edit-region-include-decos" type="checkbox" checked><span>Include decorations</span></label><div class="edit-actions-row"><button id="btn-edit-move-region" class="button button-primary" type="button">Move Region</button><button id="btn-edit-copy-region" class="button button-secondary" type="button">Copy Region</button></div><div id="edit-region-feedback" class="edit-region-feedback hidden" role="status" aria-live="polite"></div></section>
           <section class="sidebar-section"><div class="section-heading"><h2>Material Refit</h2></div><label class="field-label" for="edit-refit-from">From</label><select id="edit-refit-from" class="full-select"></select><label class="field-label" for="edit-refit-to">To</label><select id="edit-refit-to" class="full-select"></select><label class="check-control edit-check" for="edit-refit-use-box"><input id="edit-refit-use-box" type="checkbox"><span>Selected box only</span></label><button id="btn-edit-refit" class="button button-primary edit-wide-button" type="button">Refit Material</button></section>
@@ -173,18 +183,28 @@
           <span class="legend-item"><i class="legend-swatch" style="background:#38c7f5"></i>Info</span>
           <span class="legend-item"><i class="legend-swatch" style="background:#5c6b80"></i>Healthy</span>
         </div>
-        <div id="controls-hud" class="controls-hud" aria-label="Active controls hint">
-          <div id="controls-hud-items" class="controls-hud-items"></div>
-          <button id="btn-controls-hud-toggle" class="controls-hud-toggle" type="button" aria-expanded="true" title="Hide or show control hints">Hide hints</button>
-        </div>
-        <div id="slicer-bar" class="slicer-bar">
-          <label class="check-control slicer-enable" for="slice-enabled"><input id="slice-enabled" type="checkbox" /><span>Slice</span></label>
-          <select id="slice-axis-select" aria-label="Slice axis"><option value="y">Y / Deck</option><option value="x">X / Width</option><option value="z">Z / Length</option></select>
-          <select id="slice-mode-select" aria-label="Slice mode"><option value="clip">3D Clip Below/Up To</option><option value="layer">1m Single Layer</option><option value="ortho2d">2D Orthographic Slice</option></select>
-          <button id="btn-slice-prev" class="button button-icon" type="button" aria-label="Previous meter">−</button>
-          <input id="slice-slider" type="range" min="-50" max="50" step="1" value="0" aria-label="Slice coordinate" />
-          <button id="btn-slice-next" class="button button-icon" type="button" aria-label="Next meter">+</button>
-          <span id="slice-value" class="slice-value">Y = 0 m</span>
+        <div class="viewport-bottom-dock">
+          <div id="cad-hotbar" class="cad-hotbar hidden" role="toolbar" aria-label="CAD block hotbar">
+            <div id="cad-hotbar-slots" class="cad-hotbar-slots"></div>
+            <button id="btn-hotbar-open-picker" class="cad-hotbar-picker-btn" type="button" title="Open Block Selector Menu (E)">
+              <span class="cad-hotbar-picker-icon" aria-hidden="true">⊞</span>
+              <span class="cad-hotbar-picker-label">Blocks</span>
+              <kbd id="hotbar-picker-key" class="cad-hotbar-picker-key">E</kbd>
+            </button>
+          </div>
+          <div id="controls-hud" class="controls-hud" aria-label="Active controls hint">
+            <div id="controls-hud-items" class="controls-hud-items"></div>
+            <button id="btn-controls-hud-toggle" class="controls-hud-toggle" type="button" aria-expanded="true" title="Hide or show control hints">Hide hints</button>
+          </div>
+          <div id="slicer-bar" class="slicer-bar">
+            <label class="check-control slicer-enable" for="slice-enabled"><input id="slice-enabled" type="checkbox" /><span>Slice</span></label>
+            <select id="slice-axis-select" aria-label="Slice axis"><option value="y">Y / Deck</option><option value="x">X / Width</option><option value="z">Z / Length</option></select>
+            <select id="slice-mode-select" aria-label="Slice mode"><option value="clip">3D Clip Below/Up To</option><option value="layer">1m Single Layer</option><option value="ortho2d">2D Orthographic Slice</option></select>
+            <button id="btn-slice-prev" class="button button-icon" type="button" aria-label="Previous meter">−</button>
+            <input id="slice-slider" type="range" min="-50" max="50" step="1" value="0" aria-label="Slice coordinate" />
+            <button id="btn-slice-next" class="button button-icon" type="button" aria-label="Next meter">+</button>
+            <span id="slice-value" class="slice-value">Y = 0 m</span>
+          </div>
         </div>
       </main>
 
@@ -230,6 +250,43 @@
             <h3>Bindings <span class="controls-section-hint">(Click a binding to capture · Esc cancels · Backspace unbinds)</span></h3>
             <div id="controls-bindings-list" class="controls-bindings-list"></div>
           </section>
+        </div>
+      </div>
+    </div>
+
+    <div id="block-picker-modal" class="block-picker-modal hidden" role="dialog" aria-modal="true" aria-labelledby="block-picker-title">
+      <div id="block-picker-backdrop" class="controls-modal-backdrop"></div>
+      <div class="block-picker-dialog">
+        <div class="block-picker-header">
+          <div>
+            <div class="section-kicker">BLOCK CATALOG</div>
+            <h2 id="block-picker-title">Block Selector</h2>
+          </div>
+          <div class="block-picker-search-wrap">
+            <input id="block-picker-search" class="search-input block-picker-search" type="search" placeholder="Search blocks by name, material, role, or GUID…" aria-label="Search block catalog" />
+          </div>
+          <span id="block-picker-count" class="badge block-picker-count">0 blocks</span>
+          <button id="btn-block-picker-close" class="button button-icon" type="button" aria-label="Close block selector" title="Close block selector (Esc)">×</button>
+        </div>
+        <div id="block-picker-materials" class="block-picker-materials" role="tablist" aria-label="Filter by material"></div>
+        <div class="block-picker-body">
+          <nav id="block-picker-categories" class="block-picker-categories" aria-label="Block categories"></nav>
+          <div class="block-picker-grid-pane">
+            <div id="block-picker-grid" class="block-picker-grid" role="listbox" aria-label="Catalog blocks"></div>
+            <div id="block-picker-more-wrap" class="block-picker-more-wrap hidden">
+              <button id="btn-block-picker-more" class="button button-secondary" type="button">Load more blocks</button>
+            </div>
+          </div>
+        </div>
+        <div class="block-picker-footer">
+          <div id="block-picker-preview" class="block-picker-preview"></div>
+          <div class="block-picker-hotbar-section">
+            <div class="block-picker-hotbar-head">
+              <span id="block-picker-hotbar-hint" class="block-picker-hotbar-hint">Click a slot to pin · Drag cards onto slots · Hover card + press 1–0 · Right-click clears</span>
+              <button id="btn-block-picker-use" class="button button-primary" type="button">Use Block</button>
+            </div>
+            <div id="block-picker-hotbar" class="block-picker-hotbar" aria-label="Assign hotbar slots"></div>
+          </div>
         </div>
       </div>
     </div>
