@@ -4186,4 +4186,154 @@ export class UIController {
       node.classList.add(level);
     }
   }
+
+  setEditTabDirty(dirty, editCount = 0) {
+    const dot = this.dom.editTabDirtyDot;
+    if (dot) {
+      dot.classList.toggle("hidden", !dirty);
+    }
+    if (this.dom.appModeEdit) {
+      if (dirty) {
+        const countLabel =
+          editCount > 0
+            ? `${fmtInt(editCount)} unsaved edit${editCount === 1 ? "" : "s"}`
+            : "unsaved edits";
+        this.dom.appModeEdit.title = `Edit (CAD) · ${countLabel}`;
+      } else {
+        this.dom.appModeEdit.title = "Edit (CAD)";
+      }
+    }
+  }
+
+  renderInspectSessionBanner({
+    visible = false,
+    name = null,
+    editCount = 0,
+    isBlank = false,
+    canDiff = false,
+  } = {}) {
+    const banner = this.dom.inspectSessionBanner;
+    if (!banner) return;
+    if (!visible) {
+      banner.classList.add("hidden");
+      return;
+    }
+    banner.classList.remove("hidden");
+    if (this.dom.inspectSessionTitle) {
+      this.dom.inspectSessionTitle.textContent = isBlank
+        ? "Inspecting New CAD Craft"
+        : "Inspecting Live CAD Edits";
+    }
+    if (this.dom.inspectSessionSub) {
+      const label = name || "Active craft";
+      const countText =
+        editCount > 0
+          ? `${fmtInt(editCount)} unsaved edit${editCount === 1 ? "" : "s"}`
+          : "unsaved CAD session";
+      this.dom.inspectSessionSub.textContent = `${label} (${countText}). Stats and block details reflect your live workspace.`;
+    }
+    if (this.dom.btnInspectLiveDiff) {
+      this.dom.btnInspectLiveDiff.classList.toggle("hidden", !canDiff);
+    }
+  }
+
+  renderDiffSessionBanner({
+    mode = "manual_ab",
+    canReturnToLiveDiff = false,
+    name = null,
+    editCount = 0,
+  } = {}) {
+    const banner = this.dom.diffSessionBanner;
+    const manualWrap = this.dom.diffManualControls;
+    const titleEl = this.dom.diffSessionTitle;
+    const subEl = this.dom.diffSessionSub;
+    const btn = this.dom.btnDiffToggleMode;
+
+    const isAutoLive = mode === "auto_workspace" && canReturnToLiveDiff;
+
+    if (manualWrap) {
+      manualWrap.classList.toggle("hidden", isAutoLive);
+    }
+    if (!banner) return;
+
+    if (isAutoLive) {
+      banner.classList.remove("hidden", "is-override");
+      banner.classList.add("is-edited");
+      if (titleEl) titleEl.textContent = "Live CAD Diff";
+      if (subEl) {
+        const countText =
+          editCount > 0
+            ? `${fmtInt(editCount)} edit${editCount === 1 ? "" : "s"}`
+            : "unsaved edits";
+        subEl.textContent = `Original → ${name || "Workspace"} (${countText}). Auto-synced with your CAD workspace.`;
+      }
+      if (btn) {
+        btn.textContent = "Manual A/B";
+        btn.title = "Switch to manual two-blueprint comparison";
+      }
+      return;
+    }
+
+    if (canReturnToLiveDiff) {
+      banner.classList.remove("hidden", "is-edited");
+      banner.classList.add("is-override");
+      if (titleEl) titleEl.textContent = "Manual A/B Compare";
+      if (subEl) {
+        subEl.textContent = `Unsaved CAD edits are active on "${name || "Workspace"}".`;
+      }
+      if (btn) {
+        btn.textContent = "Live CAD Diff";
+        btn.title = "Return to automatic Original → CAD Edits diff";
+      }
+      return;
+    }
+
+    banner.classList.add("hidden");
+  }
+
+  renderLintSessionBanner({
+    visible = false,
+    isEdited = false,
+    isManualOverride = false,
+    name = null,
+    editCount = 0,
+  } = {}) {
+    const banner = this.dom.lintSessionBanner;
+    const titleEl = this.dom.lintSessionTitle;
+    const subEl = this.dom.lintSessionSub;
+    const resetBtn = this.dom.btnLintUseActive;
+    if (!banner) return;
+
+    if (!visible) {
+      banner.classList.add("hidden");
+      return;
+    }
+
+    banner.classList.remove("hidden", "is-edited", "is-override");
+    if (isManualOverride) {
+      banner.classList.add("is-override");
+      if (titleEl) titleEl.textContent = "Manual Lint Target";
+      if (subEl) {
+        subEl.textContent = `Auditing selected blueprint instead of active session "${name || "craft"}".`;
+      }
+      if (resetBtn) resetBtn.classList.remove("hidden");
+    } else if (isEdited) {
+      banner.classList.add("is-edited");
+      if (titleEl) titleEl.textContent = "Live CAD Lint";
+      if (subEl) {
+        const countText =
+          editCount > 0
+            ? `${fmtInt(editCount)} unsaved edit${editCount === 1 ? "" : "s"}`
+            : "live CAD session";
+        subEl.textContent = `Auto-auditing "${name || "Workspace"}" (${countText}) with incremental workspace checks.`;
+      }
+      if (resetBtn) resetBtn.classList.add("hidden");
+    } else {
+      if (titleEl) titleEl.textContent = "Active Craft Lint";
+      if (subEl) {
+        subEl.textContent = `Synced with "${name || "Active blueprint"}". Pick another blueprint below to override.`;
+      }
+      if (resetBtn) resetBtn.classList.add("hidden");
+    }
+  }
 }

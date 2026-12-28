@@ -13,7 +13,7 @@
         <button id="app-mode-inspect" class="mode-tab active" type="button" role="tab" aria-selected="true">Inspect</button>
         <button id="app-mode-diff" class="mode-tab" type="button" role="tab" aria-selected="false">Compare (Diff)</button>
         <button id="app-mode-lint" class="mode-tab" type="button" role="tab" aria-selected="false">Lint</button>
-        <button id="app-mode-edit" class="mode-tab" type="button" role="tab" aria-selected="false">Edit (CAD)</button>
+        <button id="app-mode-edit" class="mode-tab" type="button" role="tab" aria-selected="false">Edit (CAD)<span id="edit-tab-dirty-dot" class="mode-tab-dirty-dot hidden" aria-hidden="true"></span></button>
       </div>
       <div class="topbar-context"><span id="active-blueprint-name" class="name-badge">No blueprint loaded</span><span id="catalog-badge" class="badge badge-warn">Catalog not loaded</span></div>
       <div class="topbar-actions">
@@ -35,12 +35,21 @@
         <div id="diff-panel" class="diff-panel hidden">
           <section class="sidebar-section">
             <div class="section-heading"><h2>Compare Blueprints</h2></div>
-            <label class="field-label" for="diff-base-select">Base (A)</label>
-            <select id="diff-base-select" class="full-select" aria-label="Base blueprint A"></select>
-            <label class="field-label" for="diff-target-select">Target (B)</label>
-            <select id="diff-target-select" class="full-select" aria-label="Target blueprint B"></select>
-            <div class="diff-actions-row"><button id="btn-diff-swap" class="button button-secondary" type="button">Swap A/B</button><button id="btn-run-diff" class="button button-primary" type="button">Compare A -&gt; B</button></div>
-            <label class="check-control diff-align-check" for="diff-align-origin"><input id="diff-align-origin" type="checkbox" checked /> <span>Auto-align origin</span></label>
+            <div id="diff-session-banner" class="session-banner hidden" role="status" aria-live="polite">
+              <div class="session-banner-head">
+                <strong id="diff-session-title" class="session-banner-title"></strong>
+                <button id="btn-diff-toggle-mode" class="button button-secondary session-banner-btn" type="button">Manual A/B</button>
+              </div>
+              <div id="diff-session-sub" class="session-banner-sub"></div>
+            </div>
+            <div id="diff-manual-controls">
+              <label class="field-label" for="diff-base-select">Base (A)</label>
+              <select id="diff-base-select" class="full-select" aria-label="Base blueprint A"></select>
+              <label class="field-label" for="diff-target-select">Target (B)</label>
+              <select id="diff-target-select" class="full-select" aria-label="Target blueprint B"></select>
+              <div class="diff-actions-row"><button id="btn-diff-swap" class="button button-secondary" type="button">Swap A/B</button><button id="btn-run-diff" class="button button-primary" type="button">Compare A -&gt; B</button></div>
+              <label class="check-control diff-align-check" for="diff-align-origin"><input id="diff-align-origin" type="checkbox" checked /> <span>Auto-align origin</span></label>
+            </div>
           </section>
           <section class="sidebar-section">
             <div class="section-heading"><h2>Overlay Filters</h2></div>
@@ -58,6 +67,13 @@
         <div id="lint-panel" class="lint-panel hidden">
           <section class="sidebar-section">
             <div class="section-heading"><h2>Vulnerability Lint</h2></div>
+            <div id="lint-session-banner" class="session-banner hidden" role="status" aria-live="polite">
+              <div class="session-banner-head">
+                <strong id="lint-session-title" class="session-banner-title"></strong>
+                <button id="btn-lint-use-active" class="button button-secondary session-banner-btn hidden" type="button">Audit Active</button>
+              </div>
+              <div id="lint-session-sub" class="session-banner-sub"></div>
+            </div>
             <label class="field-label" for="lint-target-select">Blueprint</label>
             <select id="lint-target-select" class="full-select"></select>
             <button id="btn-run-lint" class="button button-primary lint-run" type="button">Run Vulnerability Lint</button>
@@ -125,6 +141,16 @@
           <section class="sidebar-section"><div class="section-heading"><h2>Verify &amp; Export</h2></div><div class="edit-actions-row"><button id="btn-edit-preview-diff" class="button button-secondary" type="button">Diff vs Original</button><button id="btn-edit-preview-lint" class="button button-secondary" type="button">Lint Edits</button></div><label class="field-label" for="edit-export-filename">Copy filename</label><input id="edit-export-filename" class="search-input full-select" type="text" placeholder="MyCraft_edited.blueprint"><div class="edit-actions-row"><button id="btn-edit-download" class="button button-primary" type="button">Download .blueprint</button><button id="btn-edit-save-copy" class="button button-secondary" type="button">Save Copy to Blueprints</button></div></section>
         </div>
         <section class="sidebar-section import-section inspect-section">
+          <div id="inspect-session-banner" class="session-banner is-edited hidden" role="status" aria-live="polite">
+            <div class="session-banner-head">
+              <strong id="inspect-session-title" class="session-banner-title">Viewing live CAD edits</strong>
+            </div>
+            <div id="inspect-session-sub" class="session-banner-sub"></div>
+            <div class="session-banner-actions">
+              <button id="btn-inspect-back-edit" class="button button-secondary session-banner-btn" type="button">Back to Edit</button>
+              <button id="btn-inspect-live-diff" class="button button-primary session-banner-btn" type="button">Compare vs Original</button>
+            </div>
+          </div>
           <div id="drop-zone" class="drop-zone">
             <input id="file-input" type="file" accept=".blueprint,.json" hidden />
             <span class="drop-icon" aria-hidden="true">⇧</span>
@@ -287,6 +313,21 @@
             </div>
             <div id="block-picker-hotbar" class="block-picker-hotbar" aria-label="Assign hotbar slots"></div>
           </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="session-confirm-modal" class="session-confirm-modal hidden" role="dialog" aria-modal="true" aria-labelledby="session-confirm-title">
+      <div id="session-confirm-backdrop" class="controls-modal-backdrop"></div>
+      <div class="session-confirm-dialog">
+        <div class="session-confirm-header">
+          <div class="section-kicker">UNSAVED CAD EDITS</div>
+          <h2 id="session-confirm-title">Discard unsaved edits?</h2>
+        </div>
+        <p id="session-confirm-message" class="session-confirm-message"></p>
+        <div class="session-confirm-actions">
+          <button id="btn-session-confirm-cancel" class="button button-secondary" type="button">Keep Editing</button>
+          <button id="btn-session-confirm-discard" class="button button-danger" type="button">Discard &amp; Switch</button>
         </div>
       </div>
     </div>

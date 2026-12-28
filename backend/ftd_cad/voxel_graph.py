@@ -429,7 +429,7 @@ def analyze_structure(graph: ConstructGraph, blocks: list[BlockRecord]) -> Struc
             heart_ids.append(i)
         raw_neighbors = attach_adj.get(b_idx)
         if raw_neighbors:
-            adj[i] = [node_to_id[nb] for nb in raw_neighbors if nb != b_idx and nb in node_to_id]
+            adj[i] = [node_to_id[nb] for nb in sorted(raw_neighbors) if nb != b_idx and nb in node_to_id]
 
     total_hearts = len(heart_ids)
 

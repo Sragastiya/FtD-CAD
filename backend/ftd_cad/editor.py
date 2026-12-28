@@ -22,6 +22,8 @@ from .blueprint import (
 )
 from .catalog import Catalog, CatalogItem, DEFAULT_ATTACH, DEFAULT_FLAGS
 from .diff import LoadedDiff, diff_blueprints
+from .incremental_diff import BlockSnap, IncrementalWorkspaceDiff
+from .incremental_lint import IncrementalWorkspaceLint
 from .linter import LintOptions, LoadedLint, lint_blueprint
 from .rotations import (
     Quat,
@@ -1137,6 +1139,8 @@ class BlueprintWorkspace:
         self._materialized_raw: dict[str, Any] | None = None
         self._loaded_revision: int = -1
         self._loaded_cache: LoadedBlueprint | None = None
+        self._incremental_diff: IncrementalWorkspaceDiff | None = None
+        self._incremental_lint: IncrementalWorkspaceLint | None = None
 
         if original_loaded is not None:
             self.original_loaded = original_loaded
@@ -2332,6 +2336,56 @@ class BlueprintWorkspace:
         final_added[slot_idx] = new_blk
         return slot_idx, placed_delta + 1, deleted_delta, 0
 
+    @staticmethod
+    def _block_snap(blk: _WorkspaceBlock) -> BlockSnap:
+        return (
+            blk.block_index,
+            blk.block_id,
+            blk.guid,
+            blk.position,
+            blk.rotation_index,
+            blk.color_index,
+            blk.orig_index,
+        )
+
+    @staticmethod
+    def _mut_state_snap(slot_idx: int, st: _BlockMutState, orig_index: int | None) -> BlockSnap:
+        return (
+            slot_idx,
+            st.block_id,
+            st.guid,
+            st.position,
+            st.rotation_index,
+            st.color_index,
+            orig_index,
+        )
+
+    def _notify_incremental_trackers_locked(
+        self,
+        construct_index: int | None,
+        removed_slots: list[tuple[int, BlockSnap]],
+        added_slots: list[tuple[int, BlockSnap]],
+        mutated_slots: list[tuple[int, BlockSnap, BlockSnap]],
+        *,
+        name_changed: bool = False,
+    ) -> None:
+        if self._incremental_diff is not None:
+            self._incremental_diff.on_workspace_change(
+                construct_index,
+                removed_slots,
+                added_slots,
+                mutated_slots,
+                name_changed=name_changed,
+            )
+        if self._incremental_lint is not None:
+            self._incremental_lint.on_workspace_change(
+                construct_index,
+                removed_slots,
+                added_slots,
+                mutated_slots,
+                name_changed=name_changed,
+            )
+
     def _finalize_block_op_locked(
         self,
         cs: _ConstructState,
@@ -2363,6 +2417,26 @@ class BlueprintWorkspace:
         cs.subsystems_cache = None
         self._block_edit_count += 1
         self._push_undo(delta)
+
+        if self._incremental_diff is not None or self._incremental_lint is not None:
+            rem_snaps = [(b.block_index, self._block_snap(b)) for b in removed_list]
+            add_snaps = [(b.block_index, self._block_snap(b)) for b in added_list]
+            mut_snaps: list[tuple[int, BlockSnap, BlockSnap]] = []
+            for s_idx, before_st, after_st in mutated:
+                live_blk = cs.slots[s_idx]
+                orig_idx = live_blk.orig_index if live_blk is not None else None
+                mut_snaps.append((
+                    s_idx,
+                    self._mut_state_snap(s_idx, before_st, orig_idx),
+                    self._mut_state_snap(s_idx, after_st, orig_idx),
+                ))
+            self._notify_incremental_trackers_locked(
+                cs.index,
+                rem_snaps,
+                add_snaps,
+                mut_snaps,
+                name_changed=False,
+            )
 
         if want_patch and touched_count <= MAX_DELTA_PATCH_BLOCKS:
             patch = self._build_delta_patch_locked(
@@ -2476,6 +2550,14 @@ class BlueprintWorkspace:
                 is_block_edit=False,
             )
         )
+        if self._incremental_diff is not None or self._incremental_lint is not None:
+            self._notify_incremental_trackers_locked(
+                None,
+                [],
+                [],
+                [],
+                name_changed=True,
+            )
         patch = _empty_patch(0, self._total_blocks, self._next_instance_index) if want_patch else None
         self._last_patch_revision = self.revision if patch is not None else -1
         self._last_patch = patch
@@ -3571,6 +3653,14 @@ class BlueprintWorkspace:
         if delta.construct_index is None:
             self.name = delta.prev_name if reverse else (delta.new_name or self.name)  # type: ignore[assignment]
             self._bump_revision_locked()
+            if self._incremental_diff is not None or self._incremental_lint is not None:
+                self._notify_incremental_trackers_locked(
+                    None,
+                    [],
+                    [],
+                    [],
+                    name_changed=True,
+                )
             patch = _empty_patch(0, self._total_blocks, self._next_instance_index) if want_patch else None
             self._last_patch_revision = self.revision if patch is not None else -1
             self._last_patch = patch
@@ -3579,21 +3669,27 @@ class BlueprintWorkspace:
         cs = self._constructs[delta.construct_index]
         get_info = self._get_item_info
         affected_slots: set[int] = set()
+        has_trackers = self._incremental_diff is not None or self._incremental_lint is not None
 
         to_tombstone = delta.added if reverse else delta.removed
         to_restore = delta.removed if reverse else delta.added
 
         removed_insts: list[int] = []
+        removed_snaps: list[tuple[int, BlockSnap]] = []
         for blk in to_tombstone:
             slot_idx = blk.block_index
             live_blk = cs.slots[slot_idx]
             if live_blk is None:
                 continue
+            if has_trackers:
+                removed_snaps.append((slot_idx, self._block_snap(live_blk)))
             info = get_info(live_blk.guid)
             cs.occ.remove_block(slot_idx, collect_neighbors=affected_slots)
             self._agg_remove(cs, live_blk, info)
             cs.slots[slot_idx] = None
             removed_insts.append(live_blk.instance_index)
+
+        mut_snaps: list[tuple[int, BlockSnap, BlockSnap]] = []
 
         def _apply_mutated() -> list[_WorkspaceBlock]:
             updated_local: list[_WorkspaceBlock] = []
@@ -3603,6 +3699,7 @@ class BlueprintWorkspace:
                 blk = cs.slots[slot_idx]
                 if blk is None:
                     continue
+                old_snap = self._block_snap(blk) if has_trackers else None
                 target_state = before if reverse else after
                 geom_changed = (
                     blk.guid != target_state.guid
@@ -3615,9 +3712,17 @@ class BlueprintWorkspace:
                     self._agg_remove(cs, blk, old_info)
                     cs.occ.remove_block(slot_idx, collect_neighbors=affected_slots)
                     staged.append((slot_idx, blk, target_state, new_info))
+                    if old_snap is not None:
+                        mut_snaps.append((
+                            slot_idx,
+                            old_snap,
+                            self._mut_state_snap(slot_idx, target_state, blk.orig_index),
+                        ))
                 else:
                     blk.color_index = target_state.color_index
                     updated_local.append(blk)
+                    if old_snap is not None:
+                        mut_snaps.append((slot_idx, old_snap, self._block_snap(blk)))
             for slot_idx, blk, target_state, new_info in staged:
                 blk.guid = target_state.guid
                 blk.block_id = target_state.block_id
@@ -3662,6 +3767,16 @@ class BlueprintWorkspace:
                 cs.edit_count += 1
                 self._block_edit_count += 1
         self._bump_revision_locked()
+
+        if has_trackers:
+            added_snaps = [(b.block_index, self._block_snap(b)) for b in restored_blocks]
+            self._notify_incremental_trackers_locked(
+                cs.index,
+                removed_snaps,
+                added_snaps,
+                mut_snaps,
+                name_changed=False,
+            )
 
         touched = len(removed_insts) + len(restored_blocks) + len(updated_blocks)
         if want_patch and touched <= MAX_DELTA_PATCH_BLOCKS:
@@ -3850,20 +3965,39 @@ class BlueprintWorkspace:
                 touched_count=touched,
             )
 
-    def diff_against_original(self, *, align_origin: bool = False) -> LoadedDiff:
-        """Compute a Tier 2 diff from the original snapshot to the current workspace state."""
+    @property
+    def last_diff_stats(self) -> dict[str, Any]:
         with self._lock:
-            orig = self.original_loaded
-            cur = self._get_current_loaded_locked()
-            cat = self.catalog
-        return diff_blueprints(orig, cur, cat, align_origin=align_origin)
+            return dict(self._incremental_diff.last_diff_stats) if self._incremental_diff is not None else {}
+
+    @property
+    def last_lint_stats(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._incremental_lint.last_lint_stats) if self._incremental_lint is not None else {}
+
+    def diff_against_original(self, *, align_origin: bool = False) -> LoadedDiff:
+        """Compute a Tier 2 diff from the original snapshot to the current workspace state.
+
+        When `align_origin=False` (the default for CAD workspace diffing), uses the
+        persistent incremental diff engine without re-materializing or re-parsing JSON.
+        """
+        if align_origin:
+            with self._lock:
+                orig = self.original_loaded
+                cur = self._get_current_loaded_locked()
+                cat = self.catalog
+            return diff_blueprints(orig, cur, cat, align_origin=True)
+        with self._lock:
+            if self._incremental_diff is None:
+                self._incremental_diff = IncrementalWorkspaceDiff(self)
+            return self._incremental_diff.compute_diff()
 
     def lint_current(self, options: LintOptions | None = None) -> LoadedLint:
-        """Run the Tier 3 vulnerability linter against the current workspace state."""
+        """Run the Tier 3 vulnerability linter incrementally against the current workspace state."""
         with self._lock:
-            cur = self._get_current_loaded_locked()
-            cat = self.catalog
-        return lint_blueprint(cur, cat, options)
+            if self._incremental_lint is None:
+                self._incremental_lint = IncrementalWorkspaceLint(self)
+            return self._incremental_lint.compute_lint(options)
 
     def export_bytes(self) -> bytes:
         """Serialize the current blueprint JSON into UTF-8 bytes."""

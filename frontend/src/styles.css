@@ -69,6 +69,7 @@ select:focus, .search-input:focus { border-color: var(--accent); }
 .search-input { width: 100%; margin-bottom: 8px; }
 .search-input::placeholder { color: #68778c; }
 .blueprint-list, .construct-tree, .category-breakdown { display: flex; flex-direction: column; gap: 4px; }
+.blueprint-list { max-height: 260px; overflow-y: auto; scrollbar-width: thin; padding-right: 2px; }
 .bp-item { display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 6px 8px; border: 1px solid transparent; border-radius: 5px; color: #b7c4d4; cursor: pointer; }
 .bp-item::before { content: "◇"; color: #73849a; }
 .bp-item:hover { background: #1a2431; }
@@ -177,8 +178,11 @@ select:focus, .search-input:focus { border-color: var(--accent); }
   .viewport-pane { grid-row: 1; }
   .topbar-context { margin-left: auto; }
   .topbar-context .name-badge { display: none; }
-  .slicer-bar select { max-width: 112px; }
-  #slice-mode-select { flex: 1; }
+  .blueprint-list { max-height: 180px; }
+  .slicer-bar { padding: 6px 8px; gap: 5px 6px; }
+  #slice-axis-select { max-width: 96px; }
+  #slice-mode-select { flex: 1 1 180px; max-width: none; }
+  #btn-slice-prev, #btn-slice-next { min-width: 28px; height: 28px; padding: 2px 6px; font-size: 15px; }
   .status-bar { font-size: 9px; }
 }
 
@@ -312,7 +316,8 @@ select:focus, .search-input:focus { border-color: var(--accent); }
 }
 @media (max-width: 600px) {
   .controls-hud { padding: 4px 7px; font-size: 10px; }
-  .controls-hud-items { max-height: 44px; overflow-y: auto; gap: 4px 7px; }
+  .controls-hud-items { flex-wrap: nowrap; max-height: none; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; gap: 6px; }
+  .controls-hud-items::-webkit-scrollbar { display: none; }
   .controls-settings-grid { grid-template-columns: minmax(0, 1fr); }
   .controls-io-group { margin-left: 0; width: 100%; }
   .controls-bind-row { flex-wrap: wrap; gap: 6px; }
@@ -342,26 +347,26 @@ select:focus, .search-input:focus { border-color: var(--accent); }
 .block-thumb-img.loaded + .block-thumb-fallback { opacity: 0; }
 
 /* Floating CAD Block Hotbar */
-.cad-hotbar { align-self: center; min-width: 0; max-width: 100%; display: flex; align-items: center; gap: 6px; padding: 6px 8px; border: 1px solid #354962; border-radius: 10px; background: #0d141eee; box-shadow: 0 10px 30px #0007; backdrop-filter: blur(10px); }
-.cad-hotbar-slots { display: flex; align-items: center; gap: 5px; flex: 1 1 auto; min-width: 0; overflow-x: auto; max-width: 100%; scrollbar-width: none; padding: 1px; }
+.cad-hotbar { align-self: center; min-width: 0; max-width: 100%; display: flex; align-items: center; gap: 5px; padding: 5px 7px; border: 1px solid #354962; border-radius: 10px; background: #0d141eee; box-shadow: 0 10px 30px #0007; backdrop-filter: blur(10px); }
+.cad-hotbar-slots { display: flex; align-items: center; gap: 4px; flex: 1 1 auto; min-width: 0; overflow-x: auto; max-width: 100%; scrollbar-width: none; padding: 1px; }
 .cad-hotbar-slots::-webkit-scrollbar { display: none; }
-.cad-hotbar-slot { position: relative; flex: 0 0 auto; width: 58px; height: 62px; padding: 3px 4px 4px; border: 1px solid #2b3a4f; border-radius: 7px; background: linear-gradient(180deg, #16202d 0%, #101721 100%); color: var(--text); display: flex; flex-direction: column; align-items: center; justify-content: space-between; cursor: pointer; transition: border-color .13s, background .13s, transform .1s, box-shadow .13s; }
+.cad-hotbar-slot { position: relative; flex: 0 0 auto; width: 52px; height: 58px; padding: 3px 3px 4px; border: 1px solid #2b3a4f; border-radius: 7px; background: linear-gradient(180deg, #16202d 0%, #101721 100%); color: var(--text); display: flex; flex-direction: column; align-items: center; justify-content: space-between; cursor: pointer; transition: border-color .13s, background .13s, transform .1s, box-shadow .13s; }
 .cad-hotbar-slot:hover { border-color: #4f6b8f; background: linear-gradient(180deg, #1c293a 0%, #141e2b 100%); }
 .cad-hotbar-slot.empty { border-style: dashed; border-color: #28364a; background: #0f1620cc; color: #5b6d85; }
 .cad-hotbar-slot.empty:hover { border-color: #4a6688; color: #9db0c7; }
 .cad-hotbar-slot.active { border-color: #38bdf8; border-style: solid; background: linear-gradient(180deg, #143348 0%, #0e2230 100%); box-shadow: 0 0 0 1px #38bdf866, 0 4px 14px #0ea5e933; }
 .cad-hotbar-slot.target-armed { border-color: #fbbf24; border-style: solid; box-shadow: 0 0 0 2px #fbbf2444; }
 .cad-hotbar-slot.drag-over { border-color: #7dd3fc; border-style: solid; background: #143a54; transform: translateY(-2px); }
-.cad-hotbar-key { position: absolute; top: 2px; left: 3px; z-index: 2; padding: 0 4px; border: 1px solid #304157; border-radius: 3px; background: #0b1119dd; color: #9db0c7; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 9px; font-weight: 700; line-height: 1.35; pointer-events: none; max-width: 48px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cad-hotbar-key { position: absolute; top: 2px; left: 3px; z-index: 2; padding: 0 4px; border: 1px solid #304157; border-radius: 3px; background: #0b1119dd; color: #9db0c7; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 9px; font-weight: 700; line-height: 1.35; pointer-events: none; max-width: 44px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cad-hotbar-slot.active .cad-hotbar-key { border-color: #38bdf8; color: #dff6ff; background: #0c2c40ee; }
-.cad-hotbar-thumb-box { position: relative; width: 38px; height: 38px; margin-top: 3px; display: grid; place-items: center; pointer-events: none; }
-.cad-hotbar-empty-plus { font-size: 18px; line-height: 1; margin-top: 14px; color: inherit; pointer-events: none; }
+.cad-hotbar-thumb-box { position: relative; width: 34px; height: 34px; margin-top: 3px; display: grid; place-items: center; pointer-events: none; }
+.cad-hotbar-empty-plus { font-size: 18px; line-height: 1; margin-top: 12px; color: inherit; pointer-events: none; }
 .cad-hotbar-name { width: 100%; font-size: 9px; color: #b7c6d8; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 1.15; pointer-events: none; }
 .cad-hotbar-slot.active .cad-hotbar-name { color: #eaf7ff; font-weight: 600; }
 .cad-hotbar-clear { position: absolute; top: 1px; right: 1px; z-index: 3; width: 16px; height: 16px; padding: 0; border: 0; border-radius: 4px; background: #0c121bcc; color: #8b9bb4; font-size: 11px; line-height: 1; display: none; place-items: center; }
 .cad-hotbar-slot:hover .cad-hotbar-clear, .cad-hotbar-slot:focus-within .cad-hotbar-clear { display: grid; }
 .cad-hotbar-clear:hover { background: #5a2229; color: #ffd4d6; }
-.cad-hotbar-picker-btn { flex: 0 0 auto; height: 62px; min-width: 56px; padding: 5px 8px; border: 1px solid #245a74; border-radius: 7px; background: linear-gradient(180deg, #133145 0%, #0e2434 100%); color: #dff6ff; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; transition: border-color .14s, background .14s; }
+.cad-hotbar-picker-btn { flex: 0 0 auto; height: 58px; min-width: 50px; padding: 4px 6px; border: 1px solid #245a74; border-radius: 7px; background: linear-gradient(180deg, #133145 0%, #0e2434 100%); color: #dff6ff; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; transition: border-color .14s, background .14s; }
 .cad-hotbar-picker-btn:hover { border-color: #38bdf8; background: linear-gradient(180deg, #18425e 0%, #113044 100%); }
 .cad-hotbar-picker-icon { font-size: 15px; line-height: 1; color: var(--accent); }
 .cad-hotbar-picker-label { font-size: 10px; font-weight: 650; }
@@ -444,4 +449,32 @@ select:focus, .search-input:focus { border-color: var(--accent); }
   .block-tile-stage .block-thumb-img { width: 58px; height: 58px; }
   .block-picker-footer { padding: 8px 10px; }
   .block-picker-hotbar-hint { display: none; }
+}
+
+/* Shared Blueprint Session & Auto-Diff Banners / Dirty Guard Modal */
+.mode-tab { position: relative; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.mode-tab-dirty-dot { width: 7px; height: 7px; border-radius: 50%; background: #fbbf24; box-shadow: 0 0 0 2px #fbbf2433; flex: 0 0 auto; }
+
+.session-banner { margin-bottom: 10px; padding: 9px 10px; border: 1px solid #24516a; border-radius: 8px; background: linear-gradient(180deg, #102536 0%, #0d1d2b 100%); display: flex; flex-direction: column; gap: 5px; }
+.session-banner.is-edited { border-color: #6b5324; background: linear-gradient(180deg, #272013 0%, #1c170e 100%); }
+.session-banner.is-override { border-color: #3b4b63; background: linear-gradient(180deg, #161f2c 0%, #121923 100%); }
+.session-banner-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 8px; }
+.session-banner-title { font-size: 11.5px; font-weight: 650; color: #e2f1ff; line-height: 1.25; }
+.session-banner.is-edited .session-banner-title { color: #fde68a; }
+.session-banner-sub { font-size: 11px; color: #9db0c7; line-height: 1.35; overflow-wrap: anywhere; }
+.session-banner-actions { display: flex; gap: 6px; margin-top: 2px; flex-wrap: wrap; }
+.session-banner-btn { padding: 4px 8px; font-size: 11px; flex: 0 0 auto; }
+
+.button-danger { border: 1px solid #8a343b; background: linear-gradient(180deg, #592026 0%, #44181d 100%); color: #ffe4e6; }
+.button-danger:hover { border-color: #c24b55; background: linear-gradient(180deg, #6e272f 0%, #541d23 100%); }
+
+.session-confirm-modal { position: fixed; inset: 0; z-index: 70; display: grid; place-items: center; padding: 14px; }
+.session-confirm-dialog { position: relative; z-index: 1; width: min(440px, 100%); max-height: calc(100dvh - 24px); overflow-y: auto; padding: 16px 18px; border: 1px solid #6b5324; border-radius: 12px; background: var(--surface-1); box-shadow: 0 24px 64px #000c; display: flex; flex-direction: column; gap: 12px; }
+.session-confirm-header h2 { margin: 2px 0 0; font-size: 16px; font-weight: 650; color: #fde68a; }
+.session-confirm-message { margin: 0; font-size: 13px; line-height: 1.45; color: #cbd5e1; overflow-wrap: anywhere; }
+.session-confirm-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+
+@media (max-width: 600px) {
+  .session-confirm-modal { padding: 8px; }
+  .session-confirm-dialog { padding: 14px; }
 }
