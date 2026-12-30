@@ -31,6 +31,9 @@ def clear_mesh_cache() -> None:
     """Clear the parsed `.obj` geometry cache."""
     with _cache_lock:
         _mesh_cache.clear()
+    from .geometry import clear_geometry_cache
+
+    clear_geometry_cache()
 
 
 def _round4(value: float) -> float:
