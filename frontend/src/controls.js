@@ -1,5 +1,5 @@
 export const CONTROLS_STORAGE_KEY = "ftd_cad_controls_v1";
-export const CONTROLS_SCHEMA_VERSION = 2;
+export const CONTROLS_SCHEMA_VERSION = 3;
 
 export const SETTING_LIMITS = {
   flySpeed: { min: 4, max: 120, step: 1, default: 24, label: "Fly speed (m/s)" },
@@ -52,6 +52,8 @@ export const CONTROL_ACTIONS = [
   { id: "edit.primary", category: "edit_mouse", label: "Primary Tool (Click / Hold-Drag)", inputType: "mouse_click", scope: "edit" },
   { id: "edit.quick_delete", category: "edit_mouse", label: "Quick Delete Block", inputType: "mouse_click", scope: "edit" },
   { id: "edit.quick_eyedropper", category: "edit_mouse", label: "Quick Eyedropper", inputType: "mouse_click", scope: "edit" },
+  { id: "edit.locked_eyedropper", category: "tools", label: "Quick Eyedropper (Key)", inputType: "key", scope: "edit" },
+  { id: "edit.toggle_build_targeting", category: "tools", label: "Toggle Mouse / Keyboard Build", inputType: "key", scope: "edit" },
 
   // Block Picker & Hotbar
   { id: "edit.open_block_picker", category: "hotbar", label: "Open Block Picker Menu", inputType: "key", scope: "edit" },
@@ -92,6 +94,7 @@ export const CONTROL_ACTIONS = [
   { id: "view.slice_prev", category: "view", label: "Previous Slice Layer", inputType: "key", scope: "global" },
   { id: "view.slice_next", category: "view", label: "Next Slice Layer", inputType: "key", scope: "global" },
   { id: "view.toggle_render_mode", category: "view", label: "Toggle Mesh / Voxel Box", inputType: "key", scope: "global" },
+  { id: "view.toggle_movable_lamp", category: "view", label: "Toggle Movable Lamp", inputType: "key", scope: "global" },
   { id: "ui.open_controls", category: "view", label: "Open Controls Modal", inputType: "key", scope: "global" },
 ];
 
@@ -158,8 +161,11 @@ const SHARED_COMMON_BINDINGS = {
   "tool.paint": keyBind("Digit7", { shift: true }),
   "tool.select": keyBind("Digit8", { shift: true }),
 
-  "edit.rotate_yaw_cw": keyBind("KeyR"),
-  "edit.rotate_yaw_ccw": keyBind("KeyR", { shift: true }),
+  "edit.locked_eyedropper": keyBind("KeyR"),
+  "edit.toggle_build_targeting": keyBind("F3"),
+
+  "edit.rotate_yaw_cw": keyBind("KeyP"),
+  "edit.rotate_yaw_ccw": keyBind("KeyP", { shift: true }),
   "edit.rotate_pitch": keyBind("KeyT"),
   "edit.rotate_roll": keyBind("KeyG"),
   "edit.rotate_reset": keyBind("KeyG", { shift: true }),
@@ -172,6 +178,7 @@ const SHARED_COMMON_BINDINGS = {
   "view.slice_prev": keyBind("BracketLeft"),
   "view.slice_next": keyBind("BracketRight"),
   "view.toggle_render_mode": keyBind("KeyB"),
+  "view.toggle_movable_lamp": keyBind("KeyL", { alt: true }),
   "ui.open_controls": keyBind("Slash", { shift: true }),
 };
 
@@ -551,7 +558,7 @@ export class ControlSchemeManager {
       const rawText = this._storage.getItem(CONTROLS_STORAGE_KEY);
       if (!rawText) return false;
       const parsed = JSON.parse(rawText);
-      const migrated = parsed?.version === 1;
+      const migrated = parsed?.version === 1 || parsed?.version === 2;
       this._hydrateFromObject(parsed, false);
       if (migrated) {
         this.save();
@@ -596,8 +603,9 @@ export class ControlSchemeManager {
       return;
     }
     const isV1 = raw.version === 1;
+    const isPreV3 = raw.version === 1 || raw.version === 2;
     const isSupportedVersion =
-      raw.version === CONTROLS_SCHEMA_VERSION || isV1;
+      raw.version === CONTROLS_SCHEMA_VERSION || isPreV3;
 
     if (strict) {
       if (!isSupportedVersion) {
@@ -672,6 +680,27 @@ export class ControlSchemeManager {
                 !clean.shift &&
                 !clean.alt &&
                 !clean.meta
+              ) {
+                continue;
+              }
+              // Migrate unmodified v1/v2 R / Shift+R yaw rotation defaults cleanly to v3 P / Shift+P
+              // so returning users get zero conflicts with R = Quick Eyedropper (FtD standard).
+              if (
+                isPreV3 &&
+                ((action.id === "edit.rotate_yaw_cw" &&
+                  clean.kind === "key" &&
+                  clean.code === "KeyR" &&
+                  !clean.ctrl &&
+                  !clean.shift &&
+                  !clean.alt &&
+                  !clean.meta) ||
+                  (action.id === "edit.rotate_yaw_ccw" &&
+                    clean.kind === "key" &&
+                    clean.code === "KeyR" &&
+                    !clean.ctrl &&
+                    clean.shift &&
+                    !clean.alt &&
+                    !clean.meta))
               ) {
                 continue;
               }

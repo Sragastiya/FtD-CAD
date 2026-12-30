@@ -2563,18 +2563,20 @@ export class UIController {
       const toolActionLabel =
         editTool === "place"
           ? canDrag
-            ? "Place / Drag"
+            ? "Place / Box"
             : "Place"
           : editTool === "delete"
             ? canDrag
-              ? "Delete / Drag"
+              ? "Delete / Box"
               : "Delete"
             : editTool === "paint"
               ? canDrag
-                ? "Paint / Drag"
+                ? "Paint / Box"
                 : "Paint"
               : editTool === "select"
-                ? "Select"
+                ? canDrag
+                  ? "Select / Box"
+                  : "Select"
                 : editTool === "box_select"
                   ? "Box Select"
                   : "Tool";

@@ -452,6 +452,53 @@ export class VoxelRayIndex {
   }
 
   /**
+   * O(1) lookup for a visible block slot occupying integer local voxel (vx, vy, vz)
+   * on the given construct (handles multi-voxel footprints and overlap overflow).
+   */
+  getSlotAtVoxel(constructIndex, vx, vy, vz, { visibleFlags = null } = {}) {
+    const rec = this.constructs.get(constructIndex);
+    if (!rec || rec.blockCount <= 0) return -1;
+    if (
+      typeof vx !== "number" ||
+      typeof vy !== "number" ||
+      typeof vz !== "number" ||
+      !Number.isFinite(vx) ||
+      !Number.isFinite(vy) ||
+      !Number.isFinite(vz)
+    ) {
+      return -1;
+    }
+    const ix = Math.round(vx);
+    const iy = Math.round(vy);
+    const iz = Math.round(vz);
+    const cKey = packKey3(ix >> 4, iy >> 4, iz >> 4);
+    const chunk = rec.chunks.get(cKey);
+    if (!chunk) return -1;
+
+    const localIdx = ((ix & 15) << 8) | ((iy & 15) << 4) | (iz & 15);
+    const encoded = chunk[localIdx];
+    if (encoded === 0) return -1;
+
+    const firstSlot = encoded - 1;
+    if (!visibleFlags || visibleFlags[firstSlot] === 1) {
+      return firstSlot;
+    }
+
+    if (rec.overflow.size > 0) {
+      const extra = rec.overflow.get(packKey3(ix, iy, iz));
+      if (extra) {
+        for (let i = 0; i < extra.length; i += 1) {
+          const s = extra[i];
+          if (!visibleFlags || visibleFlags[s] === 1) {
+            return s;
+          }
+        }
+      }
+    }
+    return -1;
+  }
+
+  /**
    * Populate the spatial index from a full scene's constructs and instances.
    * Supports both raw scene `instances` payloads (with optional `instance_indices`)
    * and slot-indexed typed-array scenes (when `slotCapacity` + `aliveFlags` are passed).

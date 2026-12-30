@@ -31,6 +31,9 @@ import {
 } from "./controls.js";
 import { clearThumbnailCache } from "./block_thumbnails.js";
 import { HOTBAR_SLOT_COUNT, HotbarManager } from "./hotbar.js";
+import { LIGHTING_LIMITS, LightingManager } from "./lighting.js";
+import { BuildModeManager } from "./build_mode.js";
+import { normalizeBox } from "./selection_box.js";
 import {
   BlueprintSessionManager,
   buildBlueprintLintCacheKey,
@@ -63,6 +66,58 @@ const dom = {
   lintLegend: $("lint-legend"),
   toggleCom: $("toggle-com"),
   toggleGrid: $("toggle-grid"),
+  btnLighting: $("btn-lighting"),
+  lightingActiveDot: $("lighting-active-dot"),
+  lightingPopover: $("lighting-popover"),
+  btnLightingClose: $("btn-lighting-close"),
+  lightingSceneBrightness: $("lighting-scene-brightness"),
+  lightingSceneBrightnessNum: $("lighting-scene-brightness-num"),
+  lightingBackdropDark: $("lighting-backdrop-dark"),
+  lightingBackdropSlate: $("lighting-backdrop-slate"),
+  lightingBackdropBright: $("lighting-backdrop-bright"),
+  toggleMovableLamp: $("toggle-movable-lamp"),
+  lightingLampShortcutKbd: $("lighting-lamp-shortcut-kbd"),
+  lightingLampControls: $("lighting-lamp-controls"),
+  lightingModePoint: $("lighting-mode-point"),
+  lightingModeSun: $("lighting-mode-sun"),
+  lightingModeHeadlamp: $("lighting-mode-headlamp"),
+  lightingLampIntensity: $("lighting-lamp-intensity"),
+  lightingLampIntensityNum: $("lighting-lamp-intensity-num"),
+  lightingLampRangeRow: $("lighting-lamp-range-row"),
+  lightingLampRange: $("lighting-lamp-range"),
+  lightingLampRangeNum: $("lighting-lamp-range-num"),
+  lightingSwatchNeutral: $("lighting-swatch-neutral"),
+  lightingSwatchWarm: $("lighting-swatch-warm"),
+  lightingSwatchCool: $("lighting-swatch-cool"),
+  lightingSwatchAmber: $("lighting-swatch-amber"),
+  lightingLampColor: $("lighting-lamp-color"),
+  toggleLampGizmo: $("toggle-lamp-gizmo"),
+  btnLampToCamera: $("btn-lamp-to-camera"),
+  btnLampToSelection: $("btn-lamp-to-selection"),
+  btnLampResetPos: $("btn-lamp-reset-pos"),
+  lightingLampHint: $("lighting-lamp-hint"),
+  btnLightingReset: $("btn-lighting-reset"),
+  btnFtdBuildLock: $("btn-ftd-build-lock"),
+  viewportCrosshair: $("viewport-crosshair"),
+  buildLockBanner: $("build-lock-banner"),
+  buildLockModeLabel: $("build-lock-mode-label"),
+  buildLockCursorLabel: $("build-lock-cursor-label"),
+  buildLockHintLabel: $("build-lock-hint-label"),
+  btnMobileBoxActions: $("btn-mobile-box-actions"),
+  selectionBoxPanel: $("selection-box-panel"),
+  selBoxDims: $("sel-box-dims"),
+  selBoxSummary: $("sel-box-summary"),
+  selBoxMinX: $("sel-box-min-x"),
+  selBoxMinY: $("sel-box-min-y"),
+  selBoxMinZ: $("sel-box-min-z"),
+  selBoxMaxX: $("sel-box-max-x"),
+  selBoxMaxY: $("sel-box-max-y"),
+  selBoxMaxZ: $("sel-box-max-z"),
+  btnSelBoxFill: $("btn-sel-box-fill"),
+  btnSelBoxHollow: $("btn-sel-box-hollow"),
+  btnSelBoxDelete: $("btn-sel-box-delete"),
+  btnSelBoxPaint: $("btn-sel-box-paint"),
+  btnSelBoxDiscard: $("btn-sel-box-discard"),
   btnFpsLook: $("btn-fps-look"),
   btnControls: $("btn-controls"),
   btnResetCamera: $("btn-reset-camera"),
@@ -329,10 +384,13 @@ const state = {
   blockPickerArmedSlot: null,
   sessionConfirmOpen: false,
   sessionConfirmResolve: null,
+  lightingPopoverOpen: false,
 };
 
 const controlsManager = new ControlSchemeManager();
 const hotbarManager = new HotbarManager();
+const lightingManager = new LightingManager();
+const buildModeManager = new BuildModeManager();
 const session = new BlueprintSessionManager();
 const ui = new UIController(dom);
 
@@ -342,6 +400,12 @@ const viewport = new Viewport(dom.viewportWrap, {
   onEditClick: handleEditClick,
   onEditStroke: handleEditStroke,
   onCameraLookModeChange: handleCameraLookModeChange,
+  onLightDragStatusChange: handleLightDragStatusChange,
+  onPointerLockChange: handlePointerLockChange,
+  onPointerLockError: handlePointerLockError,
+  onKeyboardCursorChange: handleKeyboardCursorChange,
+  onCursorOrbitDistanceChange: (dist) => buildModeManager.setCursorOrbitDistance(dist),
+  onSelectionBoxChange: handleSelectionBoxChange,
 });
 
 const slicer = new Slicer(
@@ -439,6 +503,515 @@ function syncLegends() {
   ui.setArmourLegendVisible(showArmour);
   ui.setDiffLegendVisible(showDiff);
   ui.setLintLegendVisible(showLint);
+  syncViewportOverlayOffsets();
+}
+
+function syncViewportOverlayOffsets() {
+  const pane = dom.lightingPopover?.parentElement;
+  if (!pane) return;
+  const isNarrow =
+    typeof window !== "undefined" &&
+    typeof window.innerWidth === "number" &&
+    window.innerWidth <= 600;
+  const activeTopLegends = [dom.armourLegend, dom.lintLegend];
+  if (isNarrow) {
+    activeTopLegends.push(dom.diffLegend);
+  }
+  let topLegendHeight = 0;
+  for (const el of activeTopLegends) {
+    if (el && !el.classList.contains("hidden")) {
+      topLegendHeight = Math.max(topLegendHeight, el.offsetHeight || 0);
+    }
+  }
+  const allTopLegends = [dom.armourLegend, dom.lintLegend, dom.diffLegend];
+  let anyTopLegendHeight = 0;
+  for (const el of allTopLegends) {
+    if (el && !el.classList.contains("hidden")) {
+      anyTopLegendHeight = Math.max(anyTopLegendHeight, el.offsetHeight || 0);
+    }
+  }
+  const topPx = topLegendHeight > 0 ? Math.max(48, topLegendHeight + 20) : 12;
+  const bannerNeedsOffset =
+    anyTopLegendHeight > 0 && (isNarrow || (pane.clientWidth || 0) < 760);
+  pane.style.setProperty("--lighting-popover-top", `${topPx}px`);
+  pane.style.setProperty(
+    "--build-banner-top",
+    `${bannerNeedsOffset ? Math.max(48, anyTopLegendHeight + 18) : 12}px`
+  );
+
+  const dock = pane.querySelector(".viewport-bottom-dock");
+  if (dock) {
+    const dockH = Math.ceil(dock.getBoundingClientRect().height || 0);
+    if (dockH > 0) {
+      pane.style.setProperty("--viewport-dock-height", `${dockH}px`);
+    }
+  }
+}
+
+function setLightingPopoverOpen(open) {
+  const next = Boolean(open);
+  state.lightingPopoverOpen = next;
+  if (dom.lightingPopover) {
+    dom.lightingPopover.classList.toggle("hidden", !next);
+  }
+  if (dom.btnLighting) {
+    dom.btnLighting.setAttribute("aria-expanded", next ? "true" : "false");
+  }
+  if (next) {
+    syncViewportOverlayOffsets();
+  }
+}
+
+function syncLightingUi() {
+  const lState = lightingManager.getState();
+  const lamp = lState.lamp;
+  const isOrtho = viewport.getCameraMode() === "ortho2d";
+  const isHeadlamp = lamp.mode === "headlamp";
+  const isSun = lamp.mode === "sun";
+  const shortcutLabel = controlsManager.formatAction("view.toggle_movable_lamp", {
+    compact: true,
+  });
+
+  if (dom.btnLighting) {
+    dom.btnLighting.classList.toggle("active", lamp.enabled);
+    dom.btnLighting.title = `Viewport lighting & movable lamp (${shortcutLabel})`;
+  }
+  if (dom.lightingActiveDot) {
+    dom.lightingActiveDot.classList.toggle("hidden", !lamp.enabled);
+  }
+  if (dom.lightingLampShortcutKbd) {
+    dom.lightingLampShortcutKbd.textContent = shortcutLabel;
+  }
+
+  if (dom.lightingSceneBrightness) {
+    dom.lightingSceneBrightness.value = String(lState.sceneBrightness);
+  }
+  if (
+    dom.lightingSceneBrightnessNum &&
+    document.activeElement !== dom.lightingSceneBrightnessNum
+  ) {
+    dom.lightingSceneBrightnessNum.value = lState.sceneBrightness.toFixed(2);
+  }
+
+  const backdropBtns = [
+    dom.lightingBackdropDark,
+    dom.lightingBackdropSlate,
+    dom.lightingBackdropBright,
+  ];
+  for (const btn of backdropBtns) {
+    if (!btn) continue;
+    const active = btn.dataset.backdrop === lState.backdrop;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+  }
+
+  if (dom.toggleMovableLamp) {
+    dom.toggleMovableLamp.checked = lamp.enabled;
+  }
+  if (dom.lightingLampControls) {
+    dom.lightingLampControls.classList.toggle("is-disabled", !lamp.enabled);
+    dom.lightingLampControls.inert = !lamp.enabled;
+  }
+
+  const modeBtns = [
+    dom.lightingModePoint,
+    dom.lightingModeSun,
+    dom.lightingModeHeadlamp,
+  ];
+  for (const btn of modeBtns) {
+    if (!btn) continue;
+    const active = btn.dataset.lampMode === lamp.mode;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+  }
+
+  if (dom.lightingLampIntensity) {
+    dom.lightingLampIntensity.value = String(lamp.intensity);
+  }
+  if (
+    dom.lightingLampIntensityNum &&
+    document.activeElement !== dom.lightingLampIntensityNum
+  ) {
+    dom.lightingLampIntensityNum.value = lamp.intensity.toFixed(2);
+  }
+
+  if (dom.lightingLampRangeRow) {
+    dom.lightingLampRangeRow.classList.toggle("hidden", isSun);
+  }
+  if (dom.lightingLampRange) {
+    dom.lightingLampRange.value = String(lamp.range);
+  }
+  if (
+    dom.lightingLampRangeNum &&
+    document.activeElement !== dom.lightingLampRangeNum
+  ) {
+    dom.lightingLampRangeNum.value = String(lamp.range);
+  }
+
+  if (dom.lightingLampColor) {
+    dom.lightingLampColor.value = lamp.color;
+  }
+  const swatchBtns = [
+    dom.lightingSwatchNeutral,
+    dom.lightingSwatchWarm,
+    dom.lightingSwatchCool,
+    dom.lightingSwatchAmber,
+  ];
+  for (const btn of swatchBtns) {
+    if (!btn) continue;
+    btn.classList.toggle(
+      "active",
+      String(btn.dataset.lampColor || "").toLowerCase() === lamp.color
+    );
+  }
+
+  if (dom.toggleLampGizmo) {
+    dom.toggleLampGizmo.checked = lamp.showGizmo;
+    dom.toggleLampGizmo.disabled = !lamp.enabled || isHeadlamp || isOrtho;
+  }
+
+  const disablePosBtns = !lamp.enabled || isHeadlamp;
+  if (dom.btnLampToCamera) dom.btnLampToCamera.disabled = disablePosBtns;
+  if (dom.btnLampToSelection) dom.btnLampToSelection.disabled = disablePosBtns;
+  if (dom.btnLampResetPos) dom.btnLampResetPos.disabled = disablePosBtns;
+
+  if (dom.lightingLampHint) {
+    if (!lamp.enabled) {
+      dom.lightingLampHint.textContent =
+        "Movable lamp is off. Toggle on to spawn a movable light.";
+    } else if (isHeadlamp) {
+      dom.lightingLampHint.textContent =
+        "Headlamp follows the active camera automatically.";
+    } else if (isOrtho) {
+      dom.lightingLampHint.textContent =
+        "3D gizmo is hidden in 2D Ortho Slice (light stays active).";
+    } else if (!lamp.showGizmo) {
+      dom.lightingLampHint.textContent =
+        "3D gizmo hidden so CAD clicks pass straight through.";
+    } else {
+      dom.lightingLampHint.textContent =
+        "Drag 3D arrows or bulb directly (press X/Y/Z while dragging bulb to lock axis).";
+    }
+  }
+}
+
+function syncBuildLockUi() {
+  const bState = buildModeManager.getState();
+  const isEdit = state.appMode === "edit";
+  const isOrtho = viewport.getCameraMode() === "ortho2d";
+  const locked = bState.pointerLocked;
+  const active = bState.buildLockActive;
+  const mode = bState.targetingMode;
+  const f3Key = controlsManager.formatAction("edit.toggle_build_targeting", {
+    compact: true,
+  });
+  const pickKey = controlsManager.formatAction("edit.locked_eyedropper", {
+    compact: true,
+  });
+
+  if (dom.btnFtdBuildLock) {
+    dom.btnFtdBuildLock.classList.toggle("hidden", !isEdit);
+    dom.btnFtdBuildLock.disabled = !isEdit || isOrtho;
+    dom.btnFtdBuildLock.classList.toggle("active", active);
+    dom.btnFtdBuildLock.classList.toggle("is-locked", locked);
+    dom.btnFtdBuildLock.setAttribute("aria-pressed", active ? "true" : "false");
+    dom.btnFtdBuildLock.textContent = locked
+      ? `Locked · ${mode === "keyboard" ? "KB" : "Mouse"}`
+      : active
+        ? `Build Lock (${mode === "keyboard" ? "KB" : "Mouse"})`
+        : "Build Lock";
+    dom.btnFtdBuildLock.title = locked
+      ? `Pointer locked (${mode === "keyboard" ? "Keyboard 3D Cursor" : "Mouse Crosshair"}). MMB unlocks · ${f3Key} switches mode.`
+      : `Enter FtD Pointer-Locked Build Mode (LMB place, RMB delete, ${pickKey} pick, ${f3Key} Mouse/Keyboard, MMB unlock/re-lock).`;
+  }
+
+  if (dom.viewportCrosshair) {
+    dom.viewportCrosshair.classList.toggle(
+      "hidden",
+      !(isEdit && locked && mode === "mouse")
+    );
+  }
+
+  if (dom.buildLockBanner) {
+    dom.buildLockBanner.classList.toggle("hidden", !(isEdit && locked));
+  }
+  if (dom.buildLockModeLabel) {
+    dom.buildLockModeLabel.textContent =
+      mode === "keyboard" ? "Keyboard-Based (3D Cursor)" : "Mouse-Based (Crosshair)";
+  }
+  if (dom.buildLockCursorLabel) {
+    const showCoords = mode === "keyboard";
+    dom.buildLockCursorLabel.classList.toggle("hidden", !showCoords);
+    if (showCoords) {
+      const c = viewport.getKeyboardCursor();
+      dom.buildLockCursorLabel.textContent = `(${c[0]}, ${c[1]}, ${c[2]})`;
+    }
+  }
+  if (dom.buildLockHintLabel) {
+    dom.buildLockHintLabel.textContent =
+      mode === "keyboard"
+        ? `WASD Move Cursor · LMB Place · RMB Delete · ${pickKey} Pick · ${f3Key} Mouse · MMB Unlock`
+        : `LMB Place · RMB Delete · ${pickKey} Pick · ${f3Key} Keyboard · MMB Unlock`;
+  }
+}
+
+function handlePointerLockChange({ locked, targetingMode }) {
+  if (locked && state.lightingPopoverOpen) {
+    setLightingPopoverOpen(false);
+  }
+  buildModeManager.setPointerLocked(locked);
+  if (targetingMode === "mouse" || targetingMode === "keyboard") {
+    buildModeManager.setTargetingMode(targetingMode);
+  }
+  syncBuildLockUi();
+  syncSelectionBoxPanel();
+  if (locked) {
+    ui.setStatus(
+      `FtD Build Lock active (${targetingMode === "keyboard" ? "Keyboard 3D Cursor" : "Mouse Crosshair"}). MMB or Esc unlocks.`,
+      "info"
+    );
+  } else if (state.appMode === "edit" && buildModeManager.getState().buildLockActive) {
+    ui.setStatus(
+      "Cursor unlocked (click MMB on viewport to re-lock, or click Build Lock to exit).",
+      "info"
+    );
+  }
+}
+
+function handlePointerLockError() {
+  ui.setStatus(
+    "Pointer lock was blocked by the browser (if you just pressed Esc, wait a moment and click again).",
+    "error"
+  );
+}
+
+function handleKeyboardCursorChange(cursor) {
+  if (dom.buildLockCursorLabel && buildModeManager.getState().targetingMode === "keyboard") {
+    dom.buildLockCursorLabel.textContent = `(${cursor[0]}, ${cursor[1]}, ${cursor[2]})`;
+  }
+}
+
+function getActiveNormalizedSelectionBox() {
+  if (
+    state.appMode !== "edit" ||
+    !Array.isArray(state.editBoxCornerA) ||
+    !Array.isArray(state.editBoxCornerB)
+  ) {
+    return null;
+  }
+  return normalizeBox(state.editBoxCornerA, state.editBoxCornerB);
+}
+
+function syncSelectionBoxPanel() {
+  const box = getActiveNormalizedSelectionBox();
+  const visible = Boolean(box && state.activeWorkspace?.workspace_id);
+  const pointerLocked = buildModeManager.getState().pointerLocked;
+  if (dom.selectionBoxPanel) {
+    dom.selectionBoxPanel.classList.toggle("hidden", !visible);
+  }
+  if (dom.btnMobileBoxActions) {
+    dom.btnMobileBoxActions.classList.toggle("hidden", !visible || pointerLocked);
+    if (visible) {
+      dom.btnMobileBoxActions.textContent = `Box ${box.size[0]}×${box.size[1]}×${box.size[2]} · Actions`;
+    }
+  }
+  if (!visible) return;
+
+  if (dom.selBoxDims) {
+    dom.selBoxDims.textContent = `${box.size[0]}×${box.size[1]}×${box.size[2]}`;
+  }
+
+  const blockCount = viewport.countBlocksInBox(
+    state.editActiveConstructIndex,
+    box.min,
+    box.max
+  );
+  const constructs = state.activeWorkspace?.scene?.constructs || [];
+  const activeConstruct = constructs.find(
+    (c) => Number(c.construct_index) === Number(state.editActiveConstructIndex)
+  );
+  const cName = activeConstruct?.name || `Construct #${state.editActiveConstructIndex}`;
+  if (dom.selBoxSummary) {
+    dom.selBoxSummary.textContent = `${box.volume.toLocaleString()} voxel${box.volume === 1 ? "" : "s"} · ${blockCount.toLocaleString()} block${blockCount === 1 ? "" : "s"} inside · ${cName}`;
+  }
+
+  const coordPairs = [
+    [dom.selBoxMinX, box.min[0]],
+    [dom.selBoxMinY, box.min[1]],
+    [dom.selBoxMinZ, box.min[2]],
+    [dom.selBoxMaxX, box.max[0]],
+    [dom.selBoxMaxY, box.max[1]],
+    [dom.selBoxMaxZ, box.max[2]],
+  ];
+  for (const [el, val] of coordPairs) {
+    if (el && document.activeElement !== el) {
+      el.value = String(val);
+    }
+  }
+
+  const hasBlock = Boolean(state.editSelectedBlock?.guid);
+  if (dom.btnSelBoxFill) dom.btnSelBoxFill.disabled = !hasBlock;
+  if (dom.btnSelBoxHollow) dom.btnSelBoxHollow.disabled = !hasBlock;
+  if (dom.btnSelBoxDelete) dom.btnSelBoxDelete.disabled = blockCount === 0;
+  if (dom.btnSelBoxPaint) dom.btnSelBoxPaint.disabled = blockCount === 0;
+}
+
+function discardSelectionBox({ silent = false } = {}) {
+  const hadBox = Boolean(state.editBoxCornerA || state.editBoxCornerB);
+  state.editBoxCornerA = null;
+  state.editBoxCornerB = null;
+  ui.setEditRegionFeedback("");
+  syncEditChrome(false);
+  syncViewportEditConfig();
+  syncSelectionBoxPanel();
+  if (dom.inspectorContent?.classList.contains("hidden")) {
+    dom.inspectorPane?.classList.remove("inspector-open");
+  }
+  if (hadBox && !silent) {
+    ui.setStatus("Discarded selection box.", "info");
+  }
+  return hadBox;
+}
+
+function handleSelectionBoxChange({ cornerA, cornerB, source, finalized }) {
+  state.editBoxCornerA = Array.isArray(cornerA) ? cornerA.slice(0, 3) : null;
+  state.editBoxCornerB = Array.isArray(cornerB) ? cornerB.slice(0, 3) : null;
+  syncEditChrome(false);
+  syncSelectionBoxPanel();
+  if (finalized && state.editBoxCornerA && state.editBoxCornerB) {
+    const box = normalizeBox(state.editBoxCornerA, state.editBoxCornerB);
+    if (box && source !== "cancel_revert") {
+      ui.setStatus(
+        `Selection box ${box.size[0]}×${box.size[1]}×${box.size[2]} (${box.min.join(", ")})..(${box.max.join(", ")}). Use right panel to Fill, Hollow, Delete, Paint, or Discard.`,
+        "info"
+      );
+    }
+  }
+}
+
+async function runSelectionBoxAction(kind) {
+  if (state.appMode !== "edit") return;
+  const ws = state.activeWorkspace;
+  if (!ws?.workspace_id) {
+    ui.setStatus("Open a blueprint copy or start a New Blank craft first.", "warn");
+    return;
+  }
+  const box = getActiveNormalizedSelectionBox();
+  if (!box) return;
+  const mirror = getEditMirrorPayload();
+
+  if (kind === "delete") {
+    await executeEditorOp({
+      type: "delete_region",
+      construct_index: state.editActiveConstructIndex,
+      min_pos: box.min,
+      max_pos: box.max,
+      mirror,
+    });
+    syncSelectionBoxPanel();
+    return;
+  }
+
+  if (kind === "paint") {
+    await executeEditorOp({
+      type: "paint_region",
+      construct_index: state.editActiveConstructIndex,
+      min_pos: box.min,
+      max_pos: box.max,
+      color_index: state.editColorIndex,
+      mirror,
+    });
+    syncSelectionBoxPanel();
+    return;
+  }
+
+  if (kind === "fill" || kind === "hollow") {
+    if (!state.editSelectedBlock?.guid) {
+      ui.setStatus("Choose a block from the palette to fill the box.", "warn");
+      return;
+    }
+    await executeEditorOp({
+      type: "fill_box",
+      construct_index: state.editActiveConstructIndex,
+      min_pos: box.min,
+      max_pos: box.max,
+      guid: state.editSelectedBlock.guid,
+      rotation_index: state.editRotationIndex,
+      color_index: state.editColorIndex,
+      overwrite: Boolean(state.editOverwrite),
+      hollow: kind === "hollow",
+      mirror,
+    });
+    syncSelectionBoxPanel();
+  }
+}
+
+function handleLightDragStatusChange({ dragging, axisLock, source }) {
+  if (!dragging) {
+    return;
+  }
+  if (source === "bulb") {
+    const axisText = axisLock ? `Axis lock: ${axisLock.toUpperCase()}` : "Free plane";
+    ui.setStatus(
+      `Moving lamp (${axisText} · press X/Y/Z to lock axis, Esc to cancel).`,
+      "info"
+    );
+  }
+}
+
+function bindSliderAndNumberInput(rangeEl, numEl, { min, max, decimals, onCommit, getCurrent }) {
+  if (rangeEl) {
+    rangeEl.addEventListener("input", () => {
+      onCommit(Number(rangeEl.value));
+    });
+  }
+  if (numEl) {
+    let preEditValue = getCurrent();
+    let escapedEdit = false;
+    numEl.addEventListener("focus", () => {
+      preEditValue = getCurrent();
+      escapedEdit = false;
+      numEl.select();
+    });
+    numEl.addEventListener("input", () => {
+      const raw = numEl.value.trim();
+      if (!raw) return;
+      const num = Number(raw);
+      if (Number.isFinite(num) && num >= min && num <= max) {
+        onCommit(num);
+      }
+    });
+    const commitFormatted = () => {
+      if (escapedEdit) {
+        escapedEdit = false;
+        return;
+      }
+      const raw = numEl.value.trim();
+      const num = Number(raw);
+      if (raw !== "" && Number.isFinite(num)) {
+        onCommit(num);
+      }
+      const cur = getCurrent();
+      numEl.value = decimals > 0 ? cur.toFixed(decimals) : String(cur);
+    };
+    numEl.addEventListener("change", commitFormatted);
+    numEl.addEventListener("blur", commitFormatted);
+    numEl.addEventListener("keydown", (event) => {
+      if (event.code === "Enter") {
+        event.preventDefault();
+        commitFormatted();
+        numEl.blur();
+      } else if (event.code === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        escapedEdit = true;
+        onCommit(preEditValue);
+        const cur = getCurrent();
+        numEl.value = decimals > 0 ? cur.toFixed(decimals) : String(cur);
+        numEl.blur();
+      }
+    });
+  }
 }
 
 function syncSessionChrome() {
@@ -514,6 +1087,7 @@ function confirmDiscardDirtyIfNeeded(
 
   viewport.clearFlyKeys();
   viewport.cancelEditStroke();
+  viewport.exitBuildPointerLock();
   state.sessionConfirmOpen = true;
   dom.sessionConfirmModal?.classList.remove("hidden");
   dom.btnSessionConfirmCancel?.focus();
@@ -581,6 +1155,13 @@ function syncModeChrome() {
   dom.diffPanel?.classList.toggle("hidden", !isDiff);
   dom.lintPanel?.classList.toggle("hidden", !isLint);
   dom.editPanel?.classList.toggle("hidden", !isEdit);
+  if (!isEdit) {
+    viewport.exitBuildPointerLock();
+    buildModeManager.setBuildLockActive(false);
+    viewport.applyBuildModeConfig({ buildLockActive: false });
+  }
+  syncBuildLockUi();
+  syncSelectionBoxPanel();
 
   const inspectSections = document.querySelectorAll(".inspect-section");
   for (const sec of inspectSections) {
@@ -624,6 +1205,8 @@ function refreshControlsUi() {
         : "Configure keyboard & mouse controls";
   }
   refreshHotbarAndActiveBlock();
+  syncLightingUi();
+  syncBuildLockUi();
   if (state.blockPickerOpen) {
     ui.updateBlockPickerHotbarBadges(hotbarManager, controlsManager);
     renderOpenBlockPickerFooter();
@@ -738,6 +1321,7 @@ function openControlsModal() {
   state.capturingActionId = null;
   viewport.clearFlyKeys();
   viewport.cancelEditStroke();
+  viewport.exitBuildPointerLock();
   dom.controlsModal?.classList.remove("hidden");
   ui.setControlsModalStatus("", "info");
   renderOpenControlsModal();
@@ -1046,6 +1630,7 @@ function syncEditChrome(forceFilename = false) {
     boxCornerB: state.editBoxCornerB,
     forceFilename,
   });
+  syncSelectionBoxPanel();
 }
 
 function refreshHotbarAndActiveBlock() {
@@ -1085,6 +1670,7 @@ function selectEditBlock(item, { syncHotbar = true } = {}) {
   syncQuickSidebarPalette({ rebuild: false });
   refreshHotbarAndActiveBlock();
   syncViewportEditConfig();
+  syncSelectionBoxPanel();
 }
 
 function activateHotbarSlot(slotIndex, { fromClick = false } = {}) {
@@ -1128,6 +1714,8 @@ function activateHotbarSlot(slotIndex, { fromClick = false } = {}) {
 function handleHotbarSlotClear(slotIndex) {
   if (!hotbarManager.clearSlot(slotIndex)) return;
   refreshHotbarAndActiveBlock();
+  syncLightingUi();
+  syncBuildLockUi();
   if (state.blockPickerOpen) {
     ui.updateBlockPickerHotbarBadges(hotbarManager, controlsManager);
     renderOpenBlockPickerFooter();
@@ -1138,6 +1726,8 @@ function handleHotbarSlotClear(slotIndex) {
 function handleHotbarSwapSlots(fromIndex, toIndex) {
   if (!hotbarManager.swapSlots(fromIndex, toIndex)) return;
   refreshHotbarAndActiveBlock();
+  syncLightingUi();
+  syncBuildLockUi();
   if (state.blockPickerOpen) {
     ui.updateBlockPickerHotbarBadges(hotbarManager, controlsManager);
     renderOpenBlockPickerFooter();
@@ -1247,6 +1837,7 @@ async function hydrateHotbarSlots(seedCandidates = [], { allowSeeding = true } =
 
   refreshHotbarAndActiveBlock();
   syncViewportEditConfig();
+  syncSelectionBoxPanel();
 }
 
 function renderOpenBlockPickerFooter() {
@@ -1410,6 +2001,7 @@ function openBlockPickerModal({ armedSlot = null } = {}) {
   state.blockPickerHoveredItem = null;
   viewport.clearFlyKeys();
   viewport.cancelEditStroke();
+  viewport.exitBuildPointerLock();
   dom.blockPickerModal?.classList.remove("hidden");
   if (dom.blockPickerSearch) {
     dom.blockPickerSearch.value = state.blockPickerQuery;
@@ -1554,6 +2146,13 @@ function refreshVisibilityAndMetrics() {
 
 function handleSliceChange() {
   refreshVisibilityAndMetrics();
+  if (viewport.getCameraMode() === "ortho2d") {
+    viewport.exitBuildPointerLock();
+    buildModeManager.setBuildLockActive(false);
+    viewport.applyBuildModeConfig({ buildLockActive: false });
+  }
+  syncLightingUi();
+  syncBuildLockUi();
 }
 
 function getLintInstanceWorldCenter(instanceIndex) {
@@ -3862,10 +4461,9 @@ async function handleEditClick(info) {
         max_pos: maxPos,
         mirror,
       });
-      state.editBoxCornerA = null;
-      state.editBoxCornerB = null;
       syncEditChrome(false);
       syncViewportEditConfig();
+      syncSelectionBoxPanel();
       return;
     }
 
@@ -4535,9 +5133,241 @@ function wireControls() {
     viewport.setGridVisible(dom.toggleGrid.checked);
   });
 
+  dom.btnLighting?.addEventListener("click", () => {
+    setLightingPopoverOpen(!state.lightingPopoverOpen);
+  });
+
+  dom.btnLightingClose?.addEventListener("click", () => {
+    setLightingPopoverOpen(false);
+  });
+
+  bindSliderAndNumberInput(
+    dom.lightingSceneBrightness,
+    dom.lightingSceneBrightnessNum,
+    {
+      min: LIGHTING_LIMITS.sceneBrightness.min,
+      max: LIGHTING_LIMITS.sceneBrightness.max,
+      decimals: 2,
+      onCommit: (v) => lightingManager.setSceneBrightness(v),
+      getCurrent: () => lightingManager.getState().sceneBrightness,
+    }
+  );
+
+  for (const btn of [
+    dom.lightingBackdropDark,
+    dom.lightingBackdropSlate,
+    dom.lightingBackdropBright,
+  ]) {
+    btn?.addEventListener("click", () => {
+      lightingManager.setBackdrop(btn.dataset.backdrop);
+    });
+  }
+
+  dom.toggleMovableLamp?.addEventListener("change", () => {
+    const enabled = Boolean(dom.toggleMovableLamp.checked);
+    lightingManager.setLampEnabled(enabled);
+    ui.setStatus(
+      enabled
+        ? `Movable ${lightingManager.getState().lamp.mode} lamp spawned.`
+        : "Movable lamp turned off.",
+      "info"
+    );
+  });
+
+  for (const btn of [
+    dom.lightingModePoint,
+    dom.lightingModeSun,
+    dom.lightingModeHeadlamp,
+  ]) {
+    btn?.addEventListener("click", () => {
+      lightingManager.setLampMode(btn.dataset.lampMode);
+    });
+  }
+
+  bindSliderAndNumberInput(
+    dom.lightingLampIntensity,
+    dom.lightingLampIntensityNum,
+    {
+      min: LIGHTING_LIMITS.lampIntensity.min,
+      max: LIGHTING_LIMITS.lampIntensity.max,
+      decimals: 2,
+      onCommit: (v) => lightingManager.setLampIntensity(v),
+      getCurrent: () => lightingManager.getState().lamp.intensity,
+    }
+  );
+
+  bindSliderAndNumberInput(dom.lightingLampRange, dom.lightingLampRangeNum, {
+    min: LIGHTING_LIMITS.lampRange.min,
+    max: LIGHTING_LIMITS.lampRange.max,
+    decimals: 0,
+    onCommit: (v) => lightingManager.setLampRange(v),
+    getCurrent: () => lightingManager.getState().lamp.range,
+  });
+
+  for (const btn of [
+    dom.lightingSwatchNeutral,
+    dom.lightingSwatchWarm,
+    dom.lightingSwatchCool,
+    dom.lightingSwatchAmber,
+  ]) {
+    btn?.addEventListener("click", () => {
+      lightingManager.setLampColor(btn.dataset.lampColor);
+    });
+  }
+
+  dom.lightingLampColor?.addEventListener("input", () => {
+    lightingManager.setLampColor(dom.lightingLampColor.value);
+  });
+
+  dom.toggleLampGizmo?.addEventListener("change", () => {
+    lightingManager.setLampGizmoVisible(dom.toggleLampGizmo.checked);
+  });
+
+  dom.btnLampToCamera?.addEventListener("click", () => {
+    if (viewport.moveLampToCamera()) {
+      ui.setStatus("Moved lamp in front of camera.", "info");
+    }
+  });
+
+  dom.btnLampToSelection?.addEventListener("click", () => {
+    if (viewport.snapLampToSelection()) {
+      ui.setStatus("Snapped lamp to target.", "info");
+    }
+  });
+
+  dom.btnLampResetPos?.addEventListener("click", () => {
+    if (viewport.resetLampPosition()) {
+      ui.setStatus("Reset lamp position.", "info");
+    }
+  });
+
+  dom.btnLightingReset?.addEventListener("click", () => {
+    lightingManager.resetDefaults({ keepLampEnabled: false });
+    ui.setStatus("Reset viewport lighting to defaults.", "info");
+  });
+
+  lightingManager.subscribe((lState) => {
+    viewport.applyLightingState(lState);
+    syncLightingUi();
+  });
+
+  const viewportPaneEl = dom.lightingPopover?.parentElement;
+  const viewportDockEl = viewportPaneEl?.querySelector(".viewport-bottom-dock");
+  if (typeof ResizeObserver !== "undefined") {
+    const overlayObserver = new ResizeObserver(() => {
+      syncViewportOverlayOffsets();
+    });
+    if (viewportPaneEl) overlayObserver.observe(viewportPaneEl);
+    if (viewportDockEl) overlayObserver.observe(viewportDockEl);
+    if (dom.armourLegend) overlayObserver.observe(dom.armourLegend);
+    if (dom.diffLegend) overlayObserver.observe(dom.diffLegend);
+    if (dom.lintLegend) overlayObserver.observe(dom.lintLegend);
+  }
+
   dom.btnResetCamera?.addEventListener("click", () => {
     viewport.resetCamera();
   });
+
+  dom.btnFtdBuildLock?.addEventListener("click", () => {
+    if (state.appMode !== "edit") return;
+    if (viewport.getCameraMode() === "ortho2d") {
+      ui.setStatus("Exit 2D Ortho Slice to use Pointer-Locked Build Mode.", "info");
+      return;
+    }
+    const cur = buildModeManager.getState();
+    if (cur.pointerLocked) {
+      viewport.exitBuildPointerLock();
+      buildModeManager.setBuildLockActive(false);
+      viewport.applyBuildModeConfig({ buildLockActive: false });
+      syncBuildLockUi();
+    } else if (cur.buildLockActive) {
+      buildModeManager.setBuildLockActive(false);
+      viewport.applyBuildModeConfig({ buildLockActive: false });
+      syncBuildLockUi();
+      ui.setStatus("Exited FtD Build Lock mode (MMB restored to Eyedropper).", "info");
+    } else {
+      buildModeManager.setBuildLockActive(true);
+      viewport.applyBuildModeConfig(buildModeManager.getState());
+      viewport.requestBuildPointerLock();
+      syncBuildLockUi();
+    }
+  });
+
+  buildModeManager.subscribe((bState) => {
+    viewport.applyBuildModeConfig(bState);
+    syncBuildLockUi();
+  });
+
+  dom.btnSelBoxFill?.addEventListener("click", () => {
+    runSelectionBoxAction("fill");
+  });
+  dom.btnSelBoxHollow?.addEventListener("click", () => {
+    runSelectionBoxAction("hollow");
+  });
+  dom.btnSelBoxDelete?.addEventListener("click", () => {
+    runSelectionBoxAction("delete");
+  });
+  dom.btnSelBoxPaint?.addEventListener("click", () => {
+    runSelectionBoxAction("paint");
+  });
+  dom.btnSelBoxDiscard?.addEventListener("click", () => {
+    discardSelectionBox();
+  });
+  dom.btnMobileBoxActions?.addEventListener("click", () => {
+    dom.inspectorPane?.classList.add("inspector-open");
+  });
+
+  const parseIntInputOrFallback = (el, fallback) => {
+    const raw = el?.value?.trim() ?? "";
+    if (raw === "") return fallback;
+    const n = Number(raw);
+    return Number.isFinite(n) ? Math.round(n) : fallback;
+  };
+
+  const commitSelectionBoxCoordInputs = () => {
+    const cur = getActiveNormalizedSelectionBox();
+    if (!cur) return;
+    const min = [
+      parseIntInputOrFallback(dom.selBoxMinX, cur.min[0]),
+      parseIntInputOrFallback(dom.selBoxMinY, cur.min[1]),
+      parseIntInputOrFallback(dom.selBoxMinZ, cur.min[2]),
+    ];
+    const max = [
+      parseIntInputOrFallback(dom.selBoxMaxX, cur.max[0]),
+      parseIntInputOrFallback(dom.selBoxMaxY, cur.max[1]),
+      parseIntInputOrFallback(dom.selBoxMaxZ, cur.max[2]),
+    ];
+    const norm = normalizeBox(min, max);
+    if (!norm) return;
+    state.editBoxCornerA = norm.min.slice();
+    state.editBoxCornerB = norm.max.slice();
+    syncEditChrome(false);
+    syncViewportEditConfig();
+    syncSelectionBoxPanel();
+  };
+
+  for (const inputEl of [
+    dom.selBoxMinX,
+    dom.selBoxMinY,
+    dom.selBoxMinZ,
+    dom.selBoxMaxX,
+    dom.selBoxMaxY,
+    dom.selBoxMaxZ,
+  ]) {
+    inputEl?.addEventListener("change", commitSelectionBoxCoordInputs);
+    inputEl?.addEventListener("keydown", (event) => {
+      if (event.code === "Enter") {
+        event.preventDefault();
+        commitSelectionBoxCoordInputs();
+        inputEl.blur();
+      } else if (event.code === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        syncSelectionBoxPanel();
+        inputEl.blur();
+      }
+    });
+  }
 
   dom.btnFpsLook?.addEventListener("click", () => {
     const mode = viewport.toggleCameraLookMode();
@@ -5026,6 +5856,40 @@ function wireControls() {
       return;
     }
 
+    // Intercept X/Y/Z axis-lock and Esc while direct-dragging the movable lamp bulb
+    if (viewport.handleLightDragKeyDown(event)) {
+      if (event.code === "Escape") {
+        ui.setStatus("Cancelled lamp move.", "info");
+      }
+      return;
+    }
+
+    // D18: Arrow keys + PageUp/PageDown nudge active 3D selection box (1m plain, 5m with Shift)
+    if (
+      state.appMode === "edit" &&
+      !viewport.isPointerLocked() &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      (event.code === "ArrowUp" ||
+        event.code === "ArrowDown" ||
+        event.code === "ArrowLeft" ||
+        event.code === "ArrowRight" ||
+        event.code === "PageUp" ||
+        event.code === "PageDown") &&
+      state.editBoxCornerA &&
+      state.editBoxCornerB
+    ) {
+      if (
+        viewport.nudgeSelectionBoxByKey(event.code, {
+          shift: event.shiftKey,
+          alt: event.altKey,
+        })
+      ) {
+        event.preventDefault();
+        return;
+      }
+    }
+
     // Track continuous fly-camera keys (allow bare Ctrl/Meta if explicitly bound to a fly hold action,
     // while still blocking Ctrl+C/Ctrl+Z/Ctrl+W chords from triggering non-modifier fly keys)
     const isBoundFlyKey = controlsManager.isFlyKeyCode(event.code);
@@ -5036,7 +5900,7 @@ function wireControls() {
       if (FLY_PREVENT_DEFAULT_CODES.has(event.code)) {
         event.preventDefault();
       }
-      viewport.handleFlyKeyDown(event.code);
+      viewport.handleFlyKeyDown(event.code, { repeat: event.repeat });
       if (
         !controlsManager.matchKeyAction(event, { appMode: state.appMode })
       ) {
@@ -5045,19 +5909,29 @@ function wireControls() {
     }
 
     if (event.code === "Escape") {
+      if (viewport.cancelLightDrag({ revert: true })) {
+        event.preventDefault();
+        ui.setStatus("Cancelled lamp move.", "info");
+        return;
+      }
+      if (viewport.cancelBoxDrag({ revert: true })) {
+        event.preventDefault();
+        ui.setStatus("Cancelled selection box resize/move.", "info");
+        return;
+      }
       if (viewport.cancelEditStroke()) {
         event.preventDefault();
         ui.setStatus("Cancelled continuous edit stroke.", "info");
         return;
       }
+      if (state.lightingPopoverOpen) {
+        event.preventDefault();
+        setLightingPopoverOpen(false);
+        return;
+      }
       if (state.appMode === "edit" && (state.editBoxCornerA || state.editBoxCornerB)) {
         event.preventDefault();
-        state.editBoxCornerA = null;
-        state.editBoxCornerB = null;
-        ui.setEditRegionFeedback("");
-        syncEditChrome(false);
-        syncViewportEditConfig();
-        ui.setStatus("Cleared box selection.", "info");
+        discardSelectionBox();
       }
       return;
     }
@@ -5105,6 +5979,16 @@ function wireControls() {
       case "view.toggle_render_mode":
         toggleRenderMode();
         break;
+      case "view.toggle_movable_lamp": {
+        const enabled = lightingManager.toggleLamp();
+        ui.setStatus(
+          enabled
+            ? `Movable ${lightingManager.getState().lamp.mode} lamp spawned.`
+            : "Movable lamp turned off.",
+          "info"
+        );
+        break;
+      }
       case "ui.open_controls":
         openControlsModal();
         break;
@@ -5150,6 +6034,22 @@ function wireControls() {
         break;
       case "tool.select":
         setActiveEditTool("select");
+        break;
+      case "edit.toggle_build_targeting": {
+        const nextMode = buildModeManager.toggleTargetingMode();
+        syncBuildLockUi();
+        ui.setStatus(
+          nextMode === "keyboard"
+            ? "Build targeting: Keyboard-Based (3D voxel cursor)."
+            : "Build targeting: Mouse-Based (crosshair).",
+          "info"
+        );
+        break;
+      }
+      case "edit.locked_eyedropper":
+        if (!viewport.triggerEyedropperAction()) {
+          ui.setStatus("Aim at a block to pick it with Eyedropper.", "info");
+        }
         break;
       case "edit.rotate_yaw_cw":
         rotateEditSelection("y", 1);
@@ -5280,6 +6180,12 @@ async function init() {
   ui.populateEditColorSelector(null, 0);
   syncEditChrome(false);
   refreshControlsUi();
+  viewport.applyLightingState(lightingManager.getState());
+  viewport.applyBuildModeConfig(buildModeManager.getState());
+  syncLightingUi();
+  syncBuildLockUi();
+  syncSelectionBoxPanel();
+  syncViewportOverlayOffsets();
   ui.setStatusMetrics(
     0,
     0,

@@ -24,6 +24,8 @@
         <select id="color-mode-select" aria-label="Viewport color mode"><option value="paint">Paint</option><option value="lod">LOD</option><option value="category">Category</option><option value="armour">Armor Class</option><option value="diff" hidden>Diff Status</option><option value="lint" hidden>Lint Severity</option></select>
         <label class="check-control" for="toggle-com"><input id="toggle-com" type="checkbox" /> <span>Center of mass</span></label>
         <label class="check-control" for="toggle-grid"><input id="toggle-grid" type="checkbox" checked /> <span>Grid</span></label>
+        <button id="btn-lighting" class="button button-secondary lighting-btn" type="button" aria-expanded="false" aria-controls="lighting-popover" title="Viewport lighting &amp; movable lamp (Alt+L)">Lighting<span id="lighting-active-dot" class="lighting-active-dot hidden" aria-hidden="true"></span></button>
+        <button id="btn-ftd-build-lock" class="button button-secondary build-lock-btn hidden" type="button" aria-pressed="false" title="Enter FtD Pointer-Locked Build Mode (MMB unlocks, F3 switches Mouse/Keyboard)">Build Lock</button>
         <button id="btn-fps-look" class="button button-secondary" type="button" aria-pressed="false" title="Toggle FPS mouse-look mode">FPS Look</button>
         <button id="btn-controls" class="button button-secondary" type="button" title="Configure keyboard &amp; mouse controls">Controls</button>
         <button id="btn-reset-camera" class="button button-icon" type="button" aria-label="Reset camera" title="Reset camera (Home)">⌖</button>
@@ -180,6 +182,21 @@
 
       <main class="viewport-pane" aria-label="Blueprint viewport">
         <div id="viewport-canvas-wrap" class="viewport-canvas-wrap"></div>
+        <div id="viewport-crosshair" class="viewport-crosshair hidden" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" focusable="false">
+            <line x1="12" y1="3" x2="12" y2="9" />
+            <line x1="12" y1="15" x2="12" y2="21" />
+            <line x1="3" y1="12" x2="9" y2="12" />
+            <line x1="15" y1="12" x2="21" y2="12" />
+            <circle cx="12" cy="12" r="1.4" />
+          </svg>
+        </div>
+        <div id="build-lock-banner" class="build-lock-banner hidden" role="status" aria-live="polite">
+          <strong id="build-lock-mode-label" class="build-lock-mode-label">Mouse-Based</strong>
+          <span id="build-lock-cursor-label" class="build-lock-cursor-label hidden"></span>
+          <span id="build-lock-hint-label" class="build-lock-hint-label">LMB Place · RMB Delete · R Pick · F3 Switch · MMB Unlock</span>
+        </div>
+        <button id="btn-mobile-box-actions" class="button button-primary mobile-box-chip hidden" type="button">Selection Box</button>
         <div id="viewport-overlay-empty" class="viewport-overlay-empty">
           <div class="empty-glyph" aria-hidden="true">◇</div>
           <h2>Ready to inspect</h2>
@@ -209,6 +226,76 @@
           <span class="legend-item"><i class="legend-swatch" style="background:#38c7f5"></i>Info</span>
           <span class="legend-item"><i class="legend-swatch" style="background:#5c6b80"></i>Healthy</span>
         </div>
+        <section id="lighting-popover" class="lighting-popover hidden" role="region" aria-label="Viewport lighting controls">
+          <div class="lighting-popover-header">
+            <div>
+              <div class="section-kicker">VIEWPORT LIGHTING</div>
+              <h2 class="lighting-popover-title">Scene &amp; Movable Lamp</h2>
+            </div>
+            <button id="btn-lighting-close" class="button button-icon lighting-close-btn" type="button" aria-label="Close lighting controls" title="Close (Esc)">×</button>
+          </div>
+          <div class="lighting-section">
+            <div class="lighting-row-label">
+              <label for="lighting-scene-brightness">Scene brightness</label>
+              <input id="lighting-scene-brightness-num" class="lighting-num-input" type="number" min="0.4" max="2.0" step="0.01" value="1.00" aria-label="Scene brightness numeric value" />
+            </div>
+            <input id="lighting-scene-brightness" class="lighting-slider" type="range" min="0.4" max="2.0" step="0.05" value="1.0" aria-label="Scene brightness" />
+            <div class="lighting-row-label lighting-sub-row"><span>Backdrop</span></div>
+            <div class="lighting-segmented" role="group" aria-label="Viewport backdrop preset">
+              <button id="lighting-backdrop-dark" class="lighting-seg-btn active" type="button" data-backdrop="dark" aria-pressed="true">Dark</button>
+              <button id="lighting-backdrop-slate" class="lighting-seg-btn" type="button" data-backdrop="slate" aria-pressed="false">Slate</button>
+              <button id="lighting-backdrop-bright" class="lighting-seg-btn" type="button" data-backdrop="bright" aria-pressed="false">Bright</button>
+            </div>
+          </div>
+          <div class="lighting-section">
+            <label class="check-control lighting-master-toggle" for="toggle-movable-lamp">
+              <input id="toggle-movable-lamp" type="checkbox" />
+              <span>Spawn movable lamp <kbd id="lighting-lamp-shortcut-kbd" class="lighting-kbd">Alt+L</kbd></span>
+            </label>
+            <div id="lighting-lamp-controls" class="lighting-lamp-controls is-disabled">
+              <div class="lighting-segmented" role="group" aria-label="Movable lamp mode">
+                <button id="lighting-mode-point" class="lighting-seg-btn active" type="button" data-lamp-mode="point" aria-pressed="true">Point</button>
+                <button id="lighting-mode-sun" class="lighting-seg-btn" type="button" data-lamp-mode="sun" aria-pressed="false">Sun</button>
+                <button id="lighting-mode-headlamp" class="lighting-seg-btn" type="button" data-lamp-mode="headlamp" aria-pressed="false">Headlamp</button>
+              </div>
+              <div class="lighting-row-label">
+                <label for="lighting-lamp-intensity">Intensity</label>
+                <input id="lighting-lamp-intensity-num" class="lighting-num-input" type="number" min="0.2" max="6.0" step="0.05" value="2.40" aria-label="Lamp intensity numeric value" />
+              </div>
+              <input id="lighting-lamp-intensity" class="lighting-slider" type="range" min="0.2" max="6.0" step="0.1" value="2.4" aria-label="Lamp intensity" />
+              <div id="lighting-lamp-range-row" class="lighting-range-group">
+                <div class="lighting-row-label">
+                  <label for="lighting-lamp-range">Range (m)</label>
+                  <input id="lighting-lamp-range-num" class="lighting-num-input" type="number" min="10" max="400" step="1" value="90" aria-label="Lamp range in meters" />
+                </div>
+                <input id="lighting-lamp-range" class="lighting-slider" type="range" min="10" max="400" step="5" value="90" aria-label="Lamp range" />
+              </div>
+              <div class="lighting-color-row">
+                <span class="lighting-color-label">Color</span>
+                <div class="lighting-swatches" role="group" aria-label="Lamp color presets">
+                  <button id="lighting-swatch-neutral" class="lighting-swatch-btn" type="button" data-lamp-color="#ffffff" title="Neutral white (#ffffff)" style="background:#ffffff"></button>
+                  <button id="lighting-swatch-warm" class="lighting-swatch-btn active" type="button" data-lamp-color="#fff7e8" title="Warm white (#fff7e8)" style="background:#fff7e8"></button>
+                  <button id="lighting-swatch-cool" class="lighting-swatch-btn" type="button" data-lamp-color="#cfe4ff" title="Cool daylight (#cfe4ff)" style="background:#cfe4ff"></button>
+                  <button id="lighting-swatch-amber" class="lighting-swatch-btn" type="button" data-lamp-color="#ffd27d" title="Warm amber (#ffd27d)" style="background:#ffd27d"></button>
+                </div>
+                <input id="lighting-lamp-color" class="lighting-color-input" type="color" value="#fff7e8" aria-label="Custom lamp color" />
+              </div>
+              <label class="check-control lighting-gizmo-check" for="toggle-lamp-gizmo">
+                <input id="toggle-lamp-gizmo" type="checkbox" checked />
+                <span>Show 3D gizmo</span>
+              </label>
+              <div class="lighting-quick-actions">
+                <button id="btn-lamp-to-camera" class="button button-secondary lighting-mini-btn" type="button" title="Move lamp in front of camera">To Camera</button>
+                <button id="btn-lamp-to-selection" class="button button-secondary lighting-mini-btn" type="button" title="Snap lamp to selected block or orbit target">To Target</button>
+                <button id="btn-lamp-reset-pos" class="button button-secondary lighting-mini-btn" type="button" title="Reset lamp position">Reset Pos</button>
+              </div>
+              <div id="lighting-lamp-hint" class="lighting-hint">Drag 3D arrows or bulb directly (press X/Y/Z while dragging bulb to lock axis).</div>
+            </div>
+          </div>
+          <div class="lighting-popover-footer">
+            <button id="btn-lighting-reset" class="button button-secondary lighting-mini-btn" type="button">Reset defaults</button>
+          </div>
+        </section>
         <div class="viewport-bottom-dock">
           <div id="cad-hotbar" class="cad-hotbar hidden" role="toolbar" aria-label="CAD block hotbar">
             <div id="cad-hotbar-slots" class="cad-hotbar-slots"></div>
@@ -235,6 +322,31 @@
       </main>
 
       <aside class="sidebar sidebar-right" aria-label="Block inspector">
+        <section id="selection-box-panel" class="selection-box-panel hidden" aria-label="3D selection box actions">
+          <div class="selection-box-head">
+            <div>
+              <div class="section-kicker">3D SELECTION BOX</div>
+              <h2 class="selection-box-title">Selection Box <span id="sel-box-dims" class="badge badge-ok">1×1×1</span></h2>
+            </div>
+            <button id="btn-sel-box-discard" class="button button-secondary selection-box-discard" type="button" title="Discard selection box (Esc)">Discard</button>
+          </div>
+          <div id="sel-box-summary" class="selection-box-summary"></div>
+          <div class="selection-box-coords" aria-label="Selection box bounds">
+            <label class="sel-coord-field" for="sel-box-min-x"><span>Min X</span><input id="sel-box-min-x" type="number" step="1" value="0" /></label>
+            <label class="sel-coord-field" for="sel-box-min-y"><span>Min Y</span><input id="sel-box-min-y" type="number" step="1" value="0" /></label>
+            <label class="sel-coord-field" for="sel-box-min-z"><span>Min Z</span><input id="sel-box-min-z" type="number" step="1" value="0" /></label>
+            <label class="sel-coord-field" for="sel-box-max-x"><span>Max X</span><input id="sel-box-max-x" type="number" step="1" value="0" /></label>
+            <label class="sel-coord-field" for="sel-box-max-y"><span>Max Y</span><input id="sel-box-max-y" type="number" step="1" value="0" /></label>
+            <label class="sel-coord-field" for="sel-box-max-z"><span>Max Z</span><input id="sel-box-max-z" type="number" step="1" value="0" /></label>
+          </div>
+          <div class="selection-box-actions">
+            <button id="btn-sel-box-fill" class="button button-primary" type="button">Fill Box</button>
+            <button id="btn-sel-box-hollow" class="button button-secondary" type="button">Hollow Box</button>
+            <button id="btn-sel-box-delete" class="button button-danger" type="button">Delete Box</button>
+            <button id="btn-sel-box-paint" class="button button-secondary" type="button">Paint Box</button>
+          </div>
+          <div class="selection-box-hint">Drag face knobs to extend · Drag amber center or press Arrows (1m / Shift 5m, Alt+Up/Down or PgUp/PgDn vertical) to move · Esc discards.</div>
+        </section>
         <div class="inspector-header"><div><div class="section-kicker">SELECTION</div><h2>Block inspector</h2></div><button id="btn-close-inspector" class="button button-icon inspector-close" type="button" aria-label="Close inspector" title="Close inspector">×</button></div>
         <div id="inspector-empty" class="inspector-empty"><span class="inspector-empty-icon" aria-hidden="true">◉</span><p>Click any block in 3D or 2D slice view to inspect.</p></div>
         <div id="inspector-content" class="inspector-content hidden"></div>
