@@ -149,7 +149,8 @@ def _subdivide_triangle(
 def _get_box_asset(size_neg: tuple[int, int, int], size_pos: tuple[int, int, int]) -> _MeshRenderAsset:
     """Build a 1m-subdivided box asset with creases strictly on outer silhouette edges."""
     key = (size_neg[0], size_neg[1], size_neg[2], size_pos[0], size_pos[1], size_pos[2])
-    cached = _BOX_ASSET_CACHE.get(key)
+    with _RENDER_CACHE_LOCK:
+        cached = _BOX_ASSET_CACHE.get(key)
     if cached is not None:
         return cached
 
@@ -208,8 +209,9 @@ def _get_box_asset(size_neg: tuple[int, int, int], size_pos: tuple[int, int, int
             add_quad((xb, ya, z_min), (xa, ya, z_min), (xa, yb, z_min), (xb, yb, z_min), (0.0, 0.0, -1.0), at_y0, at_x0, at_y1, at_x1)
 
     asset = _MeshRenderAsset(triangles=tuple(tris), is_closed_manifold=True, triangle_count=len(tris))
-    if len(_BOX_ASSET_CACHE) < 128:
-        _BOX_ASSET_CACHE[key] = asset
+    with _RENDER_CACHE_LOCK:
+        if len(_BOX_ASSET_CACHE) < 128:
+            _BOX_ASSET_CACHE[key] = asset
     return asset
 
 
@@ -409,6 +411,7 @@ def _extract_mesh_blocks(
     lint_u8: dict[int, tuple[int, int, int]],
     ghost_rgb: tuple[int, int, int],
     is_record_decoration: Any,
+    allowed_diff_constructs: set[int] | None = None,
 ) -> tuple[list[_MeshBlockInstance], bool]:
     """Extract construct-local blocks with O(N) index lookup and priority-aware opaque culling."""
     if catalog is None:
@@ -416,6 +419,18 @@ def _extract_mesh_blocks(
 
     raw_blocks: list[_MeshBlockInstance] = []
     has_resolvable_obj = False
+    obj_exists_by_guid: dict[str, bool] = {}
+
+    def _check_mesh_exists(mesh_obj: Any) -> bool:
+        if mesh_obj is None or not mesh_obj.obj_path:
+            return False
+        m_guid = getattr(mesh_obj, "guid", None) or mesh_obj.obj_path
+        cached = obj_exists_by_guid.get(m_guid)
+        if cached is not None:
+            return cached
+        exists = os.path.isfile(mesh_obj.obj_path)
+        obj_exists_by_guid[m_guid] = exists
+        return exists
 
     if overlay == "diff" and loaded_diff is not None:
         c_transforms: dict[int, tuple[Vec3, Quat]] = {}
@@ -436,7 +451,10 @@ def _extract_mesh_blocks(
         dc_indices = diff_inst.get("construct_indices") or []
         for idx, detail in enumerate(loaded_diff.block_details):
             dc_idx = int(dc_indices[idx]) if idx < len(dc_indices) else 0
-            if construct_index is not None and dc_idx != construct_index:
+            if allowed_diff_constructs is not None:
+                if dc_idx not in allowed_diff_constructs:
+                    continue
+            elif construct_index is not None and dc_idx != construct_index:
                 continue
             ref = detail.target_block or detail.base_block
             if not ref:
@@ -457,7 +475,7 @@ def _extract_mesh_blocks(
             sn = tuple(int(v) for v in (item.size_neg if item else ref.get("size_neg") or (0, 0, 0)))
             sp = tuple(int(v) for v in (item.size_pos if item else ref.get("size_pos") or (0, 0, 0)))
             mesh = catalog.get_mesh(item.mesh_guid) if (item and item.mesh_guid) else None
-            if mesh is not None and mesh.obj_path and os.path.isfile(mesh.obj_path):
+            if not has_resolvable_obj and _check_mesh_exists(mesh):
                 has_resolvable_obj = True
             is_struct = bool(item and (item.category == "Core_Structural" or item.flags.get("structural_component")))
             raw_blocks.append(
@@ -525,7 +543,7 @@ def _extract_mesh_blocks(
                     mesh_guid = rec.mesh_guid
 
                 mesh = catalog.get_mesh(mesh_guid) if mesh_guid else None
-                if not has_resolvable_obj and mesh is not None and mesh.obj_path and os.path.isfile(mesh.obj_path):
+                if not has_resolvable_obj and _check_mesh_exists(mesh):
                     has_resolvable_obj = True
 
                 inst_i = cb_to_inst.get((ci, bi), -1)
@@ -592,10 +610,22 @@ def _extract_mesh_blocks(
     # Priority-aware conservative opaque-box 6-neighbor culling on axis-aligned constructs
     opaque_occ: dict[tuple[int, int, int], int] = {}
     occ_get = opaque_occ.get
-    for blk in raw_blocks:
-        if not (blk.is_full_opaque_box and blk.is_identity_construct):
+    cached_voxels: list[list[tuple[int, int, int]] | None] = [None] * len(raw_blocks)
+    for b_idx, blk in enumerate(raw_blocks):
+        if not blk.is_identity_construct:
             continue
-        for vox in _block_occupied_voxels(blk.local_pos, blk.blr, blk.size_neg, blk.size_pos, blk.world_pos):
+        if blk.size_neg == (0, 0, 0) and blk.size_pos == (0, 0, 0):
+            vox_list = [(
+                int(round(blk.world_pos[0] + blk.local_pos[0])),
+                int(round(blk.world_pos[1] + blk.local_pos[1])),
+                int(round(blk.world_pos[2] + blk.local_pos[2])),
+            )]
+        else:
+            vox_list = _block_occupied_voxels(blk.local_pos, blk.blr, blk.size_neg, blk.size_pos, blk.world_pos)
+        cached_voxels[b_idx] = vox_list
+        if not blk.is_full_opaque_box:
+            continue
+        for vox in vox_list:
             prev = occ_get(vox)
             if prev is None or blk.prio > prev:
                 opaque_occ[vox] = blk.prio
@@ -604,11 +634,11 @@ def _extract_mesh_blocks(
         return raw_blocks, has_resolvable_obj
 
     visible: list[_MeshBlockInstance] = []
-    for blk in raw_blocks:
-        if not blk.is_identity_construct:
+    for b_idx, blk in enumerate(raw_blocks):
+        voxels = cached_voxels[b_idx]
+        if voxels is None:
             visible.append(blk)
             continue
-        voxels = _block_occupied_voxels(blk.local_pos, blk.blr, blk.size_neg, blk.size_pos, blk.world_pos)
         buried = True
         for vx, vy, vz in voxels:
             p = blk.prio
@@ -942,31 +972,86 @@ def _clip_poly_plane(
     return out
 
 
+def _clip_poly_2d_rect(
+    pts: list[tuple[float, float]],
+    edges: list[bool],
+    u_lo: float,
+    u_hi: float,
+    v_lo: float,
+    v_hi: float,
+) -> tuple[list[tuple[float, float]], list[bool]]:
+    """Sutherland-Hodgman clip a 2D polygon with per-edge flags against [u_lo, u_hi] x [v_lo, v_hi]."""
+    cur = list(zip(pts, edges))
+    for axis, bound, keep_ge in (
+        (0, u_lo, True),
+        (0, u_hi, False),
+        (1, v_lo, True),
+        (1, v_hi, False),
+    ):
+        if not cur:
+            return [], []
+        nxt: list[tuple[tuple[float, float], bool]] = []
+        n = len(cur)
+        for i in range(n):
+            a, ea = cur[i]
+            b, _ = cur[(i + 1) % n]
+            va = a[axis] - bound
+            vb = b[axis] - bound
+            in_a = va >= -1e-9 if keep_ge else va <= 1e-9
+            in_b = vb >= -1e-9 if keep_ge else vb <= 1e-9
+            if in_a and in_b:
+                nxt.append((a, ea))
+            elif in_a and not in_b:
+                nxt.append((a, ea))
+                denom = va - vb
+                if abs(denom) > 1e-12:
+                    t = va / denom
+                    nxt.append(((a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])), False))
+            elif not in_a and in_b:
+                denom = va - vb
+                if abs(denom) > 1e-12:
+                    t = va / denom
+                    nxt.append(((a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])), ea))
+        cur = nxt
+    if len(cur) < 3:
+        return [], []
+    return [p for p, _ in cur], [e for _, e in cur]
+
+
 def _chain_cut_segments(
     segments: list[tuple[tuple[float, float], tuple[float, float]]],
 ) -> list[list[tuple[float, float]]]:
-    """Chain 2D cut-plane segments into closed polygon loops."""
+    """Chain 2D cut-plane segments into closed polygon loops, deduplicating undirected edges."""
     if len(segments) < 3:
         return []
 
     def q2(pt: tuple[float, float]) -> tuple[int, int]:
         return (int(round(pt[0] * 10000.0)), int(round(pt[1] * 10000.0)))
 
-    adj: dict[tuple[int, int], list[tuple[tuple[int, int], tuple[float, float], int]]] = {}
-    used: set[int] = set()
-    for seg_i, (a, b) in enumerate(segments):
+    dedup_segs: list[tuple[tuple[float, float], tuple[float, float], tuple[int, int], tuple[int, int]]] = []
+    seen_edges: set[tuple[tuple[int, int], tuple[int, int]]] = set()
+    for a, b in segments:
         qa, qb = q2(a), q2(b)
         if qa == qb:
             continue
+        ekey = (qa, qb) if qa < qb else (qb, qa)
+        if ekey in seen_edges:
+            continue
+        seen_edges.add(ekey)
+        dedup_segs.append((a, b, qa, qb))
+
+    if len(dedup_segs) < 3:
+        return []
+
+    adj: dict[tuple[int, int], list[tuple[tuple[int, int], tuple[float, float], int]]] = {}
+    used: set[int] = set()
+    for seg_i, (a, b, qa, qb) in enumerate(dedup_segs):
         adj.setdefault(qa, []).append((qb, b, seg_i))
         adj.setdefault(qb, []).append((qa, a, seg_i))
 
     loops: list[list[tuple[float, float]]] = []
-    for seg_i, (a, b) in enumerate(segments):
+    for seg_i, (a, b, qa, qb) in enumerate(dedup_segs):
         if seg_i in used:
-            continue
-        qa, qb = q2(a), q2(b)
-        if qa == qb:
             continue
         used.add(seg_i)
         loop = [a, b]
@@ -1046,11 +1131,18 @@ def render_mesh_slice_canvas(
                 continue
         slab_blocks.append(blk)
 
+    # Keep full block triangles so cut-plane loops close cleanly on blocks straddling `region`,
+    # then clip resulting 2D polygons and opaque-box voxels against `region` bounds below.
     resolved, mesh_rendered, box_fallbacks = _resolve_block_geometries(
         slab_blocks,
         construct_index=construct_index,
-        region=region,
+        region=None,
         is_closeup_or_slice=True,
+    )
+    crop_uv = (
+        (region[0][u_idx] - 0.5, region[1][u_idx] + 0.5, region[0][v_idx] - 0.5, region[1][v_idx] + 0.5)
+        if region is not None
+        else None
     )
 
     # Items: (sort_key, poly_uv, fill_rgb, edge_flags, outline_rgb)
@@ -1084,28 +1176,46 @@ def render_mesh_slice_canvas(
                 cu = float(vox[u_idx])
                 cv = float(vox[v_idx])
                 poly = [(cu - 0.5, cv - 0.5), (cu + 0.5, cv - 0.5), (cu + 0.5, cv + 0.5), (cu - 0.5, cv + 0.5)]
-                u_min = min(u_min, cu - 0.5)
-                u_max = max(u_max, cu + 0.5)
-                v_min = min(v_min, cv - 0.5)
-                v_max = max(v_max, cv + 0.5)
-                draw_items.append(((prio, w_cut), poly, box_fill, [True, True, True, True], box_edge))
+                edges_box = [True, True, True, True]
+                if crop_uv is not None:
+                    if cu + 0.5 < crop_uv[0] or cu - 0.5 > crop_uv[1] or cv + 0.5 < crop_uv[2] or cv - 0.5 > crop_uv[3]:
+                        continue
+                    poly, edges_box = _clip_poly_2d_rect(poly, edges_box, *crop_uv)
+                    if not poly:
+                        continue
+                for pu, pv in poly:
+                    u_min = min(u_min, pu)
+                    u_max = max(u_max, pu)
+                    v_min = min(v_min, pv)
+                    v_max = max(v_max, pv)
+                draw_items.append(((prio, w_cut), poly, box_fill, edges_box, box_edge))
             continue
 
         cut_segments: list[tuple[tuple[float, float], tuple[float, float]]] = []
         for p0, p1, p2, n, cmask in tris:
             # Collect intersection segments with w = w_cut across ALL triangles of this block
             pts3 = (p0, p1, p2)
-            hits: list[tuple[float, float]] = []
+            uniq_hits: list[tuple[float, float]] = []
+            seen_q: set[tuple[int, int]] = set()
             for a, b in ((pts3[0], pts3[1]), (pts3[1], pts3[2]), (pts3[2], pts3[0])):
                 da = a[slice_idx] - w_cut
                 db = b[slice_idx] - w_cut
+                pt_hit: tuple[float, float] | None = None
                 if abs(da) <= 1e-9:
-                    hits.append((a[u_idx], a[v_idx]))
+                    pt_hit = (a[u_idx], a[v_idx])
                 elif da * db < 0.0:
                     t = da / (da - db)
-                    hits.append((a[u_idx] + t * (b[u_idx] - a[u_idx]), a[v_idx] + t * (b[v_idx] - a[v_idx])))
-            if len(hits) >= 2:
-                cut_segments.append((hits[0], hits[1]))
+                    pt_hit = (a[u_idx] + t * (b[u_idx] - a[u_idx]), a[v_idx] + t * (b[v_idx] - a[v_idx]))
+                if pt_hit is not None:
+                    qh = (int(round(pt_hit[0] * 10000.0)), int(round(pt_hit[1] * 10000.0)))
+                    if qh not in seen_q:
+                        seen_q.add(qh)
+                        uniq_hits.append(pt_hit)
+            if len(uniq_hits) == 2:
+                cut_segments.append((uniq_hits[0], uniq_hits[1]))
+            elif len(uniq_hits) >= 3:
+                for hi in range(len(uniq_hits)):
+                    cut_segments.append((uniq_hits[hi], uniq_hits[(hi + 1) % len(uniq_hits)]))
 
             # Lower half-slab visible projection (backface cull on closed meshes)
             dot_d = n[slice_idx]
@@ -1124,6 +1234,10 @@ def render_mesh_slice_canvas(
             poly_uv = [(pt[u_idx], pt[v_idx]) for pt, _ in clipped]
             edges = [flag for _, flag in clipped]
             avg_w = sum(pt[slice_idx] for pt, _ in clipped) / float(len(clipped))
+            if crop_uv is not None:
+                poly_uv, edges = _clip_poly_2d_rect(poly_uv, edges, *crop_uv)
+                if not poly_uv:
+                    continue
             for pu, pv in poly_uv:
                 u_min = min(u_min, pu)
                 u_max = max(u_max, pu)
@@ -1155,12 +1269,17 @@ def render_mesh_slice_canvas(
             max(0, min(255, int(bb * 0.35))),
         )
         for loop in cap_loops:
+            cap_edges = [True] * len(loop)
+            if crop_uv is not None:
+                loop, cap_edges = _clip_poly_2d_rect(loop, cap_edges, *crop_uv)
+                if not loop:
+                    continue
             for pu, pv in loop:
                 u_min = min(u_min, pu)
                 u_max = max(u_max, pu)
                 v_min = min(v_min, pv)
                 v_max = max(v_max, pv)
-            draw_items.append(((prio, w_cut + 0.002), loop, cap_fill, [True] * len(loop), cap_outline))
+            draw_items.append(((prio, w_cut + 0.002), loop, cap_fill, cap_edges, cap_outline))
 
     x0, y0, x1, y1 = rect
     if not draw_items:

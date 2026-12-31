@@ -1,6 +1,6 @@
 """Local MCP (Model Context Protocol) JSON-RPC 2.0 stdio server for FtD CAD Tier 5.
 
-Exposes all 14 typed Tier 5 inspection, spatial query, headless PNG rendering,
+Exposes all 16 typed Tier 5/5.5 inspection, geometry solver, spatial query, headless PNG rendering,
 and structural CAD editing tools directly over newline-delimited stdio against
 an in-process :class:`ftd_cad.api.AppState`.
 
@@ -114,11 +114,12 @@ Construct hierarchy:
 - `axis = "x"` (Side elevation at `X = coord`): `u = Z` (`-Z` Stern left -> `+Z` Bow right), `v = Y` (`+Y` Up top -> `-Y` Down bottom).
 - `axis = "z"` (Bow cross-section at `Z = coord`): `u = X` (`-X` Port left -> `+X` Stbd right), `v = Y` (`+Y` Up top -> `-Y` Down bottom).
 
-`render_views_png` orientation note:
-- `top`: looks from `+Y` down (`+X Stbd` right, `+Z Bow` up).
-- `side`: looks from `+X Stbd` toward `-X Port` (`+Z Bow` right, `+Y Up` up).
-- `front`: looks from `+Z Bow` toward `-Z Stern` (`-X Port` right, `+X Stbd` left, `+Y Up` up). This is horizontally mirrored compared to `query_slice(axis="z")`. Always check the canvas axis labels.
-- `iso`: 3/4 Bow-Starboard-Above vantage (`+Z Bow` down-right, `+X Stbd` down-left, `+Y Up` up).
+`render_views_png` orientation & modes note:
+- `top` / `bottom`: looks from `+Y` down (`+X Stbd` right, `+Z Bow` up) or `-Y` up.
+- `side` / `left`: looks from `+X Stbd` toward `-X Port` (`+Z Bow` right, `+Y Up` up) or `-X Port` toward `+X Stbd`.
+- `front` / `back`: `front` looks from `+Z Bow` toward `-Z Stern` (`-X Port` right, `+X Stbd` left, `+Y Up` up; horizontally mirrored compared to `query_slice(axis="z")`). `back` looks from `-Z Stern` toward `+Z Bow`. Always check the canvas axis labels.
+- `iso` / `iso_all`: 3/4 vantage via `iso_corner` (`bow_stbd`, `bow_port`, `stern_stbd`, `stern_port`), or all 4 corners in a 2x2 grid (`iso_all`).
+- `render_mode`: `"auto"` (defaults to `"mesh"` when `.obj` meshes resolve on disk, falling back to `"voxel"`), `"mesh"`, or `"voxel"`. Pass `min_pos` and `max_pos` together to crop close-ups on `render_views_png` or `render_slice_png`.
 
 ## 2. Recommended End-to-End Workflow
 
@@ -134,16 +135,16 @@ Construct hierarchy:
 4. **Verify edits:** Query/render directly against `workspace_id`, and run `export_blueprint(workspace_id=..., mode="diff")` and `export_blueprint(workspace_id=..., mode="lint")`.
 5. **Persist safely:** `export_blueprint(workspace_id=..., mode="save_copy", filename="...", target_dir=...)`.
 
-## 3. All 10 `apply_cad_ops` Operations (Exact Schemas)
-
-## Geometry Orientation Checks
+## 2.5 Geometry Orientation & Mesh Rendering Checks
 
 Inspect a shape with `inspect_block_geometry(guid="<block-guid>", rotation_index=0)` to see face coverage and slope normals.
 Then use `find_block_rotation(guid="<block-guid>", full_faces=["-Y","-Z"], slope_facing="+Y+Z")` before placing slope,
-corner, or transition blocks. After placement, verify with `render_views_png(views="iso_all", render_mode="mesh",
-min_pos=[0,0,0], max_pos=[2,2,2])`;
-use `render_slice_png` with `render_mode="mesh"` for a cutaway. `SLOPE_REVERSED_EXTERIOR`
-means an exposed slope points into full neighboring armor; its finding includes a suggested BLR when solvable.
+corner, or transition blocks (automatically suggests a chiral mirror twin GUID when needed). After placement, verify with
+`render_views_png(views="iso_all", render_mode="mesh", min_pos=[0,0,0], max_pos=[2,2,2])`; use `render_slice_png` with
+`render_mode="mesh"` for a cross-section cutaway. `SLOPE_REVERSED_EXTERIOR` flags exterior slopes pointing into full
+neighboring armor and includes `suggested_blr` (and `suggested_guid` when a chiral twin is needed).
+
+## 3. All 10 `apply_cad_ops` Operations (Exact Schemas)
 
 Call `apply_cad_ops` with `workspace_id` and exactly one of `op` (object) or `ops` (array, 1..`50` ops per call).
 Shared limits & types (`backend/ftd_cad/editor.py`):
@@ -723,22 +724,34 @@ def _tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "inspect_block_geometry",
             "description": "Inspect mesh-derived face coverage and slope normals for a catalog block.",
-            "inputSchema": {"type": "object", "properties": {
-                "guid": {"type": "string"}, "rotation_index": {"type": "integer", "minimum": 0, "maximum": 23, "default": 0},
-            }, "required": ["guid"], "additionalProperties": False},
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "guid": {"type": "string", "minLength": 1},
+                    "rotation_index": {"type": "integer", "minimum": 0, "maximum": 23, "default": 0},
+                },
+                "required": ["guid"],
+                "additionalProperties": False,
+            },
         },
         {
             "name": "find_block_rotation",
             "description": "Find a BLR and optional mirror twin matching face and slope constraints.",
-            "inputSchema": {"type": "object", "properties": {
-                "guid": {"type": "string"},
-                "full_faces": {"type": "array", "items": {"type": "string"}},
-                "open_faces": {"type": "array", "items": {"type": "string"}},
-                "partial_faces": {"type": "array", "items": {"type": "string"}},
-                "slope_facing": {"type": ["string", "array"]}, "long_axis": {"type": "string"},
-                "attach_faces": {"type": "array", "items": {"type": "string"}},
-                "check_mirror_twin": {"type": "boolean", "default": True},
-            }, "required": ["guid"], "additionalProperties": False},
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "guid": {"type": "string", "minLength": 1},
+                    "full_faces": {"type": "array", "items": {"type": "string", "enum": ["+X", "-X", "+Y", "-Y", "+Z", "-Z"]}},
+                    "open_faces": {"type": "array", "items": {"type": "string", "enum": ["+X", "-X", "+Y", "-Y", "+Z", "-Z"]}},
+                    "partial_faces": {"type": "array", "items": {"type": "string", "enum": ["+X", "-X", "+Y", "-Y", "+Z", "-Z"]}},
+                    "slope_facing": {"type": ["string", "array"]},
+                    "long_axis": {"type": "string", "enum": ["x", "y", "z"]},
+                    "attach_faces": {"type": "array", "items": {"type": "string", "enum": ["+X", "-X", "+Y", "-Y", "+Z", "-Z"]}},
+                    "check_mirror_twin": {"type": "boolean", "default": True},
+                },
+                "required": ["guid"],
+                "additionalProperties": False,
+            },
         },
         {
             "name": "render_slice_png",

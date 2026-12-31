@@ -37,7 +37,7 @@ For every triangle `(p0, p1, p2)` in Three.js space:
 - `render_views_png_with_meta(...) -> tuple[bytes, dict[str, Any]]`
 - `render_slice_png(loaded, *, axis="y", coord=0, overlay="paint", loaded_diff=None, loaded_lint=None, construct_index=None, width=960, height=720, show_grid=True, show_legend=True, include_decorations=True, catalog=None, render_mode="auto", min_pos=None, max_pos=None) -> bytes`
 - `render_slice_png_with_meta(...) -> tuple[bytes, dict[str, Any]]`
-- `render_mode="auto"` selects `"mesh"` when `catalog` is provided and at least one `.obj` mesh resolves on disk for the scene/slice (or full-box blocks exist alongside a catalog with meshes), falling back to `"voxel"` when `catalog is None` or no `.obj` meshes resolve. `render_mode="mesh"` raises `ValueError` if `catalog is None`.
+- `render_mode="auto"` selects `"mesh"` when `catalog` is provided and at least one block in the scene/slice resolves to an `.obj` file on disk, falling back to `"voxel"` when `catalog is None` or no `.obj` meshes resolve. `render_mode="mesh"` raises `ValueError` if `catalog is None`.
 - `min_pos` / `max_pos`: optional 3-element coordinate bounds (`abs <= MAX_ABS_COORD`, finite). Must provide both or neither (`ValueError` on partial). Normalized so `min <= max`. When zero blocks intersect the crop region, renders `_draw_empty_panel(..., "No blocks in region", ...)`.
 
 ### 3.2 Mesh Render Cache, Subdivision, Creases & Shading

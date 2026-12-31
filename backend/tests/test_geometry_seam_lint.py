@@ -475,3 +475,207 @@ def test_rest_api_and_mcp_d19_endpoints_and_tools(tmp_path: Path) -> None:
     mcp_render_meta = json.loads(mcp_render["result"]["content"][1]["text"])
     assert mcp_render_meta["render_mode_used"] == "mesh"
     assert mcp_render_meta["region"] == {"min_pos": [0.0, 0.0, 0.0], "max_pos": [1.0, 1.0, 1.0]}
+
+    # 5. REST bool rejection on slope_facing (no Pydantic v2 bool->float coercion)
+    r_bool_slope = client.post(
+        "/api/catalog/block/find-rotation",
+        json={"guid": SLOPE_GUID, "slope_facing": [True, False, True]},
+    )
+    assert r_bool_slope.status_code == 400
+
+
+def test_enclosed_internal_airgap_cavity_spall_liner_zero_false_positives(tmp_path: Path) -> None:
+    """A sloped block inside a hollow enclosed internal HESH/HEAT air-gap room MUST NOT be flagged."""
+    cat = _make_seam_catalog(tmp_path, with_obj=True)
+    blr_reversed = _find_blr({(0, 1, 0): (0, 1, 0), (0, 0, 1): (0, 0, -1)})
+    blocks: list[tuple[int, tuple[int, int, int], int]] = []
+    # 5x5x5 sealed hollow metal shell (x,y,z in 0..4), with a 3x3x3 interior air cavity (1..3)
+    for x in range(5):
+        for y in range(5):
+            for z in range(5):
+                if x in (0, 4) or y in (0, 4) or z in (0, 4):
+                    blocks.append((1, (x, y, z), 0))
+    # Inside the sealed air cavity at (2, 1, 1): reversed slope with open -Z into wall z=0 and full +Z facing internal air at (2, 1, 2)!
+    blocks.append((2, (2, 1, 1), blr_reversed))
+    bp = parse_blueprint_data(_bp_raw(blocks, name="Hollow Spall Compartment"), cat)
+    report = lint_blueprint(
+        bp,
+        cat,
+        LintOptions(enable_armor_rules=False, enable_volatility_rules=False, enable_structural_rules=False, enable_geometry_rules=True),
+    )
+    geom_findings = [f for f in report.scene["findings"] if f["rule_group"] == "geometry"]
+    assert geom_findings == [], f"Internal hollow HESH/HEAT cavity slope must not be flagged: {geom_findings}"
+
+
+def test_incremental_lint_multivoxel_toggle_and_o1_invalidation_parity(tmp_path: Path) -> None:
+    """Verify multi-voxel neighbor invalidation, enable_geometry_rules toggling, and O(1) dirty evals."""
+    cat = _make_seam_catalog(tmp_path, with_obj=True)
+    # Add a 1x1x2 opaque beam and a decoration item to verify both multi-voxel edits & decoration exclusion.
+    beam_guid = "55555555-5555-4555-8555-555555555555"
+    deco_guid = "66666666-6666-4666-8666-666666666666"
+    cat.items[beam_guid] = CatalogItem(
+        guid=beam_guid,
+        display_name="Metal Beam 2m",
+        raw_name="Metal Beam 2m",
+        category="Core_Structural",
+        category_label="Structural",
+        material_group="Metal",
+        category_color=[0.5, 0.55, 0.65],
+        lod_color=[0.5, 0.55, 0.65, 1.0],
+        cost=10.0,
+        weight=20.0,
+        health=600.0,
+        armour_class=40.0,
+        size_neg=[0, 0, 0],
+        size_pos=[0, 0, 1],
+        local_center=[0.0, 0.0, 0.5],
+        voxel_count=2,
+        flags={"structural_component": True},
+        attach_directions={"up": True, "down": True, "left": True, "right": True, "forwards": True, "back": True},
+        mesh_guid="mesh-cube",
+        is_full_opaque_box=True,
+    )
+    cat.items[deco_guid] = CatalogItem(
+        guid=deco_guid,
+        display_name="Mimic Deco",
+        raw_name="Mimic Deco",
+        category="Core_Decorations",
+        category_label="Decorations",
+        material_group="Decoration",
+        category_color=[0.7, 0.7, 0.7],
+        lod_color=[0.7, 0.7, 0.7, 1.0],
+        cost=1.0,
+        weight=0.0,
+        health=10.0,
+        armour_class=1.0,
+        size_neg=[0, 0, 0],
+        size_pos=[0, 0, 0],
+        local_center=[0.0, 0.0, 0.0],
+        voxel_count=1,
+        flags={},
+        attach_directions={"up": True, "down": True, "left": True, "right": True, "forwards": True, "back": True},
+        mesh_guid=None,
+        is_full_opaque_box=False,
+        roles=["decoration"],
+    )
+
+    blr_empty_neg_x = _find_blr({(0, 1, 0): (0, 1, 0), (0, 0, 1): (-1, 0, 0)})
+    blr_reversed = _find_blr({(0, 1, 0): (0, 1, 0), (0, 0, 1): (0, 0, -1)})
+    raw = _bp_raw(
+        [
+            (1, (-10, 0, 0), 0),  # Unrelated early block to delete & shift instance_index
+            (1, (0, 0, 0), 0),
+            (1, (1, 0, 0), 0),
+            (2, (0, 1, 0), 0),
+            (2, (1, 1, 0), blr_empty_neg_x),
+            # Distant slopes to verify O(1) incremental evaluation does NOT re-eval all slopes
+            (1, (20, 0, 0), 0),
+            (2, (20, 1, 0), 0),
+            (1, (22, 0, 0), 0),
+            (2, (22, 1, 0), 0),
+        ],
+        name="Toggle & Multi-Voxel Parity",
+    )
+    bp = parse_blueprint_data(raw, cat)
+    ws = BlueprintWorkspace.from_loaded(bp, cat)
+    opts_on = LintOptions(
+        enable_armor_rules=False,
+        enable_volatility_rules=False,
+        enable_structural_rules=False,
+        enable_geometry_rules=True,
+    )
+    opts_off = LintOptions(
+        enable_armor_rules=False,
+        enable_volatility_rules=False,
+        enable_structural_rules=False,
+        enable_geometry_rules=False,
+    )
+
+    def _sig(report) -> list[tuple[str, int, int, tuple[int, ...], int | None]]:
+        return [
+            (
+                f["rule_id"],
+                f["instance_index"],
+                f["block_index"],
+                tuple(f.get("related_instance_indices") or ()),
+                f.get("suggested_blr"),
+            )
+            for f in report.scene["findings"]
+        ]
+
+    r0_inc = ws.lint_current(opts_on)
+    r0_full = lint_blueprint(ws.current_loaded, cat, opts_on)
+    assert _sig(r0_inc) == _sig(r0_full)
+    assert len(r0_inc.scene["findings"]) >= 1
+
+    # Toggle geometry rules OFF, delete early block (-10, 0, 0) shifting all instance indices, then toggle ON!
+    ws.lint_current(opts_off)
+    ws.apply_operation({"type": "delete_region", "construct_index": 0, "min_pos": [-10, 0, 0], "max_pos": [-10, 0, 0]})
+    ws.lint_current(opts_off)
+    r1_inc = ws.lint_current(opts_on)
+    r1_full = lint_blueprint(ws.current_loaded, cat, opts_on)
+    assert _sig(r1_inc) == _sig(r1_full)
+
+    # Place a reversed slope at (10, 1, 2) with deck at (10, 0, 2) and a 1x1x2 beam at (10, 1, 0)
+    # whose NON-ANCHOR voxel (10, 1, 1) touches the slope's open -Z face!
+    ws.apply_operation({
+        "type": "place_blocks",
+        "construct_index": 0,
+        "blocks": [
+            {"guid": CUBE_GUID, "position": [10, 0, 2], "rotation_index": 0, "color_index": 0},
+            {"guid": SLOPE_GUID, "position": [10, 1, 2], "rotation_index": blr_reversed, "color_index": 0},
+        ],
+    })
+    r2_inc = ws.lint_current(opts_on)
+    r2_full = lint_blueprint(ws.current_loaded, cat, opts_on)
+    assert _sig(r2_inc) == _sig(r2_full)
+    assert not any(f["rule_id"] == "SLOPE_REVERSED_EXTERIOR" for f in r2_inc.scene["findings"])
+
+    # Now place 2m beam anchored at (10, 1, 0) -> extends to (10, 1, 1), abutting slope's open -Z!
+    ws.apply_operation({
+        "type": "place_blocks",
+        "construct_index": 0,
+        "blocks": [{"guid": beam_guid, "position": [10, 1, 0], "rotation_index": 0, "color_index": 0}],
+    })
+    r3_inc = ws.lint_current(opts_on)
+    r3_full = lint_blueprint(ws.current_loaded, cat, opts_on)
+    assert _sig(r3_inc) == _sig(r3_full)
+    assert any(f["rule_id"] == "SLOPE_REVERSED_EXTERIOR" for f in r3_inc.scene["findings"])
+    # O(1) incremental proof: only the touched neighbor slope (1 slot) should be re-evaluated, not all 5 slopes!
+    assert ws._incremental_lint is not None
+    assert ws._incremental_lint.last_lint_stats["geometry_dirty_evaluated"] <= 2
+
+    # Place a decoration directly outside the reversed slope at (10, 1, 3): MUST NOT suppress the finding!
+    ws.apply_operation({
+        "type": "place_blocks",
+        "construct_index": 0,
+        "blocks": [{"guid": deco_guid, "position": [10, 1, 3], "rotation_index": 0, "color_index": 0}],
+    })
+    r4_inc = ws.lint_current(opts_on)
+    r4_full = lint_blueprint(ws.current_loaded, cat, opts_on)
+    assert _sig(r4_inc) == _sig(r4_full)
+    assert any(f["rule_id"] == "SLOPE_REVERSED_EXTERIOR" for f in r4_inc.scene["findings"])
+
+    # Delete the 2m beam -> non-anchor voxel (10, 1, 1) freed -> neighbor slope invalidated and finding clears!
+    ws.apply_operation({"type": "delete_region", "construct_index": 0, "min_pos": [10, 1, 0], "max_pos": [10, 1, 0]})
+    r5_inc = ws.lint_current(opts_on)
+    r5_full = lint_blueprint(ws.current_loaded, cat, opts_on)
+    assert _sig(r5_inc) == _sig(r5_full)
+    assert not any(f["rule_id"] == "SLOPE_REVERSED_EXTERIOR" for f in r5_inc.scene["findings"])
+
+
+def test_opposite_slope_cosine_not_clamped_to_zero(tmp_path: Path) -> None:
+    """Exact opposite slope normal (dot == -1.0) must report -1.0, not 0.0, in closest_candidates."""
+    from ftd_cad.geometry import solve_block_rotation
+
+    cat = _make_seam_catalog(tmp_path, with_obj=True)
+    slope = cat.items[SLOPE_GUID]
+    # Impossible combo: full -Y, full -Z, AND slope_facing opposite normal (-Y-Z)
+    res = solve_block_rotation(slope, cat, full_faces=["-Y", "-Z"], slope_facing="-Y-Z", check_mirror_twin=False)
+    assert res["recommended_blr"] is None
+    assert res["closest_candidates"]
+    # Best candidate matching full -Y,-Z has BLR=0 (+Y+Z normal), whose dot with -Y-Z is -1.0
+    blr0_cands = [c for c in res["closest_candidates"] if c["blr"] == 0]
+    if blr0_cands:
+        assert blr0_cands[0]["slope_cosine"] == pytest.approx(-1.0, abs=1e-4)
+    assert all(c["slope_cosine"] <= 1.0 and c["slope_cosine"] >= -1.0 for c in res["closest_candidates"])

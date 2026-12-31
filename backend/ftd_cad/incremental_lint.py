@@ -43,12 +43,15 @@ from .linter import (
     TURRET_REST_CAVEAT,
     LintOptions,
     LoadedLint,
+    _compute_voxel_bbox,
+    _evaluate_geometry_block_raw,
     _format_axes,
+    _get_projected_geom_and_cov,
+    _is_geom_eligible_item,
     _join_caveats,
     _make_finding,
-    evaluate_geometry_block,
+    _GEOM_CARDINAL_DELTAS,
 )
-from .geometry import analyze_item_geometry, project_geometry_at_blr
 from .rotations import BLR_MATRICES, BLR_QUATERNIONS, Quat, Vec3, quat_mul, quat_normalize, quat_rotate
 from .voxel_graph import (
     CARDINAL_AXES,
@@ -911,8 +914,22 @@ class IncrementalWorkspaceLint:
         self._last_slot_to_inst: dict[tuple[int, int], int] = {}
 
         self.last_lint_stats: dict[str, Any] = {}
+        self._geom_initialized: bool = False
+        self._geom_voxel_map: list[dict[tuple[int, int, int], int]] = []
+        self._geom_slot_voxels: dict[tuple[int, int], list[tuple[int, int, int]]] = {}
+        self._geom_blocks_by_slot: list[dict[int, BlockRecord]] = []
+        self._geom_proj_cache: dict[
+            tuple[str, int],
+            tuple[dict[str, Any], dict[tuple[tuple[int, int, int], str], float]],
+        ] = {}
+        self._geom_slot_proj: list[dict[int, dict[str, Any]]] = []
+        self._geom_slot_cov: list[dict[int, dict[tuple[tuple[int, int, int], str], float]]] = []
+        self._geom_sloped_slots: list[set[int]] = []
+        self._geom_rules_available_slots: set[tuple[int, int]] = set()
         self._geom_findings_cache: dict[tuple[int, int], list[dict[str, Any]]] = {}
         self._geom_dirty_slots: set[tuple[int, int]] = set()
+        self._geom_bbox: dict[int, tuple[int, int, int, int, int, int] | None] = {}
+        self._geom_bbox_dirty: set[int] = set()
 
     def _make_record_from_fields(
         self,
@@ -1118,6 +1135,19 @@ class IncrementalWorkspaceLint:
         self._name_changed = False
         self._pending_armor_voxels_patched = 0
         self._pending_graph_blocks_patched = 0
+        self._geom_initialized = False
+        self._geom_voxel_map.clear()
+        self._geom_slot_voxels.clear()
+        self._geom_blocks_by_slot.clear()
+        self._geom_proj_cache.clear()
+        self._geom_slot_proj.clear()
+        self._geom_slot_cov.clear()
+        self._geom_sloped_slots.clear()
+        self._geom_rules_available_slots.clear()
+        self._geom_findings_cache.clear()
+        self._geom_dirty_slots.clear()
+        self._geom_bbox.clear()
+        self._geom_bbox_dirty.clear()
 
         for c_idx, cs in enumerate(ws._constructs):
             recs: list[BlockRecord | None] = [None] * len(cs.slots)
@@ -1187,6 +1217,75 @@ class IncrementalWorkspaceLint:
         self._graphs[c_idx] = pg
         return pg
 
+    def _ensure_geom_initialized(self) -> None:
+        if self._geom_initialized:
+            return
+        catalog = self.workspace.catalog
+        n_c = len(self._slot_records)
+        self._geom_voxel_map = [{} for _ in range(n_c)]
+        self._geom_slot_voxels.clear()
+        self._geom_blocks_by_slot = [{} for _ in range(n_c)]
+        self._geom_slot_proj = [{} for _ in range(n_c)]
+        self._geom_slot_cov = [{} for _ in range(n_c)]
+        self._geom_sloped_slots = [set() for _ in range(n_c)]
+        self._geom_rules_available_slots.clear()
+        self._geom_findings_cache.clear()
+        self._geom_dirty_slots.clear()
+        self._geom_bbox.clear()
+        self._geom_bbox_dirty.clear()
+
+        for c_idx, recs in enumerate(self._slot_records):
+            vmap = self._geom_voxel_map[c_idx]
+            bmap = self._geom_blocks_by_slot[c_idx]
+            pmap = self._geom_slot_proj[c_idx]
+            cmap = self._geom_slot_cov[c_idx]
+            sloped = self._geom_sloped_slots[c_idx]
+            for slot_idx, rec in enumerate(recs):
+                if rec is None or "decoration" in rec.roles:
+                    continue
+                bmap[slot_idx] = rec
+                l_voxels = block_local_voxels(rec)
+                self._geom_slot_voxels[(c_idx, slot_idx)] = l_voxels
+                for lv in l_voxels:
+                    vmap[lv] = slot_idx
+                item = catalog.get(rec.guid) if rec.guid else None
+                if _is_geom_eligible_item(item) and "subconstruct_mount" not in rec.roles:
+                    geo, cov_map = _get_projected_geom_and_cov(item, rec.rotation_index, catalog, self._geom_proj_cache)
+                    pmap[slot_idx] = geo
+                    cmap[slot_idx] = cov_map
+                    if geo.get("geometry_source") == "obj_mesh" and geo.get("sloped_normals"):
+                        sloped.add(slot_idx)
+                        self._geom_rules_available_slots.add((c_idx, slot_idx))
+                        self._geom_dirty_slots.add((c_idx, slot_idx))
+            self._geom_bbox[c_idx] = _compute_voxel_bbox(vmap)
+
+        self._geom_initialized = True
+
+    def _geom_mark_neighbors_dirty(self, c_idx: int, affected_voxels: set[tuple[int, int, int]]) -> None:
+        if not affected_voxels or c_idx >= len(self._geom_voxel_map):
+            return
+        vmap = self._geom_voxel_map[c_idx]
+        sloped = self._geom_sloped_slots[c_idx]
+        if not sloped:
+            return
+        dirty = self._geom_dirty_slots
+        for vx, vy, vz in affected_voxels:
+            owner = vmap.get((vx, vy, vz))
+            if owner is not None and owner in sloped:
+                dirty.add((c_idx, owner))
+            for dx, dy, dz in _GEOM_CARDINAL_DELTAS:
+                nx, ny, nz = vx + dx, vy + dy, vz + dz
+                nb = vmap.get((nx, ny, nz))
+                if nb is not None:
+                    if nb in sloped:
+                        dirty.add((c_idx, nb))
+                else:
+                    # 1-air-step lookahead so sealing/opening a 1m HESH/HEAT air gap updates adjacent slopes.
+                    for dx2, dy2, dz2 in _GEOM_CARDINAL_DELTAS:
+                        nb2 = vmap.get((nx + dx2, ny + dy2, nz + dz2))
+                        if nb2 is not None and nb2 in sloped:
+                            dirty.add((c_idx, nb2))
+
     def on_workspace_change(
         self,
         construct_index: int | None,
@@ -1229,27 +1328,6 @@ class IncrementalWorkspaceLint:
         cs = self.workspace._constructs[c_idx]
         recs = self._slot_records[c_idx]
 
-        geom_changes = list(removed_slots) + [(slot, old) for slot, old, _new in mutated_slots] + list(added_slots)
-        dirty_voxels: set[tuple[int, int, int]] = set()
-        for slot_idx, snap in geom_changes:
-            dirty_voxels.add(snap[3])
-            self._geom_dirty_slots.add((c_idx, slot_idx))
-        for slot_idx, _old_snap, new_snap in mutated_slots:
-            dirty_voxels.add(new_snap[3])
-        offsets = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
-        candidate_voxels = set(dirty_voxels)
-        for x, y, z in dirty_voxels:
-            candidate_voxels.update((x + dx, y + dy, z + dz) for dx, dy, dz in offsets)
-        for other_slot, other_rec in enumerate(recs):
-            if other_rec is not None and any(v in candidate_voxels for v in block_local_voxels(other_rec)):
-                self._geom_dirty_slots.add((c_idx, other_slot))
-        for slot_idx, _old, new in mutated_slots:
-            self._geom_findings_cache.pop((c_idx, slot_idx), None)
-        for slot_idx, _snap in removed_slots:
-            self._geom_findings_cache.pop((c_idx, slot_idx), None)
-        for slot_idx, _snap in added_slots:
-            self._geom_findings_cache.pop((c_idx, slot_idx), None)
-
         paint_mutated: list[tuple[int, BlockSnap, BlockSnap]] = []
         geom_mutated: list[tuple[int, BlockSnap, BlockSnap]] = []
         for item in mutated_slots:
@@ -1264,6 +1342,13 @@ class IncrementalWorkspaceLint:
         changed_world_voxels_this_call: set[tuple[int, int, int]] = set()
         graph_removed: set[int] = set()
         graph_added: dict[int, BlockRecord] = {}
+        geom_affected_voxels: set[tuple[int, int, int]] = set()
+        geom_active = self._geom_initialized and c_idx < len(self._geom_voxel_map)
+        geom_vmap = self._geom_voxel_map[c_idx] if geom_active else None
+        geom_bmap = self._geom_blocks_by_slot[c_idx] if geom_active else None
+        geom_pmap = self._geom_slot_proj[c_idx] if geom_active else None
+        geom_cmap = self._geom_slot_cov[c_idx] if geom_active else None
+        geom_sloped = self._geom_sloped_slots[c_idx] if geom_active else None
 
         # Phase 1: Remove old state for all removed slots and geometry-mutated slots.
         slots_to_remove: list[int] = [s for s, _ in removed_slots] + [s for s, _, _ in geom_mutated]
@@ -1290,13 +1375,37 @@ class IncrementalWorkspaceLint:
                 self._dirty_world_voxels.update(old_w_voxels)
                 changed_world_voxels_this_call.update(old_w_voxels)
 
-                old_l_voxels = block_local_voxels(old_rec)
+                old_l_voxels = self._geom_slot_voxels.pop(key, None) if geom_active else None
+                if old_l_voxels is None:
+                    old_l_voxels = block_local_voxels(old_rec)
                 if local_armor is not None:
                     local_armor.evict_profile(key)
                     for lv in old_l_voxels:
                         local_armor.remove_voxel(lv, c_idx, slot_idx)
                         self._pending_armor_voxels_patched += 1
                 dirty_local.update(old_l_voxels)
+
+                if geom_active:
+                    assert geom_vmap is not None and geom_bmap is not None
+                    assert geom_pmap is not None and geom_cmap is not None and geom_sloped is not None
+                    bbox = self._geom_bbox.get(c_idx)
+                    for lv in old_l_voxels:
+                        if geom_vmap.get(lv) == slot_idx:
+                            del geom_vmap[lv]
+                        if bbox is not None and (
+                            lv[0] <= bbox[0] or lv[0] >= bbox[1]
+                            or lv[1] <= bbox[2] or lv[1] >= bbox[3]
+                            or lv[2] <= bbox[4] or lv[2] >= bbox[5]
+                        ):
+                            self._geom_bbox_dirty.add(c_idx)
+                    geom_bmap.pop(slot_idx, None)
+                    geom_pmap.pop(slot_idx, None)
+                    geom_cmap.pop(slot_idx, None)
+                    geom_sloped.discard(slot_idx)
+                    self._geom_rules_available_slots.discard(key)
+                    self._geom_findings_cache.pop(key, None)
+                    self._geom_dirty_slots.discard(key)
+                    geom_affected_voxels.update(old_l_voxels)
 
                 graph_removed.add(slot_idx)
                 if c_idx == 0:
@@ -1308,6 +1417,7 @@ class IncrementalWorkspaceLint:
         to_insert: list[tuple[int, BlockSnap]] = list(added_slots) + [
             (s, new_snap) for s, _, new_snap in geom_mutated
         ]
+        catalog = self.workspace.catalog
         for slot_idx, new_snap in to_insert:
             if slot_idx >= len(recs):
                 recs.extend([None] * (slot_idx + 1 - len(recs)))
@@ -1337,9 +1447,42 @@ class IncrementalWorkspaceLint:
                         self._pending_armor_voxels_patched += 1
                 dirty_local.update(new_l_voxels)
 
+                if geom_active:
+                    assert geom_vmap is not None and geom_bmap is not None
+                    assert geom_pmap is not None and geom_cmap is not None and geom_sloped is not None
+                    geom_bmap[slot_idx] = new_rec
+                    self._geom_slot_voxels[key] = new_l_voxels
+                    bbox = self._geom_bbox.get(c_idx)
+                    for lv in new_l_voxels:
+                        geom_vmap[lv] = slot_idx
+                        if bbox is None:
+                            bbox = (lv[0], lv[0], lv[1], lv[1], lv[2], lv[2])
+                        else:
+                            bbox = (
+                                min(bbox[0], lv[0]), max(bbox[1], lv[0]),
+                                min(bbox[2], lv[1]), max(bbox[3], lv[1]),
+                                min(bbox[4], lv[2]), max(bbox[5], lv[2]),
+                            )
+                    self._geom_bbox[c_idx] = bbox
+                    item = catalog.get(new_rec.guid) if new_rec.guid else None
+                    if _is_geom_eligible_item(item) and "subconstruct_mount" not in new_rec.roles:
+                        geo, cov_map = _get_projected_geom_and_cov(
+                            item, new_rec.rotation_index, catalog, self._geom_proj_cache
+                        )
+                        geom_pmap[slot_idx] = geo
+                        geom_cmap[slot_idx] = cov_map
+                        if geo.get("geometry_source") == "obj_mesh" and geo.get("sloped_normals"):
+                            geom_sloped.add(slot_idx)
+                            self._geom_rules_available_slots.add(key)
+                            self._geom_dirty_slots.add(key)
+                    geom_affected_voxels.update(new_l_voxels)
+
                 graph_added[slot_idx] = new_rec
                 if c_idx == 0:
                     self._structure_dirty = True
+
+        if geom_active and geom_affected_voxels:
+            self._geom_mark_neighbors_dirty(c_idx, geom_affected_voxels)
 
         # Phase 3: Patch persistent ConstructGraph for `c_idx` (if initialized) and flag adjacent volatiles.
         if graph_removed or graph_added:
@@ -1789,71 +1932,88 @@ class IncrementalWorkspaceLint:
         armor_exposed_slots: set[tuple[int, int]] = set()
         floating_island_finding_members: list[tuple[dict[str, Any], list[int]]] = []
         geometry_rules_available = False
+        geom_dirty_evaluated = 0
         if opts.enable_geometry_rules:
+            self._ensure_geom_initialized()
             catalog = ws.catalog
-            for c_idx, records in enumerate(compacted_constructs):
-                voxel_map: dict[tuple[int, int, int], int] = {}
-                blocks_by_slot: dict[int, BlockRecord] = {}
-                instance_by_slot: dict[int, int] = {}
-                geometries: dict[int, dict[str, Any]] = {}
-                for slot_idx, rec in enumerate(self._slot_records[c_idx]):
-                    if rec is None:
-                        continue
-                    blocks_by_slot[slot_idx] = rec
-                    inst_idx = slot_to_inst.get((c_idx, slot_idx))
-                    if inst_idx is not None:
-                        instance_by_slot[slot_idx] = inst_idx
-                    for voxel in block_local_voxels(rec):
-                        voxel_map[voxel] = slot_idx
-                    item = catalog.get(rec.guid) if rec.guid else None
-                    if item is not None and not item.is_full_opaque_box and (item.category == "Core_Structural" or item.flags.get("structural_component")):
-                        geometries[slot_idx] = project_geometry_at_blr(analyze_item_geometry(item, catalog), rec.rotation_index)
-                        geometry_rules_available = geometry_rules_available or (
-                            geometries[slot_idx].get("geometry_source") == "obj_mesh"
-                            and bool(geometries[slot_idx].get("sloped_normals"))
-                        )
-                face_cov: dict[tuple[int, tuple[int, int, int], str], float] = {}
-                for slot_idx, geo in geometries.items():
-                    for entry in geo.get("voxel_faces", ()):
-                        face_cov[(slot_idx, tuple(entry["voxel"]), entry["face"])] = float(entry["coverage"])
+            geometry_rules_available = bool(self._geom_rules_available_slots)
 
-                def get_cov(slot_idx: int, voxel: tuple[int, int, int], face: str) -> float | None:
-                    return face_cov.get((slot_idx, voxel, face))
+            if self._geom_bbox_dirty:
+                for dirty_c in self._geom_bbox_dirty:
+                    if 0 <= dirty_c < len(self._geom_voxel_map):
+                        self._geom_bbox[dirty_c] = _compute_voxel_bbox(self._geom_voxel_map[dirty_c])
+                self._geom_bbox_dirty.clear()
 
-                for slot_idx, rec in blocks_by_slot.items():
-                    dense_rec = _finding_block(c_idx, slot_idx)
-                    inst_idx = slot_to_inst.get((c_idx, slot_idx))
-                    if inst_idx is None:
+            if self._geom_dirty_slots:
+                dirty_by_c: dict[int, list[int]] = defaultdict(list)
+                for c_idx, slot_idx in self._geom_dirty_slots:
+                    dirty_by_c[c_idx].append(slot_idx)
+                self._geom_dirty_slots.clear()
+
+                for c_idx, slot_list in dirty_by_c.items():
+                    if c_idx >= len(self._geom_voxel_map):
                         continue
-                    cache_key = (c_idx, slot_idx)
-                    cached_findings = self._geom_findings_cache.get(cache_key)
-                    if cached_findings is None or cache_key in self._geom_dirty_slots:
-                        cached_findings = evaluate_geometry_block(
-                            dense_rec, inst_idx, voxel_map, blocks_by_slot, instance_by_slot,
-                            geometries, get_cov, catalog, slot_index=slot_idx,
+                    vmap = self._geom_voxel_map[c_idx]
+                    bmap = self._geom_blocks_by_slot[c_idx]
+                    pmap = self._geom_slot_proj[c_idx]
+                    cmap = self._geom_slot_cov[c_idx]
+                    sloped = self._geom_sloped_slots[c_idx]
+                    bbox = self._geom_bbox.get(c_idx)
+                    air_cache: dict[tuple[int, int, int], bool] = {}
+
+                    def get_cov(s_idx: int, voxel: tuple[int, int, int], face: str, _cmap=cmap) -> float | None:
+                        sc = _cmap.get(s_idx)
+                        return sc.get((voxel, face)) if sc is not None else None
+
+                    for slot_idx in slot_list:
+                        key = (c_idx, slot_idx)
+                        rec = bmap.get(slot_idx)
+                        if rec is None or slot_idx not in sloped:
+                            self._geom_findings_cache.pop(key, None)
+                            continue
+                        geom_dirty_evaluated += 1
+                        templates = _evaluate_geometry_block_raw(
+                            rec,
+                            vmap,
+                            bmap,
+                            pmap,
+                            get_cov,
+                            catalog,
+                            slot_index=slot_idx,
+                            voxel_bbox=bbox,
+                            exterior_air_cache=air_cache,
                         )
-                        self._geom_findings_cache[cache_key] = cached_findings
-                    else:
-                        old_inst_to_key = {value: key for key, value in self._last_slot_to_inst.items()}
-                        remapped_findings: list[dict[str, Any]] = []
-                        for cached in cached_findings:
-                            finding = dict(cached)
-                            finding["instance_index"] = inst_idx
-                            finding["block_index"] = dense_rec.block_index
-                            finding["local_position"] = list(dense_rec.local_position)
-                            finding["world_center"] = list(dense_rec.world_center)
-                            related: list[int] = []
-                            for old_related in finding.get("related_instance_indices", ()):
-                                related_key = old_inst_to_key.get(old_related)
-                                current_related = slot_to_inst.get(related_key) if related_key is not None else None
-                                if current_related is not None:
-                                    related.append(current_related)
-                            finding["related_instance_indices"] = related
-                            remapped_findings.append(finding)
-                        cached_findings = remapped_findings
-                        self._geom_findings_cache[cache_key] = cached_findings
-                    all_findings.extend(cached_findings)
-            self._geom_dirty_slots.clear()
+                        if templates:
+                            self._geom_findings_cache[key] = templates
+                        else:
+                            self._geom_findings_cache.pop(key, None)
+
+            for (c_idx, slot_idx), templates in self._geom_findings_cache.items():
+                inst_idx = slot_to_inst.get((c_idx, slot_idx))
+                if inst_idx is None:
+                    continue
+                dense_rec = _finding_block(c_idx, slot_idx)
+                for tmpl in templates:
+                    rel_insts = [
+                        slot_to_inst[(c_idx, rel_slot)]
+                        for rel_slot in tmpl["related_slots"]
+                        if (c_idx, rel_slot) in slot_to_inst
+                    ]
+                    all_findings.append(
+                        _make_finding(
+                            rule_id=tmpl["rule_id"],
+                            rule_group=tmpl["rule_group"],
+                            severity_code=tmpl["severity_code"],
+                            title=tmpl["title"],
+                            message=tmpl["message"],
+                            caveat=tmpl["caveat"],
+                            instance_index=inst_idx,
+                            block=dense_rec,
+                            related_instance_indices=sorted(set(rel_insts)) if rel_insts else None,
+                            suggested_blr=tmpl["suggested_blr"],
+                            suggested_guid=tmpl["suggested_guid"],
+                        )
+                    )
 
         # 5. Rule Group: "armor"
         if opts.enable_armor_rules and opts.armor_targets:
@@ -2408,6 +2568,7 @@ class IncrementalWorkspaceLint:
             "structure_recomputed": structure_recomputed,
             "armor_voxels_patched": armor_voxels_patched,
             "graph_blocks_patched": graph_blocks_patched,
+            "geometry_dirty_evaluated": geom_dirty_evaluated,
             "revision": ws.revision,
         }
         return loaded_lint

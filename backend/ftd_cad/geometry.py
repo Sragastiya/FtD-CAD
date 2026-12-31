@@ -462,7 +462,7 @@ def solve_block_rotation(
                 if extents[axis_idx] < max(extents) - 1e-6:
                     reasons.append(f"long_axis {long_axis} is not maximal (extents={extents})")
             cosines: list[float] = []
-            best_any_cosine = -1.0
+            best_any_cosine: float | None = None
             if slope is not None:
                 if base.get("geometry_source") != "obj_mesh":
                     reasons.append("slope geometry unavailable (metadata_only)")
@@ -472,7 +472,7 @@ def solve_block_rotation(
                     for entry in projected.get("sloped_normals", []):
                         normal = entry["normal"]
                         dot_val = sum(normal[i] * target[i] for i in range(3))
-                        if dot_val > best_any_cosine:
+                        if best_any_cosine is None or dot_val > best_any_cosine:
                             best_any_cosine = dot_val
                         if slope_kind == "label":
                             matches_signs = all(
@@ -487,7 +487,7 @@ def solve_block_rotation(
                                 cosines.append(dot_val)
                     if not cosines:
                         reasons.append("requested slope_facing did not match any sloped normal")
-            cosine = max(cosines) if cosines else (best_any_cosine if best_any_cosine > -1.0 else 0.0)
+            cosine = max(cosines) if cosines else (best_any_cosine if best_any_cosine is not None else 0.0)
             record = {"blr": blr, "slope_cosine": round(cosine, 8), "reasons": reasons}
             (rejects if reasons else matches).append(record)
         matches.sort(key=lambda record: (-record["slope_cosine"], record["blr"]))

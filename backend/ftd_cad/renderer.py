@@ -2160,6 +2160,11 @@ def render_views_png_with_meta(
     norm_overlay = _validate_overlay(overlay, loaded, loaded_diff, loaded_lint)
     construct_index = _validate_construct_index(construct_index, loaded, norm_overlay, loaded_diff)
 
+    allowed_diff_c = (
+        _resolve_allowed_diff_constructs(loaded, loaded_diff, construct_index)
+        if (norm_overlay == "diff" and loaded_diff is not None)
+        else None
+    )
     blocks: list[_MeshBlockInstance] = []
     has_obj = False
     if catalog is not None and norm_mode in ("auto", "mesh"):
@@ -2176,6 +2181,7 @@ def render_views_png_with_meta(
             lint_u8=_LINT_U8,
             ghost_rgb=_GHOST_RGB,
             is_record_decoration=_is_record_decoration,
+            allowed_diff_constructs=allowed_diff_c,
         )
 
     used_mode = "mesh" if (norm_mode == "mesh" or (norm_mode == "auto" and has_obj)) else "voxel"
@@ -2392,6 +2398,11 @@ def render_slice_png_with_meta(
     norm_overlay = _validate_overlay(overlay, loaded, loaded_diff, loaded_lint)
     construct_index = _validate_construct_index(construct_index, loaded, norm_overlay, loaded_diff)
 
+    allowed_diff_c = (
+        _resolve_allowed_diff_constructs(loaded, loaded_diff, construct_index)
+        if (norm_overlay == "diff" and loaded_diff is not None)
+        else None
+    )
     blocks: list[_MeshBlockInstance] = []
     has_obj = False
     if catalog is not None and norm_mode in ("auto", "mesh"):
@@ -2408,6 +2419,7 @@ def render_slice_png_with_meta(
             lint_u8=_LINT_U8,
             ghost_rgb=_GHOST_RGB,
             is_record_decoration=_is_record_decoration,
+            allowed_diff_constructs=allowed_diff_c,
         )
 
     used_mode = "mesh" if (norm_mode == "mesh" or (norm_mode == "auto" and has_obj)) else "voxel"
@@ -2482,7 +2494,8 @@ def render_slice_png_with_meta(
         c_suffix = f" [C{construct_index}]" if construct_index is not None else ""
         badge = used_mode.upper() + (" CROP" if region is not None else "")
         left_title = f"{craft_name}{c_suffix}  |  {norm_axis.upper()}={coord}m  |  {norm_overlay.upper()}  |  {badge}"
-        _draw_header(draw, width, header_h, left_title, f"Blocks: {len(blocks):,}", font_title, font_meta)
+        count_label = f"Boxes: {len(blocks):,}" if used_mode == "voxel" else f"Blocks: {len(blocks):,}"
+        _draw_header(draw, width, header_h, left_title, count_label, font_title, font_meta)
 
         if show_legend and legend_h > 0:
             legend_items = _build_legend_items(loaded, norm_overlay, loaded_diff, loaded_lint)

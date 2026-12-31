@@ -278,6 +278,285 @@ _GEOM_FACES: dict[str, tuple[tuple[int, int, int], str]] = {
     "+Z": ((0, 0, 1), "-Z"), "-Z": ((0, 0, -1), "+Z"),
 }
 
+_GEOM_CARDINAL_DELTAS: tuple[tuple[int, int, int], ...] = (
+    (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1),
+)
+
+
+def _is_geom_eligible_item(item: Any) -> bool:
+    return (
+        item is not None
+        and not item.is_full_opaque_box
+        and (item.category == "Core_Structural" or bool(item.flags.get("structural_component")))
+    )
+
+
+def _get_projected_geom_and_cov(
+    item: Any,
+    blr: int,
+    catalog: Catalog,
+    proj_cache: dict[tuple[str, int], tuple[dict[str, Any], dict[tuple[tuple[int, int, int], str], float]]],
+) -> tuple[dict[str, Any], dict[tuple[tuple[int, int, int], str], float]]:
+    """Memoize `(guid, blr)` projected geometry and `(local_voxel, face) -> coverage` table."""
+    safe_blr = blr if 0 <= blr <= 23 else 0
+    key = (item.guid, safe_blr)
+    cached = proj_cache.get(key)
+    if cached is not None:
+        return cached
+    geo = project_geometry_at_blr(analyze_item_geometry(item, catalog), safe_blr)
+    cov_map: dict[tuple[tuple[int, int, int], str], float] = {}
+    for entry in geo.get("voxel_faces", ()):
+        v = entry["voxel"]
+        cov_map[((int(v[0]), int(v[1]), int(v[2])), str(entry["face"]))] = float(entry["coverage"])
+    pair = (geo, cov_map)
+    proj_cache[key] = pair
+    return pair
+
+
+def _compute_voxel_bbox(
+    voxel_map: dict[tuple[int, int, int], int],
+) -> tuple[int, int, int, int, int, int] | None:
+    if not voxel_map:
+        return None
+    it = iter(voxel_map)
+    x0, y0, z0 = next(it)
+    min_x = max_x = x0
+    min_y = max_y = y0
+    min_z = max_z = z0
+    for vx, vy, vz in it:
+        if vx < min_x:
+            min_x = vx
+        elif vx > max_x:
+            max_x = vx
+        if vy < min_y:
+            min_y = vy
+        elif vy > max_y:
+            max_y = vy
+        if vz < min_z:
+            min_z = vz
+        elif vz > max_z:
+            max_z = vz
+    return (min_x, max_x, min_y, max_y, min_z, max_z)
+
+
+def _is_exterior_air_voxel(
+    start: tuple[int, int, int],
+    voxel_map: dict[tuple[int, int, int], int],
+    bbox: tuple[int, int, int, int, int, int] | None,
+    cache: dict[tuple[int, int, int], bool],
+    max_visit: int = 2048,
+) -> bool:
+    """Return True if empty voxel `start` reaches outside the construct bbox (not an enclosed air-gap cavity)."""
+    if start in voxel_map:
+        return False
+    cached = cache.get(start)
+    if cached is not None:
+        return cached
+    if bbox is None:
+        cache[start] = True
+        return True
+    min_x, max_x, min_y, max_y, min_z, max_z = bbox
+    sx, sy, sz = start
+    if sx < min_x or sx > max_x or sy < min_y or sy > max_y or sz < min_z or sz > max_z:
+        cache[start] = True
+        return True
+
+    # Fast 6-ray escape check: resolves >99% of exterior air voxels in microseconds.
+    for dx, dy, dz in _GEOM_CARDINAL_DELTAS:
+        cx, cy, cz = sx + dx, sy + dy, sz + dz
+        blocked = False
+        while min_x <= cx <= max_x and min_y <= cy <= max_y and min_z <= cz <= max_z:
+            if (cx, cy, cz) in voxel_map:
+                blocked = True
+                break
+            cx += dx
+            cy += dy
+            cz += dz
+        if not blocked:
+            cache[start] = True
+            return True
+
+    # Bounded BFS to distinguish enclosed internal HESH/HEAT air-gap cavities from overhangs.
+    from collections import deque
+
+    visited: set[tuple[int, int, int]] = {start}
+    queue: deque[tuple[int, int, int]] = deque([start])
+    escaped = False
+    while queue:
+        vx, vy, vz = queue.popleft()
+        for dx, dy, dz in _GEOM_CARDINAL_DELTAS:
+            nx, ny, nz = vx + dx, vy + dy, vz + dz
+            nb = (nx, ny, nz)
+            if nb in visited or nb in voxel_map:
+                continue
+            nb_cached = cache.get(nb)
+            if nb_cached is not None:
+                escaped = nb_cached
+                queue.clear()
+                break
+            if nx < min_x or nx > max_x or ny < min_y or ny > max_y or nz < min_z or nz > max_z:
+                escaped = True
+                queue.clear()
+                break
+            visited.add(nb)
+            if len(visited) >= max_visit:
+                escaped = True
+                queue.clear()
+                break
+            queue.append(nb)
+
+    for v in visited:
+        cache[v] = escaped
+    return escaped
+
+
+def _evaluate_geometry_block_raw(
+    block: BlockRecord,
+    voxel_map: dict[tuple[int, int, int], int],
+    blocks_by_slot: dict[int, BlockRecord],
+    geometry_by_slot: dict[int, dict[str, Any]],
+    get_voxel_face_cov: Any,
+    catalog: Catalog,
+    *,
+    slot_index: int,
+    voxel_bbox: tuple[int, int, int, int, int, int] | None = None,
+    exterior_air_cache: dict[tuple[int, int, int], bool] | None = None,
+) -> list[dict[str, Any]]:
+    """Evaluate geometry orientation and seam rules for one slot, returning slot-keyed templates."""
+    item = catalog.get(block.guid) if block.guid else None
+    if (
+        not _is_geom_eligible_item(item)
+        or "decoration" in block.roles
+        or "subconstruct_mount" in block.roles
+    ):
+        return []
+    geo = geometry_by_slot.get(slot_index)
+    if geo is None or geo.get("geometry_source") != "obj_mesh" or not geo.get("sloped_normals"):
+        return []
+
+    from .voxel_graph import block_local_voxels
+
+    occupied = block_local_voxels(block)
+    bbox = voxel_bbox if voxel_bbox is not None else _compute_voxel_bbox(voxel_map)
+    air_cache = exterior_air_cache if exterior_air_cache is not None else {}
+
+    outer: list[tuple[tuple[int, int, int], str, float, int | None, tuple[int, int, int]]] = []
+    has_exterior_air = False
+    for voxel in occupied:
+        local_voxel = (
+            voxel[0] - block.local_position[0],
+            voxel[1] - block.local_position[1],
+            voxel[2] - block.local_position[2],
+        )
+        for face, (delta, _opposite) in _GEOM_FACES.items():
+            neighbor_pos = (voxel[0] + delta[0], voxel[1] + delta[1], voxel[2] + delta[2])
+            neighbor_slot = voxel_map.get(neighbor_pos)
+            if neighbor_slot == slot_index:
+                continue
+            cov = get_voxel_face_cov(slot_index, local_voxel, face)
+            if cov is None:
+                cov = 0.0
+            if neighbor_slot is None and not has_exterior_air:
+                if _is_exterior_air_voxel(neighbor_pos, voxel_map, bbox, air_cache):
+                    has_exterior_air = True
+            outer.append((voxel, face, float(cov), neighbor_slot, neighbor_pos))
+
+    if not has_exterior_air:
+        return []
+
+    solid_open: list[tuple[str, tuple[int, int, int]]] = []
+    air_full: list[str] = []
+    for voxel, face, cov, neighbor_slot, neighbor_pos in outer:
+        if neighbor_slot is None:
+            if cov >= 0.90 and _is_exterior_air_voxel(neighbor_pos, voxel_map, bbox, air_cache):
+                air_full.append(face)
+            continue
+        neighbor = blocks_by_slot.get(neighbor_slot)
+        if neighbor is None:
+            continue
+        delta, opp = _GEOM_FACES[face]
+        n_local = (
+            neighbor_pos[0] - neighbor.local_position[0],
+            neighbor_pos[1] - neighbor.local_position[1],
+            neighbor_pos[2] - neighbor.local_position[2],
+        )
+        n_cov = get_voxel_face_cov(neighbor_slot, n_local, opp)
+        n_item = catalog.get(neighbor.guid) if neighbor.guid else None
+        if (n_item is not None and n_item.is_full_opaque_box) or (n_cov is not None and n_cov >= 0.90):
+            if cov < 0.05:
+                solid_open.append((face, delta))
+
+    templates: list[dict[str, Any]] = []
+    primary = geo["sloped_normals"][0]["normal"]
+    reversed_slope = bool(
+        air_full
+        and solid_open
+        and any(sum(primary[i] * d[i] for i in range(3)) > 0.15 for _, d in solid_open)
+    )
+    if reversed_slope:
+        solid_set = {f for f, _ in solid_open}
+        air_set = set(air_full)
+        conflict = solid_set & air_set
+        full_faces_arg = sorted(solid_set - conflict)
+        open_faces_arg = sorted(air_set - conflict)
+        extents = geo.get("extents") or [1.0, 1.0, 1.0]
+        max_ext = max(extents)
+        max_axes = [i for i, e in enumerate(extents) if abs(e - max_ext) <= 1e-6]
+        long_axis_arg = "xyz"[max_axes[0]] if len(max_axes) == 1 else None
+        suggestion = solve_block_rotation(
+            item,
+            catalog,
+            full_faces=full_faces_arg or None,
+            open_faces=open_faces_arg or None,
+            long_axis=long_axis_arg,
+            check_mirror_twin=True,
+        )
+        templates.append({
+            "rule_id": "SLOPE_REVERSED_EXTERIOR",
+            "rule_group": "geometry",
+            "severity_code": SEVERITY_WARNING,
+            "title": f"Reversed exterior slope on {block.display_name}",
+            "message": "The sloped face points toward solid neighboring armor while a full face is exposed to air.",
+            "caveat": None,
+            "related_slots": [],
+            "suggested_blr": suggestion.get("recommended_blr"),
+            "suggested_guid": suggestion.get("recommended_guid") if suggestion.get("used_mirror_twin") else None,
+        })
+
+    mismatch_slots: list[int] = []
+    for voxel, face, cov_a, neighbor_slot, neighbor_pos in outer:
+        if neighbor_slot is None or neighbor_slot == slot_index:
+            continue
+        neighbor = blocks_by_slot.get(neighbor_slot)
+        other_geo = geometry_by_slot.get(neighbor_slot)
+        other_item = catalog.get(neighbor.guid) if neighbor and neighbor.guid else None
+        if neighbor is None or other_item is None or other_item.is_full_opaque_box or not other_geo or other_geo.get("geometry_source") != "obj_mesh":
+            continue
+        _, opp = _GEOM_FACES[face]
+        local_neighbor = (
+            neighbor_pos[0] - neighbor.local_position[0],
+            neighbor_pos[1] - neighbor.local_position[1],
+            neighbor_pos[2] - neighbor.local_position[2],
+        )
+        cov_b = get_voxel_face_cov(neighbor_slot, local_neighbor, opp)
+        if cov_b is None:
+            continue
+        if 0.05 <= cov_a < 0.90 and cov_b < 0.90 and (cov_b < 0.05 or abs(cov_a - cov_b) > 0.25):
+            mismatch_slots.append(neighbor_slot)
+    if mismatch_slots and not reversed_slope:
+        templates.append({
+            "rule_id": "SLOPE_SEAM_MISMATCH",
+            "rule_group": "geometry",
+            "severity_code": SEVERITY_INFO,
+            "title": f"Slope seam mismatch on {block.display_name}",
+            "message": "Adjacent sloped faces have partial or empty coverage that does not align.",
+            "caveat": None,
+            "related_slots": sorted(set(mismatch_slots)),
+            "suggested_blr": None,
+            "suggested_guid": None,
+        })
+    return templates
+
 
 def evaluate_geometry_block(
     block: BlockRecord,
@@ -289,97 +568,44 @@ def evaluate_geometry_block(
     get_voxel_face_cov: Any,
     catalog: Catalog,
     slot_index: int | None = None,
+    voxel_bbox: tuple[int, int, int, int, int, int] | None = None,
+    exterior_air_cache: dict[tuple[int, int, int], bool] | None = None,
 ) -> list[dict[str, Any]]:
     """Evaluate geometry orientation and seam rules for one eligible block."""
-    item = catalog.get(block.guid) if block.guid else None
-    if (
-        item is None or "decoration" in block.roles or "subconstruct_mount" in block.roles
-        or item.is_full_opaque_box
-        or not (item.category == "Core_Structural" or item.flags.get("structural_component"))
-    ):
-        return []
     slot = block.block_index if slot_index is None else slot_index
-    geo = geometry_by_slot.get(slot)
-    if geo is None or geo.get("geometry_source") != "obj_mesh" or not geo.get("sloped_normals"):
-        return []
-
-    from .voxel_graph import block_local_voxels
-
-    occupied = block_local_voxels(block)
-    outer: list[tuple[tuple[int, int, int], str, float, int | None]] = []
-    for voxel in occupied:
-        for face, (delta, opposite) in _GEOM_FACES.items():
-            neighbor_pos = tuple(voxel[i] + delta[i] for i in range(3))
-            neighbor_slot = voxel_map.get(neighbor_pos)
-            if neighbor_slot == slot:
-                continue
-            local_voxel = tuple(voxel[i] - block.local_position[i] for i in range(3))
-            cov = get_voxel_face_cov(slot, local_voxel, face)
-            if cov is None:
-                cov = 0.0
-            outer.append((voxel, face, float(cov), neighbor_slot))
-
-    has_air = any(neighbor is None for _, _, _, neighbor in outer)
-    if not has_air:
-        return []
-    solid_open: list[tuple[str, tuple[int, int, int]]] = []
-    air_full: list[str] = []
-    for voxel, face, cov, neighbor_slot in outer:
-        if neighbor_slot is None:
-            if cov >= 0.90:
-                air_full.append(face)
-            continue
-        neighbor = blocks_by_slot.get(neighbor_slot)
-        if neighbor is None:
-            continue
-        opp = _GEOM_FACES[face][1]
-        n_cov = get_voxel_face_cov(neighbor_slot, tuple(voxel[i] + _GEOM_FACES[face][0][i] - neighbor.local_position[i] for i in range(3)), opp)
-        n_item = catalog.get(neighbor.guid) if neighbor.guid else None
-        if (n_item is not None and n_item.is_full_opaque_box) or (n_cov is not None and n_cov >= 0.90):
-            if cov < 0.05:
-                solid_open.append((face, _GEOM_FACES[face][0]))
-
+    templates = _evaluate_geometry_block_raw(
+        block,
+        voxel_map,
+        blocks_by_slot,
+        geometry_by_slot,
+        get_voxel_face_cov,
+        catalog,
+        slot_index=slot,
+        voxel_bbox=voxel_bbox,
+        exterior_air_cache=exterior_air_cache,
+    )
     findings: list[dict[str, Any]] = []
-    primary = geo["sloped_normals"][0]["normal"]
-    reversed_slope = bool(air_full and solid_open and any(sum(primary[i] * d[i] for i in range(3)) > 0.15 for _, d in solid_open))
-    if reversed_slope:
-        inst = instance_index
-        suggestion = solve_block_rotation(item, catalog, full_faces=[f for f, _ in solid_open], open_faces=air_full, check_mirror_twin=True)
-        findings.append(_make_finding(
-            rule_id="SLOPE_REVERSED_EXTERIOR", rule_group="geometry", severity_code=SEVERITY_WARNING,
-            title=f"Reversed exterior slope on {block.display_name}",
-            message="The sloped face points toward solid neighboring armor while a full face is exposed to air.",
-            caveat=None, instance_index=inst, block=block,
-            suggested_blr=suggestion.get("recommended_blr"),
-            suggested_guid=suggestion.get("recommended_guid") if suggestion.get("used_mirror_twin") else None,
-        ))
-
-    mismatch: list[int] = []
-    for voxel, face, cov_a, neighbor_slot in outer:
-        if neighbor_slot is None or neighbor_slot == slot:
-            continue
-        neighbor = blocks_by_slot.get(neighbor_slot)
-        other_geo = geometry_by_slot.get(neighbor_slot)
-        other_item = catalog.get(neighbor.guid) if neighbor and neighbor.guid else None
-        if neighbor is None or other_item is None or other_item.is_full_opaque_box or not other_geo or other_geo.get("geometry_source") != "obj_mesh":
-            continue
-        opp = _GEOM_FACES[face][1]
-        local_neighbor = tuple(voxel[i] + _GEOM_FACES[face][0][i] - neighbor.local_position[i] for i in range(3))
-        cov_b = get_voxel_face_cov(neighbor_slot, local_neighbor, opp)
-        if cov_b is None:
-            continue
-        if cov_a < 0.90 and cov_b < 0.90 and 0.05 <= cov_a < 0.90 and (cov_b < 0.05 or (cov_b >= 0.05 and abs(cov_a - cov_b) > 0.25)):
-            other_inst = instance_by_slot.get(neighbor_slot)
-            if other_inst is not None:
-                mismatch.append(other_inst)
-    if mismatch and not reversed_slope:
-        findings.append(_make_finding(
-            rule_id="SLOPE_SEAM_MISMATCH", rule_group="geometry", severity_code=SEVERITY_INFO,
-            title=f"Slope seam mismatch on {block.display_name}",
-            message="Adjacent sloped faces have partial or empty coverage that does not align.",
-            caveat=None, instance_index=instance_index, block=block,
-            related_instance_indices=sorted(set(mismatch)),
-        ))
+    for tmpl in templates:
+        related_insts = [
+            instance_by_slot[rel_slot]
+            for rel_slot in tmpl["related_slots"]
+            if rel_slot in instance_by_slot
+        ]
+        findings.append(
+            _make_finding(
+                rule_id=tmpl["rule_id"],
+                rule_group=tmpl["rule_group"],
+                severity_code=tmpl["severity_code"],
+                title=tmpl["title"],
+                message=tmpl["message"],
+                caveat=tmpl["caveat"],
+                instance_index=instance_index,
+                block=block,
+                related_instance_indices=sorted(set(related_insts)) if related_insts else None,
+                suggested_blr=tmpl["suggested_blr"],
+                suggested_guid=tmpl["suggested_guid"],
+            )
+        )
     return findings
 
 
@@ -849,32 +1075,60 @@ def lint_blueprint(
     if opts.enable_geometry_rules:
         from .voxel_graph import block_local_voxels
 
+        proj_cache: dict[tuple[str, int], tuple[dict[str, Any], dict[tuple[tuple[int, int, int], str], float]]] = {}
         for c_idx, blocks in enumerate(loaded.construct_blocks):
             voxel_map: dict[tuple[int, int, int], int] = {}
-            blocks_by_slot = {b_idx: block for b_idx, block in enumerate(blocks)}
-            instance_by_slot = {b_idx: cb_to_instance[(c_idx, b_idx)] for b_idx in range(len(blocks)) if (c_idx, b_idx) in cb_to_instance}
+            blocks_by_slot: dict[int, BlockRecord] = {}
+            instance_by_slot: dict[int, int] = {}
             geometries: dict[int, dict[str, Any]] = {}
+            cov_by_slot: dict[int, dict[tuple[tuple[int, int, int], str], float]] = {}
+            sloped_indices: list[int] = []
             for b_idx, block in enumerate(blocks):
-                item = catalog.get(block.guid) if block.guid else None
-                if item is not None and not item.is_full_opaque_box and (item.category == "Core_Structural" or item.flags.get("structural_component")):
-                    geometries[b_idx] = project_geometry_at_blr(analyze_item_geometry(item, catalog), block.rotation_index)
-                    if geometries[b_idx].get("geometry_source") == "obj_mesh" and geometries[b_idx].get("sloped_normals"):
-                        geometry_rules_available = True
+                if "decoration" in block.roles:
+                    continue
+                blocks_by_slot[b_idx] = block
+                inst_i = cb_to_instance.get((c_idx, b_idx))
+                if inst_i is not None:
+                    instance_by_slot[b_idx] = inst_i
                 for voxel in block_local_voxels(block):
                     voxel_map[voxel] = b_idx
+                item = catalog.get(block.guid) if block.guid else None
+                if _is_geom_eligible_item(item) and "subconstruct_mount" not in block.roles:
+                    geo, cov_map = _get_projected_geom_and_cov(item, block.rotation_index, catalog, proj_cache)
+                    geometries[b_idx] = geo
+                    cov_by_slot[b_idx] = cov_map
+                    if geo.get("geometry_source") == "obj_mesh" and geo.get("sloped_normals"):
+                        geometry_rules_available = True
+                        sloped_indices.append(b_idx)
 
-            face_cov: dict[tuple[int, tuple[int, int, int], str], float] = {}
-            for b_idx, geo in geometries.items():
-                for entry in geo.get("voxel_faces", ()):
-                    face_cov[(b_idx, tuple(entry["voxel"]), entry["face"])] = float(entry["coverage"])
+            if not sloped_indices:
+                continue
+
+            voxel_bbox = _compute_voxel_bbox(voxel_map)
+            exterior_air_cache: dict[tuple[int, int, int], bool] = {}
 
             def get_cov(b_idx: int, local_voxel: tuple[int, int, int], face_name: str) -> float | None:
-                return face_cov.get((b_idx, local_voxel, face_name))
+                slot_cov = cov_by_slot.get(b_idx)
+                return slot_cov.get((local_voxel, face_name)) if slot_cov is not None else None
 
-            for b_idx, block in enumerate(blocks):
-                inst_idx = cb_to_instance.get((c_idx, b_idx))
+            for b_idx in sloped_indices:
+                inst_idx = instance_by_slot.get(b_idx)
                 if inst_idx is not None:
-                    all_findings.extend(evaluate_geometry_block(block, inst_idx, voxel_map, blocks_by_slot, instance_by_slot, geometries, get_cov, catalog))
+                    all_findings.extend(
+                        evaluate_geometry_block(
+                            blocks_by_slot[b_idx],
+                            inst_idx,
+                            voxel_map,
+                            blocks_by_slot,
+                            instance_by_slot,
+                            geometries,
+                            get_cov,
+                            catalog,
+                            slot_index=b_idx,
+                            voxel_bbox=voxel_bbox,
+                            exterior_air_cache=exterior_air_cache,
+                        )
+                    )
 
     # Sort deterministically and assign stable finding IDs
     all_findings.sort(

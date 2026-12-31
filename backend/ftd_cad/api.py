@@ -96,7 +96,7 @@ class FindRotationRequest(BaseModel):
     full_faces: list[str] | None = None
     open_faces: list[str] | None = None
     partial_faces: list[str] | None = None
-    slope_facing: str | list[float] | None = None
+    slope_facing: Any = None
     long_axis: str | None = None
     attach_faces: list[str] | None = None
     check_mirror_twin: bool = True
@@ -1139,7 +1139,10 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
         """Return mesh-derived block geometry projected at a requested BLR."""
         if not 0 <= rotation_index <= 23:
             raise HTTPException(status_code=400, detail="rotation_index must be in 0..23.")
-        catalog = state.get_catalog()
+        try:
+            catalog = state.get_catalog()
+        except (FileNotFoundError, OSError, ValueError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=500, detail=f"Catalog error: {exc}") from exc
         item = catalog.get(guid)
         if item is None:
             raise HTTPException(status_code=404, detail=f"Catalog block not found: {guid}")
@@ -1148,7 +1151,10 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
     @app.post("/api/catalog/block/find-rotation")
     def find_catalog_block_rotation(payload: FindRotationRequest) -> dict[str, Any]:
         """Solve a catalog block orientation matching requested face constraints."""
-        catalog = state.get_catalog()
+        try:
+            catalog = state.get_catalog()
+        except (FileNotFoundError, OSError, ValueError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=500, detail=f"Catalog error: {exc}") from exc
         item = catalog.get(payload.guid)
         if item is None:
             raise HTTPException(status_code=404, detail=f"Catalog block not found: {payload.guid}")
