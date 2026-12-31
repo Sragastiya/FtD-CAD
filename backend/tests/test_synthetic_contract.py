@@ -237,3 +237,16 @@ def test_partial_paint_alpha_blending(client_and_blueprint, tmp_path: Path):
     assert paint_colors[3] == pytest.approx(0.59, abs=1e-3)
     assert paint_colors[4] == pytest.approx(0.105, abs=1e-3)
     assert paint_colors[5] == pytest.approx(0.105, abs=1e-3)
+
+
+def test_default_blueprint_dirs_use_live_appdata_not_stale_documents():
+    from ftd_cad.config import DEFAULT_BLUEPRINT_DIRS
+
+    home = Path.home()
+    live_appdata = home / "AppData" / "LocalLow" / "Brilliant Skies" / "From_The_Depths"
+    linux_home = home / "From The Depths"
+    stale_documents = home / "Documents" / "From The Depths"
+
+    assert live_appdata in DEFAULT_BLUEPRINT_DIRS
+    assert linux_home in DEFAULT_BLUEPRINT_DIRS
+    assert stale_documents not in DEFAULT_BLUEPRINT_DIRS

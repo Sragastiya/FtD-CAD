@@ -49,8 +49,8 @@ def discover_default_game_dir() -> Path:
 
 DEFAULT_GAME_DIR = discover_default_game_dir()
 DEFAULT_BLUEPRINT_DIRS: tuple[Path, ...] = (
+    Path.home() / "AppData" / "LocalLow" / "Brilliant Skies" / "From_The_Depths",
     Path.home() / "From The Depths",
-    Path.home() / "Documents" / "From The Depths",
 )
 DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CATALOG_CACHE = DEFAULT_REPO_ROOT / "data" / "catalog.json"
