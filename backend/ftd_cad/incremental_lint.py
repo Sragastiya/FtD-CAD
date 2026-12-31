@@ -930,6 +930,7 @@ class IncrementalWorkspaceLint:
         self._geom_dirty_slots: set[tuple[int, int]] = set()
         self._geom_bbox: dict[int, tuple[int, int, int, int, int, int] | None] = {}
         self._geom_bbox_dirty: set[int] = set()
+        self._geom_solve_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
 
     def _make_record_from_fields(
         self,
@@ -1148,6 +1149,7 @@ class IncrementalWorkspaceLint:
         self._geom_dirty_slots.clear()
         self._geom_bbox.clear()
         self._geom_bbox_dirty.clear()
+        self._geom_solve_cache.clear()
 
         for c_idx, cs in enumerate(ws._constructs):
             recs: list[BlockRecord | None] = [None] * len(cs.slots)
@@ -1233,6 +1235,7 @@ class IncrementalWorkspaceLint:
         self._geom_dirty_slots.clear()
         self._geom_bbox.clear()
         self._geom_bbox_dirty.clear()
+        self._geom_solve_cache.clear()
 
         for c_idx, recs in enumerate(self._slot_records):
             vmap = self._geom_voxel_map[c_idx]
@@ -1982,6 +1985,7 @@ class IncrementalWorkspaceLint:
                             slot_index=slot_idx,
                             voxel_bbox=bbox,
                             exterior_air_cache=air_cache,
+                            solve_cache=self._geom_solve_cache,
                         )
                         if templates:
                             self._geom_findings_cache[key] = templates

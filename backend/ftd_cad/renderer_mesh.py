@@ -49,6 +49,7 @@ _SUBDIV_MAX_EDGE = 1.25
 _SUBDIV_MAX_DEPTH = 3
 _CREASE_DOT_THRESHOLD = 0.92
 _LOD_FULL_CRAFT_BLOCK_LIMIT = 3000
+_LOD_MEGASHIP_COARSE_BLOCK_LIMIT = 12000
 _LOD_FULL_CRAFT_TRI_LIMIT = 160
 _LOD_CLOSEUP_TRI_LIMIT = 2000
 
@@ -62,6 +63,7 @@ class _MeshRenderAsset:
     triangles: tuple[tuple[Vec3, Vec3, Vec3, Vec3, int], ...]
     is_closed_manifold: bool
     triangle_count: int
+    coarse_triangles: tuple[tuple[Vec3, Vec3, Vec3, Vec3, int], ...] = ()
 
 
 @dataclass(slots=True)
@@ -208,7 +210,25 @@ def _get_box_asset(size_neg: tuple[int, int, int], size_pos: tuple[int, int, int
             add_quad((xa, ya, z_max), (xb, ya, z_max), (xb, yb, z_max), (xa, yb, z_max), (0.0, 0.0, 1.0), at_y0, at_x1, at_y1, at_x0)
             add_quad((xb, ya, z_min), (xa, ya, z_min), (xa, yb, z_min), (xb, yb, z_min), (0.0, 0.0, -1.0), at_y0, at_x0, at_y1, at_x1)
 
-    asset = _MeshRenderAsset(triangles=tuple(tris), is_closed_manifold=True, triangle_count=len(tris))
+    coarse_tris: list[tuple[Vec3, Vec3, Vec3, Vec3, int]] = []
+    # 12-triangle unsubdivided outer box for megaship full-craft overviews
+    def add_coarse_quad(a: Vec3, b: Vec3, c: Vec3, d: Vec3, n: Vec3) -> None:
+        coarse_tris.append((a, b, c, n, 3))
+        coarse_tris.append((a, c, d, n, 6))
+
+    add_coarse_quad((x_max, y_min, z_min), (x_max, y_max, z_min), (x_max, y_max, z_max), (x_max, y_min, z_max), (1.0, 0.0, 0.0))
+    add_coarse_quad((x_min, y_min, z_max), (x_min, y_max, z_max), (x_min, y_max, z_min), (x_min, y_min, z_min), (-1.0, 0.0, 0.0))
+    add_coarse_quad((x_min, y_max, z_min), (x_min, y_max, z_max), (x_max, y_max, z_max), (x_max, y_max, z_min), (0.0, 1.0, 0.0))
+    add_coarse_quad((x_min, y_min, z_max), (x_min, y_min, z_min), (x_max, y_min, z_min), (x_max, y_min, z_max), (0.0, -1.0, 0.0))
+    add_coarse_quad((x_min, y_min, z_max), (x_max, y_min, z_max), (x_max, y_max, z_max), (x_min, y_max, z_max), (0.0, 0.0, 1.0))
+    add_coarse_quad((x_max, y_min, z_min), (x_min, y_min, z_min), (x_min, y_max, z_min), (x_max, y_max, z_min), (0.0, 0.0, -1.0))
+
+    asset = _MeshRenderAsset(
+        triangles=tuple(tris),
+        is_closed_manifold=True,
+        triangle_count=len(tris),
+        coarse_triangles=tuple(coarse_tris),
+    )
     with _RENDER_CACHE_LOCK:
         if len(_BOX_ASSET_CACHE) < 128:
             _BOX_ASSET_CACHE[key] = asset
@@ -295,6 +315,7 @@ def _load_render_asset(mesh: Any) -> _MeshRenderAsset | None:
                 if is_crease:
                     crease_edges.add(ek)
 
+        coarse: list[tuple[Vec3, Vec3, Vec3, Vec3, int]] = []
         subdivided: list[tuple[Vec3, Vec3, Vec3, Vec3, int]] = []
         max_edge_sq = _SUBDIV_MAX_EDGE * _SUBDIV_MAX_EDGE
         for v0, v1, v2, n_ftd in raw_tris:
@@ -309,12 +330,14 @@ def _load_render_asset(mesh: Any) -> _MeshRenderAsset | None:
                 mask |= 2
             if e20 in crease_edges:
                 mask |= 4
+            coarse.append((v0, v1, v2, n_ftd, mask))
             _subdivide_triangle(v0, v1, v2, n_ftd, mask, max_edge_sq=max_edge_sq, depth=0, out=subdivided)
 
         asset = _MeshRenderAsset(
             triangles=tuple(subdivided),
             is_closed_manifold=bool(geo.get("is_closed_manifold")),
             triangle_count=len(raw_tris),
+            coarse_triangles=tuple(coarse),
         )
     except (FileNotFoundError, OSError, MeshTooLargeError, ValueError):
         asset = None
@@ -724,6 +747,7 @@ def _transform_block_asset(
     *,
     construct_index: int | None,
     region: tuple[Vec3, Vec3] | None,
+    use_coarse: bool = False,
 ) -> list[tuple[Vec3, Vec3, Vec3, Vec3, int]]:
     """Transform cached FtD-local triangles into render world space."""
     m = BLR_MATRICES[blk.blr if 0 <= blk.blr < 24 else 0]
@@ -739,8 +763,9 @@ def _transform_block_asset(
 
     out: list[tuple[Vec3, Vec3, Vec3, Vec3, int]] = []
     r_lo, r_hi = region if region is not None else (None, None)
+    src_tris = asset.coarse_triangles if (use_coarse and asset.coarse_triangles) else asset.triangles
 
-    for v0, v1, v2, n, cmask in asset.triangles:
+    for v0, v1, v2, n, cmask in src_tris:
         p0: Vec3 = (m00 * v0[0] + m01 * v0[1] + m02 * v0[2] + lx, m10 * v0[0] + m11 * v0[1] + m12 * v0[2] + ly, m20 * v0[0] + m21 * v0[1] + m22 * v0[2] + lz)
         p1: Vec3 = (m00 * v1[0] + m01 * v1[1] + m02 * v1[2] + lx, m10 * v1[0] + m11 * v1[1] + m12 * v1[2] + ly, m20 * v1[0] + m21 * v1[1] + m22 * v1[2] + lz)
         p2: Vec3 = (m00 * v2[0] + m01 * v2[1] + m02 * v2[2] + lx, m10 * v2[0] + m11 * v2[1] + m12 * v2[2] + ly, m20 * v2[0] + m21 * v2[1] + m22 * v2[2] + lz)
@@ -786,25 +811,49 @@ def _resolve_block_geometries(
     mesh_rendered = 0
     box_fallbacks = 0
     heavy_scene = (not is_closeup_or_slice) and len(blocks) > _LOD_FULL_CRAFT_BLOCK_LIMIT
+    megaship_coarse = (not is_closeup_or_slice) and len(blocks) > _LOD_MEGASHIP_COARSE_BLOCK_LIMIT
     tri_limit = _LOD_CLOSEUP_TRI_LIMIT if is_closeup_or_slice else _LOD_FULL_CRAFT_TRI_LIMIT
 
     for blk in blocks:
         if blk.is_full_opaque_box:
             asset = _get_box_asset(blk.size_neg, blk.size_pos)
-            tris = _transform_block_asset(blk, asset, construct_index=construct_index, region=region)
+            tris = _transform_block_asset(
+                blk,
+                asset,
+                construct_index=construct_index,
+                region=region,
+                use_coarse=megaship_coarse,
+            )
             if tris:
                 resolved.append((blk, True, tris))
             continue
 
         mesh_asset = _load_render_asset(blk.mesh)
-        if mesh_asset is not None and (not heavy_scene or blk.is_structural or mesh_asset.triangle_count <= tri_limit):
-            tris = _transform_block_asset(blk, mesh_asset, construct_index=construct_index, region=region)
+        allow_mesh = mesh_asset is not None and (
+            (mesh_asset.triangle_count <= tri_limit)
+            or (not heavy_scene)
+            or (blk.is_structural and not megaship_coarse)
+        )
+        if allow_mesh and mesh_asset is not None:
+            tris = _transform_block_asset(
+                blk,
+                mesh_asset,
+                construct_index=construct_index,
+                region=region,
+                use_coarse=megaship_coarse,
+            )
             if tris:
                 resolved.append((blk, mesh_asset.is_closed_manifold, tris))
                 mesh_rendered += 1
         else:
             box_asset = _get_box_asset(blk.size_neg, blk.size_pos)
-            tris = _transform_block_asset(blk, box_asset, construct_index=construct_index, region=region)
+            tris = _transform_block_asset(
+                blk,
+                box_asset,
+                construct_index=construct_index,
+                region=region,
+                use_coarse=megaship_coarse,
+            )
             if tris:
                 resolved.append((blk, True, tris))
                 box_fallbacks += 1

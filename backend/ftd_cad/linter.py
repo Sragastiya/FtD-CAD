@@ -421,6 +421,7 @@ def _evaluate_geometry_block_raw(
     slot_index: int,
     voxel_bbox: tuple[int, int, int, int, int, int] | None = None,
     exterior_air_cache: dict[tuple[int, int, int], bool] | None = None,
+    solve_cache: dict[tuple[Any, ...], dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Evaluate geometry orientation and seam rules for one slot, returning slot-keyed templates."""
     item = catalog.get(block.guid) if block.guid else None
@@ -503,14 +504,19 @@ def _evaluate_geometry_block_raw(
         max_ext = max(extents)
         max_axes = [i for i, e in enumerate(extents) if abs(e - max_ext) <= 1e-6]
         long_axis_arg = "xyz"[max_axes[0]] if len(max_axes) == 1 else None
-        suggestion = solve_block_rotation(
-            item,
-            catalog,
-            full_faces=full_faces_arg or None,
-            open_faces=open_faces_arg or None,
-            long_axis=long_axis_arg,
-            check_mirror_twin=True,
-        )
+        solve_key = (item.guid, tuple(full_faces_arg), tuple(open_faces_arg), long_axis_arg)
+        suggestion = solve_cache.get(solve_key) if solve_cache is not None else None
+        if suggestion is None:
+            suggestion = solve_block_rotation(
+                item,
+                catalog,
+                full_faces=full_faces_arg or None,
+                open_faces=open_faces_arg or None,
+                long_axis=long_axis_arg,
+                check_mirror_twin=True,
+            )
+            if solve_cache is not None:
+                solve_cache[solve_key] = suggestion
         templates.append({
             "rule_id": "SLOPE_REVERSED_EXTERIOR",
             "rule_group": "geometry",
@@ -570,6 +576,7 @@ def evaluate_geometry_block(
     slot_index: int | None = None,
     voxel_bbox: tuple[int, int, int, int, int, int] | None = None,
     exterior_air_cache: dict[tuple[int, int, int], bool] | None = None,
+    solve_cache: dict[tuple[Any, ...], dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Evaluate geometry orientation and seam rules for one eligible block."""
     slot = block.block_index if slot_index is None else slot_index
@@ -583,6 +590,7 @@ def evaluate_geometry_block(
         slot_index=slot,
         voxel_bbox=voxel_bbox,
         exterior_air_cache=exterior_air_cache,
+        solve_cache=solve_cache,
     )
     findings: list[dict[str, Any]] = []
     for tmpl in templates:
@@ -1076,6 +1084,7 @@ def lint_blueprint(
         from .voxel_graph import block_local_voxels
 
         proj_cache: dict[tuple[str, int], tuple[dict[str, Any], dict[tuple[tuple[int, int, int], str], float]]] = {}
+        solve_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
         for c_idx, blocks in enumerate(loaded.construct_blocks):
             voxel_map: dict[tuple[int, int, int], int] = {}
             blocks_by_slot: dict[int, BlockRecord] = {}
@@ -1127,6 +1136,7 @@ def lint_blueprint(
                             slot_index=b_idx,
                             voxel_bbox=voxel_bbox,
                             exterior_air_cache=exterior_air_cache,
+                            solve_cache=solve_cache,
                         )
                     )
 
