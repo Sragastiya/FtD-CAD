@@ -1328,3 +1328,39 @@ def test_construct_subsystems_summary_synthetic_and_real(editor_env):
         break
     if not checked:
         pytest.skip("No suitable medium real blueprint found")
+
+
+def test_blank_blueprint_includes_valid_root_vehicle_item_number(editor_env):
+    """Blank crafts must set Blueprint.ItemNumber mapped to Vehicle GUID in ItemDictionary so FtD can load them."""
+    from ftd_cad.serializer import DEFAULT_VEHICLE_CONSTRUCT_GUID
+
+    client, _ = editor_env
+    opened = client.post("/api/editor/open", json={"blank": True, "name": "Spawnable Craft", "include_instances": False})
+    assert opened.status_code == 200, opened.text
+    ws_id = opened.json()["workspace_id"]
+
+    res = client.post(
+        f"/api/editor/{ws_id}/ops",
+        json={
+            "op": {
+                "type": "place_blocks",
+                "construct_index": 0,
+                "blocks": [{"guid": WOOD, "position": [0, 0, 0], "rotation_index": 0, "color_index": 1}],
+            }
+        },
+    )
+    assert res.status_code == 200, res.text
+
+    exported = json.loads(client.get(f"/api/editor/{ws_id}/export").content)
+    bp = exported["Blueprint"]
+    item_dict = exported["ItemDictionary"]
+    assert "ItemNumber" in bp
+    item_num = bp["ItemNumber"]
+    assert isinstance(item_num, int)
+    assert str(item_num) in item_dict
+    assert item_dict[str(item_num)] == DEFAULT_VEHICLE_CONSTRUCT_GUID
+    assert bp["BlockIds"] == [1]
+    assert item_dict["1"] == WOOD
+    assert bp["BlockStringData"] == []
+    assert bp["BlockStringDataIds"] == []
+    assert bp["SerialisedInfo"] == {"JsonDictionary": {}, "IsEmpty": True}

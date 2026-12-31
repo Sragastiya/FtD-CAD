@@ -339,6 +339,10 @@ def encode_block_states(states: list[str]) -> str:
     return "".join(normalized)
 
 
+# Canonical From The Depths root Vehicle construct GUID (`Vehicle_e63040c.item`).
+DEFAULT_VEHICLE_CONSTRUCT_GUID = "e63040c9-0027-4fd3-be30-67fe3e950140"
+
+
 def make_blank_blueprint_raw(name: str = "New Blueprint") -> dict[str, Any]:
     """Create a minimal valid FtD `.blueprint` root dictionary with a 32-slot `COL` palette."""
     bp_name = str(name).strip() or "New Blueprint"
@@ -346,26 +350,35 @@ def make_blank_blueprint_raw(name: str = "New Blueprint") -> dict[str, Any]:
         "Name": bp_name,
         "Version": 1,
         "FileModelVersion": {"Major": 1, "Minor": 0},
-        "ItemDictionary": {},
+        "ItemDictionary": {"0": DEFAULT_VEHICLE_CONSTRUCT_GUID},
         "SavedTotalBlockCount": 0,
         "SavedMaterialCost": 0.0,
         "ContainedMaterialCost": 0.0,
         "Blueprint": {
+            "ItemNumber": 0,
             "BlockIds": [],
             "BLP": [],
             "BLR": [],
             "BCI": [],
             "BlockData": "",
             "BlockState": "",
+            "BlockStringData": [],
+            "BlockStringDataIds": [],
             "BlockCount": 0,
             "AliveCount": 0,
             "TotalBlockCount": 0,
+            "ContainedMaterialCost": 0.0,
             "MinCords": "0,0,0",
             "MaxCords": "0,0,0",
             "COL": list(_DEFAULT_COL_PALETTE),
             "SCs": [],
             "GameVersion": "FtD-CAD-T4",
             "blueprintName": bp_name,
+            "blueprintVersion": 1,
+            "designChanged": False,
+            "PersistentBlockIndex": 0,
+            "PersistentSubObjectIndex": 0,
+            "SerialisedInfo": {"JsonDictionary": {}, "IsEmpty": True},
             "LocalPosition": "0,0,0",
             "LocalRotation": "0,0,0,1",
         },
