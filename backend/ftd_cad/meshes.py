@@ -32,8 +32,10 @@ def clear_mesh_cache() -> None:
     with _cache_lock:
         _mesh_cache.clear()
     from .geometry import clear_geometry_cache
+    from .renderer import clear_render_mesh_cache
 
     clear_geometry_cache()
+    clear_render_mesh_cache()
 
 
 def _round4(value: float) -> float:

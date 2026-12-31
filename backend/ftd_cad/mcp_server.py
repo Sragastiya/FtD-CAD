@@ -36,6 +36,7 @@ from .config import Settings, discover_blueprint_files
 from .diff import LoadedDiff, diff_blueprints
 from .editor import BlueprintWorkspace, strip_scene_instances
 from .linter import LintOptions, LoadedLint, lint_blueprint
+from .geometry import analyze_item_geometry, project_geometry_at_blr, solve_block_rotation
 from .serializer import parse_block_data_tlv
 
 logger = logging.getLogger("ftd_cad.mcp")
@@ -68,8 +69,9 @@ MCP_SERVER_INSTRUCTIONS = (
     "Workflow:\n"
     "1. list_blueprints -> load_blueprint (check constructs[].subsystems first to identify "
     "turrets/weapons instead of guessing by block count).\n"
-    "2. Verify geometry with render_views_png / render_slice_png plus query_slice / "
-    "query_region / inspect_block.\n"
+    "2. Before placing slopes, corners, or transitions, call find_block_rotation; inspect details "
+    "with inspect_block_geometry. Verify with render_views_png(render_mode='mesh', views='iso_all', "
+    "min_pos=[...], max_pos=[...]) or render_slice_png, plus query tools.\n"
     "3. open_workspace -> apply_cad_ops (single op or ops batch, max 50).\n"
     "4. Check export_blueprint(mode='diff'|'lint') and re-render.\n"
     "5. Persist with export_blueprint(mode='save_copy').\n"
@@ -79,8 +81,7 @@ MCP_SERVER_INSTRUCTIONS = (
     "especially across overlapping regions. It preserves BlockData, BlockStringData, "
     "BP1/BP2, and block states atomically.\n"
     "- Heed moved_with_block_data / copied_with_block_data warnings: binary BlockData is "
-    "preserved verbatim, so embedded local coordinate references (e.g. AdvCannonAmmoIntake "
-    "-> AdvAmmoController) still point to the old coordinates unless re-linked in-game.\n"
+    "preserved verbatim, so embedded local references may need in-game relinking.\n"
     "- inspect_block(include_block_data_tlv=true) returns neutral lossless ftd_tlv_v1 "
     "framing (tag_id, field_id, raw hex, finite numeric previews) or raw_hex_fallback "
     "without guessing unverified semantic field names.\n"
@@ -134,6 +135,15 @@ Construct hierarchy:
 5. **Persist safely:** `export_blueprint(workspace_id=..., mode="save_copy", filename="...", target_dir=...)`.
 
 ## 3. All 10 `apply_cad_ops` Operations (Exact Schemas)
+
+## Geometry Orientation Checks
+
+Inspect a shape with `inspect_block_geometry(guid="<block-guid>", rotation_index=0)` to see face coverage and slope normals.
+Then use `find_block_rotation(guid="<block-guid>", full_faces=["-Y","-Z"], slope_facing="+Y+Z")` before placing slope,
+corner, or transition blocks. After placement, verify with `render_views_png(views="iso_all", render_mode="mesh",
+min_pos=[0,0,0], max_pos=[2,2,2])`;
+use `render_slice_png` with `render_mode="mesh"` for a cutaway. `SLOPE_REVERSED_EXTERIOR`
+means an exposed slope points into full neighboring armor; its finding includes a suggested BLR when solvable.
 
 Call `apply_cad_ops` with `workspace_id` and exactly one of `op` (object) or `ops` (array, 1..`50` ops per call).
 Shared limits & types (`backend/ftd_cad/editor.py`):
@@ -482,6 +492,7 @@ def _parse_lint_options(args: dict[str, Any]) -> LintOptions:
         enable_armor_rules=enable_armor_rules,
         enable_volatility_rules=enable_volatility_rules,
         enable_structural_rules=enable_structural_rules,
+        enable_geometry_rules=_require_bool(args.get("enable_geometry_rules", True), "enable_geometry_rules"),
         min_armor_m=min_armor_m,
         min_armor_ac=min_armor_ac,
         min_chokepoint_blocks=min_chokepoint_blocks,
@@ -505,6 +516,7 @@ def _lint_options_schema_props() -> dict[str, Any]:
         "enable_armor_rules": {"type": "boolean", "default": True},
         "enable_volatility_rules": {"type": "boolean", "default": True},
         "enable_structural_rules": {"type": "boolean", "default": True},
+        "enable_geometry_rules": {"type": "boolean", "default": True},
         "min_armor_m": {"type": "integer", "default": 2, "minimum": 1, "maximum": 10},
         "min_armor_ac": {"type": "number", "default": 30.0, "minimum": 1.0, "maximum": 100.0},
         "min_chokepoint_blocks": {"type": "integer", "default": 25, "minimum": 2, "maximum": 10000},
@@ -709,6 +721,26 @@ def _tool_definitions() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "inspect_block_geometry",
+            "description": "Inspect mesh-derived face coverage and slope normals for a catalog block.",
+            "inputSchema": {"type": "object", "properties": {
+                "guid": {"type": "string"}, "rotation_index": {"type": "integer", "minimum": 0, "maximum": 23, "default": 0},
+            }, "required": ["guid"], "additionalProperties": False},
+        },
+        {
+            "name": "find_block_rotation",
+            "description": "Find a BLR and optional mirror twin matching face and slope constraints.",
+            "inputSchema": {"type": "object", "properties": {
+                "guid": {"type": "string"},
+                "full_faces": {"type": "array", "items": {"type": "string"}},
+                "open_faces": {"type": "array", "items": {"type": "string"}},
+                "partial_faces": {"type": "array", "items": {"type": "string"}},
+                "slope_facing": {"type": ["string", "array"]}, "long_axis": {"type": "string"},
+                "attach_faces": {"type": "array", "items": {"type": "string"}},
+                "check_mirror_twin": {"type": "boolean", "default": True},
+            }, "required": ["guid"], "additionalProperties": False},
+        },
+        {
             "name": "render_slice_png",
             "description": (
                 "Render a headless labeled 2D cross-section PNG image of a loaded blueprint or active workspace, "
@@ -734,6 +766,9 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "show_grid": {"type": "boolean", "default": True},
                     "show_legend": {"type": "boolean", "default": True},
                     "include_decorations": {"type": "boolean", "default": True},
+                    "render_mode": {"type": "string", "enum": ["auto", "mesh", "voxel"], "default": "auto"},
+                    "min_pos": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                    "max_pos": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
                 },
                 "additionalProperties": False,
             },
@@ -751,7 +786,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "workspace_id": {"type": "string", "description": "Active editor workspace ID (exclusive with blueprint_id)."},
                     "views": {
                         "type": "string",
-                        "enum": ["4view", "top", "side", "front", "iso"],
+                        "enum": ["4view", "top", "bottom", "side", "left", "front", "back", "iso", "iso_all"],
                         "default": "4view",
                     },
                     "overlay": {
@@ -766,6 +801,10 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "height": {"type": "integer", "default": 960, "minimum": MIN_IMAGE_DIM, "maximum": MAX_IMAGE_DIM},
                     "show_legend": {"type": "boolean", "default": True},
                     "include_decorations": {"type": "boolean", "default": True},
+                    "render_mode": {"type": "string", "enum": ["auto", "mesh", "voxel"], "default": "auto"},
+                    "iso_corner": {"type": "string", "enum": ["bow_stbd", "bow_port", "stern_stbd", "stern_port"], "default": "bow_stbd"},
+                    "min_pos": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                    "max_pos": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
                 },
                 "additionalProperties": False,
             },
@@ -943,6 +982,8 @@ class FtdCadMcpServer:
             "lint_blueprint": self._tool_lint_blueprint,
             "render_slice_png": self._tool_render_slice_png,
             "render_views_png": self._tool_render_views_png,
+            "inspect_block_geometry": self._tool_inspect_block_geometry,
+            "find_block_rotation": self._tool_find_block_rotation,
             "open_workspace": self._tool_open_workspace,
             "apply_cad_ops": self._tool_apply_cad_ops,
             "undo_redo_workspace": self._tool_undo_redo_workspace,
@@ -1476,8 +1517,32 @@ class FtdCadMcpServer:
         self.state.cache_lint(loaded_lint, generation=gen)
         return self._text_content(strip_lint_instances(loaded_lint.scene))
 
+    def _tool_inspect_block_geometry(self, args: dict[str, Any]) -> list[dict[str, Any]]:
+        """Return projected geometric coverage and slope data for a catalog GUID."""
+        guid = _require_str(args.get("guid"), "guid", non_empty=True)
+        rotation = _require_int(args.get("rotation_index", 0), "rotation_index", min_value=0, max_value=23)
+        catalog = self.state.get_catalog()
+        item = catalog.get(guid)
+        if item is None:
+            raise ValueError(f"Unknown catalog GUID: {guid}")
+        return self._text_content(project_geometry_at_blr(analyze_item_geometry(item, catalog), rotation))
+
+    def _tool_find_block_rotation(self, args: dict[str, Any]) -> list[dict[str, Any]]:
+        """Find a deterministic BLR satisfying requested geometry constraints."""
+        guid = _require_str(args.get("guid"), "guid", non_empty=True)
+        catalog = self.state.get_catalog()
+        item = catalog.get(guid)
+        if item is None:
+            raise ValueError(f"Unknown catalog GUID: {guid}")
+        return self._text_content(solve_block_rotation(
+            item, catalog, full_faces=args.get("full_faces"), open_faces=args.get("open_faces"),
+            partial_faces=args.get("partial_faces"), slope_facing=args.get("slope_facing"),
+            long_axis=args.get("long_axis"), attach_faces=args.get("attach_faces"),
+            check_mirror_twin=_require_bool(args.get("check_mirror_twin", True), "check_mirror_twin"),
+        ))
+
     def _tool_render_slice_png(self, args: dict[str, Any]) -> list[dict[str, Any]]:
-        from .renderer import render_slice_png
+        from .renderer import render_slice_png_with_meta
 
         loaded, ws_id = self._resolve_target_blueprint(args)
         axis = _require_str(args.get("axis", "y"), "axis", non_empty=True).strip().lower()
@@ -1490,8 +1555,13 @@ class FtdCadMcpServer:
         show_legend = _require_bool(args.get("show_legend", True), "show_legend")
         include_decorations = _require_bool(args.get("include_decorations", True), "include_decorations")
         loaded_diff, loaded_lint = self._resolve_optional_overlays(args)
+        render_mode = _require_str(args.get("render_mode", "auto"), "render_mode")
+        min_pos = args.get("min_pos")
+        max_pos = args.get("max_pos")
+        if (min_pos is None) != (max_pos is None):
+            raise ValueError("min_pos and max_pos must be provided together.")
 
-        png_bytes = render_slice_png(
+        png_bytes, render_meta = render_slice_png_with_meta(
             loaded,
             axis=axis,
             coord=coord,
@@ -1504,6 +1574,7 @@ class FtdCadMcpServer:
             show_grid=show_grid,
             show_legend=show_legend,
             include_decorations=include_decorations,
+            catalog=self.state.get_catalog(), render_mode=render_mode, min_pos=min_pos, max_pos=max_pos,
         )
         metadata: dict[str, Any] = {
             "blueprint_id": loaded.blueprint_id,
@@ -1515,6 +1586,10 @@ class FtdCadMcpServer:
             "width": width,
             "height": height,
             "size_bytes": len(png_bytes),
+            "render_mode_used": render_meta.get("render_mode_used"),
+            "mesh_blocks_rendered": render_meta.get("mesh_blocks_rendered", 0),
+            "box_fallback_blocks": render_meta.get("box_fallback_blocks", 0),
+            "region": render_meta.get("region"),
         }
         if ws_id is not None:
             metadata["workspace_id"] = ws_id
@@ -1531,7 +1606,7 @@ class FtdCadMcpServer:
         ]
 
     def _tool_render_views_png(self, args: dict[str, Any]) -> list[dict[str, Any]]:
-        from .renderer import render_views_png
+        from .renderer import render_views_png_with_meta
 
         loaded, ws_id = self._resolve_target_blueprint(args)
         views = _require_str(args.get("views", "4view"), "views", non_empty=True).strip().lower()
@@ -1542,8 +1617,14 @@ class FtdCadMcpServer:
         show_legend = _require_bool(args.get("show_legend", True), "show_legend")
         include_decorations = _require_bool(args.get("include_decorations", True), "include_decorations")
         loaded_diff, loaded_lint = self._resolve_optional_overlays(args)
+        render_mode = _require_str(args.get("render_mode", "auto"), "render_mode")
+        iso_corner = _require_str(args.get("iso_corner", "bow_stbd"), "iso_corner")
+        min_pos = args.get("min_pos")
+        max_pos = args.get("max_pos")
+        if (min_pos is None) != (max_pos is None):
+            raise ValueError("min_pos and max_pos must be provided together.")
 
-        png_bytes = render_views_png(
+        png_bytes, render_meta = render_views_png_with_meta(
             loaded,
             views=views,
             overlay=overlay,
@@ -1554,6 +1635,8 @@ class FtdCadMcpServer:
             height=height,
             show_legend=show_legend,
             include_decorations=include_decorations,
+            catalog=self.state.get_catalog(), render_mode=render_mode, iso_corner=iso_corner,
+            min_pos=min_pos, max_pos=max_pos,
         )
         metadata: dict[str, Any] = {
             "blueprint_id": loaded.blueprint_id,
@@ -1564,6 +1647,10 @@ class FtdCadMcpServer:
             "width": width,
             "height": height,
             "size_bytes": len(png_bytes),
+            "render_mode_used": render_meta.get("render_mode_used"),
+            "mesh_blocks_rendered": render_meta.get("mesh_blocks_rendered", 0),
+            "box_fallback_blocks": render_meta.get("box_fallback_blocks", 0),
+            "region": render_meta.get("region"),
         }
         if ws_id is not None:
             metadata["workspace_id"] = ws_id

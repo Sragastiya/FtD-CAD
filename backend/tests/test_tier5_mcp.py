@@ -47,6 +47,8 @@ EXPECTED_TOOLS: frozenset[str] = frozenset({
     "list_blueprints",
     "load_blueprint",
     "search_catalog_palette",
+    "inspect_block_geometry",
+    "find_block_rotation",
     "query_region",
     "query_slice",
     "inspect_block",
@@ -294,13 +296,13 @@ def test_jsonrpc_protocol_lifecycle_and_errors(mcp_env: dict[str, Any]) -> None:
     ping_resp = server.handle_message({"jsonrpc": "2.0", "id": 2, "method": "ping"})
     assert ping_resp == {"jsonrpc": "2.0", "id": 2, "result": {}}
 
-    # tools/list returns all 14 typed tools with JSON schemas
+    # tools/list returns all 16 typed tools with JSON schemas
     list_resp = server.handle_message({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
     assert list_resp is not None
     tools = list_resp["result"]["tools"]
     names = {t["name"] for t in tools}
     assert names == EXPECTED_TOOLS
-    assert len(tools) == 14
+    assert len(tools) == 16
     for tool in tools:
         assert isinstance(tool["description"], str) and tool["description"]
         assert tool["inputSchema"]["type"] == "object"
@@ -804,7 +806,7 @@ def test_stdio_roundtrip_and_loop_resilience(mcp_env: dict[str, Any]) -> None:
     assert parsed[2]["error"]["code"] == JSONRPC_PARSE_ERROR
 
     assert parsed[3]["id"] == 3
-    assert len(parsed[3]["result"]["tools"]) == 14
+    assert len(parsed[3]["result"]["tools"]) == 16
 
     assert parsed[4]["id"] == 4
     assert parsed[4]["result"]["isError"] is False

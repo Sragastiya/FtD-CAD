@@ -269,7 +269,7 @@ def _make_catalog(
                 name=it.mesh_guid,
                 obj_path=str(obj_path),
                 scale=list(scale),
-                source_mod="Synthetic",
+                mod_name="Synthetic",
                 offset=list(offset),
             )
     return Catalog(
@@ -536,29 +536,32 @@ def test_true_chiral_mirror_twin_swap_and_failed_twin_preserves_original_rejects
     """Chiral left block cannot match right constraints via any BLR 0..23; solver must recommend right twin."""
     left_item = _make_item(
         "chiral-left",
+        size_pos=(0, 0, 1),
         mesh_guid="mesh-chiral-left",
         mirror_lateral_guid="chiral-right",
     )
     right_item = _make_item(
         "chiral-right",
+        size_pos=(0, 0, 1),
         mesh_guid="mesh-chiral-right",
         mirror_lateral_guid="chiral-left",
     )
     cat = _make_catalog(
         tmp_path,
         [
-            (left_item, build_obj_from_ftd_tris(make_strict_chiral_tris("left")), [1.0, 1.0, 1.0], [0.0, 0.0, 0.0]),
-            (right_item, build_obj_from_ftd_tris(make_strict_chiral_tris("right")), [1.0, 1.0, 1.0], [0.0, 0.0, 0.0]),
+            (left_item, build_obj_from_ftd_tris(make_strict_chiral_tris("left")), [1.0, 1.0, 2.0], [0.0, 0.0, 0.5]),
+            (right_item, build_obj_from_ftd_tris(make_strict_chiral_tris("right")), [1.0, 1.0, 2.0], [0.0, 0.0, 0.5]),
         ],
     )
 
-    # Confirm left itself CANNOT match right's exact face signature under any of the 24 BLRs!
+    # Confirm left itself CANNOT match right's exact face+long_axis signature under any of the 24 BLRs!
     no_twin = solve_block_rotation(
         "chiral-left",
         cat,
         full_faces=["-Y"],
         open_faces=["-X", "+Y", "+Z"],
         partial_faces=["-Z", "+X"],
+        long_axis="z",
         check_mirror_twin=False,
     )
     assert no_twin["recommended_blr"] is None
@@ -572,6 +575,7 @@ def test_true_chiral_mirror_twin_swap_and_failed_twin_preserves_original_rejects
         full_faces=["-Y"],
         open_faces=["-X", "+Y", "+Z"],
         partial_faces=["-Z", "+X"],
+        long_axis="z",
         check_mirror_twin=True,
     )
     assert with_twin["used_mirror_twin"] is True

@@ -12,6 +12,7 @@ from typing import Any
 
 from .blueprint import BlockRecord, LoadedBlueprint
 from .catalog import Catalog
+from .geometry import analyze_item_geometry, project_geometry_at_blr, solve_block_rotation
 from .voxel_graph import (
     ArmorGrid,
     CARDINAL_AXES,
@@ -118,6 +119,7 @@ class LintOptions:
     enable_armor_rules: bool = True
     enable_volatility_rules: bool = True
     enable_structural_rules: bool = True
+    enable_geometry_rules: bool = True
     min_armor_m: int = 2
     min_armor_ac: float = 30.0
     min_chokepoint_blocks: int = 25
@@ -132,6 +134,7 @@ class LintOptions:
             enable_armor_rules=bool(self.enable_armor_rules),
             enable_volatility_rules=bool(self.enable_volatility_rules),
             enable_structural_rules=bool(self.enable_structural_rules),
+            enable_geometry_rules=bool(self.enable_geometry_rules),
             min_armor_m=_clamp_int(self.min_armor_m, 1, 10),
             min_armor_ac=_round4(_clamp_finite_float(self.min_armor_ac, 30.0, 1.0, 100.0)),
             min_chokepoint_blocks=_clamp_int(self.min_chokepoint_blocks, 2, 10000),
@@ -145,6 +148,7 @@ class LintOptions:
             "enable_armor_rules": self.enable_armor_rules,
             "enable_volatility_rules": self.enable_volatility_rules,
             "enable_structural_rules": self.enable_structural_rules,
+            "enable_geometry_rules": self.enable_geometry_rules,
             "min_armor_m": self.min_armor_m,
             "min_armor_ac": self.min_armor_ac,
             "min_chokepoint_blocks": self.min_chokepoint_blocks,
@@ -239,6 +243,8 @@ def _make_finding(
     armor_profile: dict[str, dict[str, Any]] | None = None,
     detached_count: int | None = None,
     detached_pct: float | None = None,
+    suggested_blr: int | None = None,
+    suggested_guid: str | None = None,
 ) -> dict[str, Any]:
     return {
         "finding_id": "",
@@ -261,7 +267,120 @@ def _make_finding(
         "armor_profile": armor_profile,
         "detached_count": detached_count,
         "detached_pct": _round4(detached_pct) if detached_pct is not None else None,
+        "suggested_blr": suggested_blr,
+        "suggested_guid": suggested_guid,
     }
+
+
+_GEOM_FACES: dict[str, tuple[tuple[int, int, int], str]] = {
+    "+X": ((1, 0, 0), "-X"), "-X": ((-1, 0, 0), "+X"),
+    "+Y": ((0, 1, 0), "-Y"), "-Y": ((0, -1, 0), "+Y"),
+    "+Z": ((0, 0, 1), "-Z"), "-Z": ((0, 0, -1), "+Z"),
+}
+
+
+def evaluate_geometry_block(
+    block: BlockRecord,
+    instance_index: int,
+    voxel_map: dict[tuple[int, int, int], int],
+    blocks_by_slot: dict[int, BlockRecord],
+    instance_by_slot: dict[int, int],
+    geometry_by_slot: dict[int, dict[str, Any]],
+    get_voxel_face_cov: Any,
+    catalog: Catalog,
+    slot_index: int | None = None,
+) -> list[dict[str, Any]]:
+    """Evaluate geometry orientation and seam rules for one eligible block."""
+    item = catalog.get(block.guid) if block.guid else None
+    if (
+        item is None or "decoration" in block.roles or "subconstruct_mount" in block.roles
+        or item.is_full_opaque_box
+        or not (item.category == "Core_Structural" or item.flags.get("structural_component"))
+    ):
+        return []
+    slot = block.block_index if slot_index is None else slot_index
+    geo = geometry_by_slot.get(slot)
+    if geo is None or geo.get("geometry_source") != "obj_mesh" or not geo.get("sloped_normals"):
+        return []
+
+    from .voxel_graph import block_local_voxels
+
+    occupied = block_local_voxels(block)
+    outer: list[tuple[tuple[int, int, int], str, float, int | None]] = []
+    for voxel in occupied:
+        for face, (delta, opposite) in _GEOM_FACES.items():
+            neighbor_pos = tuple(voxel[i] + delta[i] for i in range(3))
+            neighbor_slot = voxel_map.get(neighbor_pos)
+            if neighbor_slot == slot:
+                continue
+            local_voxel = tuple(voxel[i] - block.local_position[i] for i in range(3))
+            cov = get_voxel_face_cov(slot, local_voxel, face)
+            if cov is None:
+                cov = 0.0
+            outer.append((voxel, face, float(cov), neighbor_slot))
+
+    has_air = any(neighbor is None for _, _, _, neighbor in outer)
+    if not has_air:
+        return []
+    solid_open: list[tuple[str, tuple[int, int, int]]] = []
+    air_full: list[str] = []
+    for voxel, face, cov, neighbor_slot in outer:
+        if neighbor_slot is None:
+            if cov >= 0.90:
+                air_full.append(face)
+            continue
+        neighbor = blocks_by_slot.get(neighbor_slot)
+        if neighbor is None:
+            continue
+        opp = _GEOM_FACES[face][1]
+        n_cov = get_voxel_face_cov(neighbor_slot, tuple(voxel[i] + _GEOM_FACES[face][0][i] - neighbor.local_position[i] for i in range(3)), opp)
+        n_item = catalog.get(neighbor.guid) if neighbor.guid else None
+        if (n_item is not None and n_item.is_full_opaque_box) or (n_cov is not None and n_cov >= 0.90):
+            if cov < 0.05:
+                solid_open.append((face, _GEOM_FACES[face][0]))
+
+    findings: list[dict[str, Any]] = []
+    primary = geo["sloped_normals"][0]["normal"]
+    reversed_slope = bool(air_full and solid_open and any(sum(primary[i] * d[i] for i in range(3)) > 0.15 for _, d in solid_open))
+    if reversed_slope:
+        inst = instance_index
+        suggestion = solve_block_rotation(item, catalog, full_faces=[f for f, _ in solid_open], open_faces=air_full, check_mirror_twin=True)
+        findings.append(_make_finding(
+            rule_id="SLOPE_REVERSED_EXTERIOR", rule_group="geometry", severity_code=SEVERITY_WARNING,
+            title=f"Reversed exterior slope on {block.display_name}",
+            message="The sloped face points toward solid neighboring armor while a full face is exposed to air.",
+            caveat=None, instance_index=inst, block=block,
+            suggested_blr=suggestion.get("recommended_blr"),
+            suggested_guid=suggestion.get("recommended_guid") if suggestion.get("used_mirror_twin") else None,
+        ))
+
+    mismatch: list[int] = []
+    for voxel, face, cov_a, neighbor_slot in outer:
+        if neighbor_slot is None or neighbor_slot == slot:
+            continue
+        neighbor = blocks_by_slot.get(neighbor_slot)
+        other_geo = geometry_by_slot.get(neighbor_slot)
+        other_item = catalog.get(neighbor.guid) if neighbor and neighbor.guid else None
+        if neighbor is None or other_item is None or other_item.is_full_opaque_box or not other_geo or other_geo.get("geometry_source") != "obj_mesh":
+            continue
+        opp = _GEOM_FACES[face][1]
+        local_neighbor = tuple(voxel[i] + _GEOM_FACES[face][0][i] - neighbor.local_position[i] for i in range(3))
+        cov_b = get_voxel_face_cov(neighbor_slot, local_neighbor, opp)
+        if cov_b is None:
+            continue
+        if cov_a < 0.90 and cov_b < 0.90 and 0.05 <= cov_a < 0.90 and (cov_b < 0.05 or (cov_b >= 0.05 and abs(cov_a - cov_b) > 0.25)):
+            other_inst = instance_by_slot.get(neighbor_slot)
+            if other_inst is not None:
+                mismatch.append(other_inst)
+    if mismatch and not reversed_slope:
+        findings.append(_make_finding(
+            rule_id="SLOPE_SEAM_MISMATCH", rule_group="geometry", severity_code=SEVERITY_INFO,
+            title=f"Slope seam mismatch on {block.display_name}",
+            message="Adjacent sloped faces have partial or empty coverage that does not align.",
+            caveat=None, instance_index=instance_index, block=block,
+            related_instance_indices=sorted(set(mismatch)),
+        ))
+    return findings
 
 
 def _format_axes(axis_keys: list[str]) -> str:
@@ -726,6 +845,37 @@ def lint_blueprint(
             all_findings.append(island_finding)
             floating_island_finding_members.append((island_finding, island_insts))
 
+    geometry_rules_available = False
+    if opts.enable_geometry_rules:
+        from .voxel_graph import block_local_voxels
+
+        for c_idx, blocks in enumerate(loaded.construct_blocks):
+            voxel_map: dict[tuple[int, int, int], int] = {}
+            blocks_by_slot = {b_idx: block for b_idx, block in enumerate(blocks)}
+            instance_by_slot = {b_idx: cb_to_instance[(c_idx, b_idx)] for b_idx in range(len(blocks)) if (c_idx, b_idx) in cb_to_instance}
+            geometries: dict[int, dict[str, Any]] = {}
+            for b_idx, block in enumerate(blocks):
+                item = catalog.get(block.guid) if block.guid else None
+                if item is not None and not item.is_full_opaque_box and (item.category == "Core_Structural" or item.flags.get("structural_component")):
+                    geometries[b_idx] = project_geometry_at_blr(analyze_item_geometry(item, catalog), block.rotation_index)
+                    if geometries[b_idx].get("geometry_source") == "obj_mesh" and geometries[b_idx].get("sloped_normals"):
+                        geometry_rules_available = True
+                for voxel in block_local_voxels(block):
+                    voxel_map[voxel] = b_idx
+
+            face_cov: dict[tuple[int, tuple[int, int, int], str], float] = {}
+            for b_idx, geo in geometries.items():
+                for entry in geo.get("voxel_faces", ()):
+                    face_cov[(b_idx, tuple(entry["voxel"]), entry["face"])] = float(entry["coverage"])
+
+            def get_cov(b_idx: int, local_voxel: tuple[int, int, int], face_name: str) -> float | None:
+                return face_cov.get((b_idx, local_voxel, face_name))
+
+            for b_idx, block in enumerate(blocks):
+                inst_idx = cb_to_instance.get((c_idx, b_idx))
+                if inst_idx is not None:
+                    all_findings.extend(evaluate_geometry_block(block, inst_idx, voxel_map, blocks_by_slot, instance_by_slot, geometries, get_cov, catalog))
+
     # Sort deterministically and assign stable finding IDs
     all_findings.sort(
         key=lambda f: (
@@ -826,6 +976,7 @@ def lint_blueprint(
             "bounds_max": list(bp_summary["bounds_max"]),
             "center_of_mass": list(bp_summary["center_of_mass"]),
             "dimensions": list(bp_summary["dimensions"]),
+            "geometry_rules_available": geometry_rules_available,
         },
         "findings": returned_findings,
         "constructs": list(loaded.scene["constructs"]),

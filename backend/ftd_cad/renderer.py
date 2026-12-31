@@ -1419,7 +1419,7 @@ def _render_iso_panel(
     _draw_iso_triad(draw, rect, font_small)
 
 
-def render_slice_png(
+def _legacy_render_slice_png(
     loaded: LoadedBlueprint,
     *,
     axis: str = "y",
@@ -1853,7 +1853,7 @@ def render_slice_png(
     return _encode_png(img)
 
 
-def render_views_png(
+def _legacy_render_views_png(
     loaded: LoadedBlueprint,
     *,
     views: str = "4view",
@@ -2037,3 +2037,528 @@ def render_views_png(
         )
 
     return _encode_png(img)
+
+# D19 mesh renderer entrypoints ----------------------------------------------
+
+from .renderer_mesh import (
+    VALID_ISO_CORNERS,
+    VALID_RENDER_MODES,
+    VALID_VIEW_MODES,
+    _MeshBlockInstance,
+    _extract_mesh_blocks,
+    _get_box_asset,
+    _resolve_block_geometries,
+    clear_render_mesh_cache,
+    draw_mesh_panel,
+    render_mesh_slice_canvas,
+    validate_region_args,
+)
+
+
+def _legacy_compatible_views(views: str) -> bool:
+    return views in ("4view", "top", "side", "front", "iso")
+
+
+def _voxel_scene_to_resolved_boxes(
+    loaded: LoadedBlueprint,
+    *,
+    overlay: str,
+    loaded_diff: LoadedDiff | None,
+    loaded_lint: LoadedLint | None,
+    construct_index: int | None,
+    include_decorations: bool,
+    region: tuple[Vec3, Vec3] | None,
+) -> list[tuple[_MeshBlockInstance, bool, list[tuple[Vec3, Vec3, Vec3, Vec3, int]]]]:
+    """Build box triangle payloads from `_extract_view_scene` for voxel mode on new view modes/crops."""
+    scene = _extract_view_scene(
+        loaded,
+        overlay=overlay,
+        loaded_diff=loaded_diff,
+        loaded_lint=loaded_lint,
+        construct_index=construct_index,
+        include_decorations=include_decorations,
+    )
+    unit_asset = _get_box_asset((0, 0, 0), (0, 0, 0))
+    resolved: list[tuple[_MeshBlockInstance, bool, list[tuple[Vec3, Vec3, Vec3, Vec3, int]]]] = []
+    r_lo, r_hi = region if region is not None else (None, None)
+
+    for i in range(scene.count):
+        x0, x1 = scene.ix0[i], scene.ix1[i]
+        y0, y1 = scene.iy0[i], scene.iy1[i]
+        z0, z1 = scene.iz0[i], scene.iz1[i]
+        if r_lo is not None and r_hi is not None:
+            if x1 < r_lo[0] or x0 > r_hi[0] or y1 < r_lo[1] or y0 > r_hi[1] or z1 < r_lo[2] or z0 > r_hi[2]:
+                continue
+        cx, cy, cz = (x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5
+        sx, sy, sz = float(max(1, x1 - x0 + 1)), float(max(1, y1 - y0 + 1)), float(max(1, z1 - z0 + 1))
+        packed = scene.rgb[i]
+        color = ((packed >> 16) & 255, (packed >> 8) & 255, packed & 255)
+        blk = _MeshBlockInstance(
+            construct_index=0,
+            local_pos=(cx, cy, cz),
+            blr=0,
+            world_pos=IDENTITY_POS,
+            world_rot=IDENTITY_ROT,
+            is_identity_construct=True,
+            color=color,
+            prio=scene.prio[i],
+            is_full_opaque_box=True,
+            is_structural=True,
+            size_neg=(0, 0, 0),
+            size_pos=(0, 0, 0),
+            mesh=None,
+            guid=None,
+        )
+        tris = [
+            (
+                (cx + v0[0] * sx, cy + v0[1] * sy, cz + v0[2] * sz),
+                (cx + v1[0] * sx, cy + v1[1] * sy, cz + v1[2] * sz),
+                (cx + v2[0] * sx, cy + v2[1] * sy, cz + v2[2] * sz),
+                n,
+                cmask,
+            )
+            for v0, v1, v2, n, cmask in unit_asset.triangles
+        ]
+        resolved.append((blk, True, tris))
+    return resolved
+
+
+def render_views_png_with_meta(
+    loaded: LoadedBlueprint,
+    *,
+    views: str = "4view",
+    overlay: str = "paint",
+    loaded_diff: LoadedDiff | None = None,
+    loaded_lint: LoadedLint | None = None,
+    construct_index: int | None = None,
+    width: int = DEFAULT_VIEWS_WIDTH,
+    height: int = DEFAULT_VIEWS_HEIGHT,
+    show_legend: bool = True,
+    include_decorations: bool = True,
+    catalog: Any = None,
+    render_mode: str = "auto",
+    iso_corner: str = "bow_stbd",
+    min_pos: Any = None,
+    max_pos: Any = None,
+) -> tuple[bytes, dict[str, Any]]:
+    """Render orthographic/isometric blueprint views as PNG bytes plus render telemetry."""
+    width, height = _validate_dims(width, height)
+    norm_views = str(views).strip().lower() if isinstance(views, str) else ""
+    norm_mode = str(render_mode).strip().lower() if isinstance(render_mode, str) else ""
+    norm_corner = str(iso_corner).strip().lower() if isinstance(iso_corner, str) else ""
+    if norm_views not in VALID_VIEW_MODES:
+        raise ValueError(f"Invalid views mode {views!r}; expected one of {VALID_VIEW_MODES}")
+    if norm_mode not in VALID_RENDER_MODES:
+        raise ValueError(f"Invalid render_mode {render_mode!r}; expected one of {VALID_RENDER_MODES}")
+    if norm_corner not in VALID_ISO_CORNERS:
+        raise ValueError(f"Invalid iso_corner {iso_corner!r}; expected one of {VALID_ISO_CORNERS}")
+    if norm_mode == "mesh" and catalog is None:
+        raise ValueError("render_mode='mesh' requires catalog")
+
+    r_lo, r_hi, region_meta = validate_region_args(min_pos, max_pos, MAX_ABS_COORD)
+    region = (r_lo, r_hi) if (r_lo is not None and r_hi is not None) else None
+    norm_overlay = _validate_overlay(overlay, loaded, loaded_diff, loaded_lint)
+    construct_index = _validate_construct_index(construct_index, loaded, norm_overlay, loaded_diff)
+
+    blocks: list[_MeshBlockInstance] = []
+    has_obj = False
+    if catalog is not None and norm_mode in ("auto", "mesh"):
+        blocks, has_obj = _extract_mesh_blocks(
+            loaded,
+            catalog,
+            overlay=norm_overlay,
+            loaded_diff=loaded_diff,
+            loaded_lint=loaded_lint,
+            construct_index=construct_index,
+            include_decorations=include_decorations,
+            region=region,
+            diff_u8=_DIFF_U8,
+            lint_u8=_LINT_U8,
+            ghost_rgb=_GHOST_RGB,
+            is_record_decoration=_is_record_decoration,
+        )
+
+    used_mode = "mesh" if (norm_mode == "mesh" or (norm_mode == "auto" and has_obj)) else "voxel"
+    mesh_rendered = 0
+    box_fallbacks = 0
+
+    if used_mode == "voxel" and region is None and _legacy_compatible_views(norm_views) and norm_corner == "bow_stbd":
+        png = _legacy_render_views_png(
+            loaded,
+            views=norm_views,
+            overlay=norm_overlay,
+            loaded_diff=loaded_diff,
+            loaded_lint=loaded_lint,
+            construct_index=construct_index,
+            width=width,
+            height=height,
+            show_legend=show_legend,
+            include_decorations=include_decorations,
+        )
+    else:
+        if used_mode == "mesh":
+            resolved, mesh_rendered, box_fallbacks = _resolve_block_geometries(
+                blocks,
+                construct_index=construct_index,
+                region=region,
+                is_closeup_or_slice=(region is not None),
+            )
+            block_count_label = len(blocks)
+        else:
+            resolved = _voxel_scene_to_resolved_boxes(
+                loaded,
+                overlay=norm_overlay,
+                loaded_diff=loaded_diff,
+                loaded_lint=loaded_lint,
+                construct_index=construct_index,
+                include_decorations=include_decorations,
+                region=region,
+            )
+            block_count_label = len(resolved)
+
+        img = Image.new("RGB", (width, height), _BG_COLOR)
+        draw = ImageDraw.Draw(img)
+        compact = width < 360 or height < 260
+        header_h = max(20, min(38, height // 16)) if not compact else 18
+        legend_h = (max(20, min(32, height // 20)) if not compact else 16) if show_legend else 0
+        font_title = _get_font(14 if not compact else 10)
+        font_label = _get_font(12 if not compact else 9)
+        font_small = _get_font(10 if not compact else 8)
+
+        craft_name = str(loaded.scene.get("name") or "Blueprint")
+        c_suffix = f" [C{construct_index}]" if construct_index is not None else ""
+        badge = used_mode.upper() + (" CROP" if region is not None else "")
+        left_title = f"{craft_name}{c_suffix}  |  {norm_views.upper()}  |  {norm_overlay.upper()}  |  {badge}"
+        right_meta = f"Visible: {block_count_label:,}"
+        _draw_header(draw, width, header_h, left_title, right_meta, font_title, font_label)
+
+        if show_legend and legend_h > 0:
+            legend_items = _build_legend_items(loaded, norm_overlay, loaded_diff, loaded_lint)
+            _draw_legend(draw, width, height - legend_h, legend_h, legend_items, font_small)
+
+        pad = 6 if not compact else 3
+        body = (pad, header_h + pad, width - 1 - pad, height - 1 - legend_h - pad)
+
+        if norm_views == "4view":
+            panel_specs = [
+                ("top", norm_corner, "TOP (+Y -> -Y)"),
+                ("front", norm_corner, "FRONT (Bow +Z -> -Z)"),
+                ("side", norm_corner, "SIDE (Stbd +X -> -X)"),
+                ("iso", norm_corner, f"ISO ({norm_corner.replace('_', '-').title()})"),
+            ]
+        elif norm_views == "iso_all":
+            panel_specs = [
+                ("iso", "bow_stbd", "ISO Bow-Stbd"),
+                ("iso", "bow_port", "ISO Bow-Port"),
+                ("iso", "stern_stbd", "ISO Stern-Stbd"),
+                ("iso", "stern_port", "ISO Stern-Port"),
+            ]
+        else:
+            title_map = {
+                "top": "TOP (+Y -> -Y)",
+                "bottom": "BOTTOM (-Y -> +Y)",
+                "front": "FRONT (Bow +Z -> -Z)",
+                "back": "BACK (Stern -Z -> +Z)",
+                "side": "SIDE (Stbd +X -> -X)",
+                "left": "LEFT (Port -X -> +X)",
+                "iso": f"ISO ({norm_corner.replace('_', '-').title()})",
+            }
+            panel_specs = [(norm_views, norm_corner, title_map[norm_views])]
+
+        if len(panel_specs) == 1:
+            mode_0, corner_0, title_0 = panel_specs[0]
+            draw_mesh_panel(
+                draw,
+                body,
+                resolved,
+                mode=mode_0,
+                iso_corner=corner_0,
+                panel_title=title_0,
+                panel_bg=_PANEL_BG,
+                border_color=_BORDER_COLOR,
+                text_accent=_TEXT_ACCENT,
+                font_label=font_label,
+                draw_empty_panel=_draw_empty_panel,
+            )
+        else:
+            mid_x = (body[0] + body[2]) // 2
+            mid_y = (body[1] + body[3]) // 2
+            gap = max(2, pad // 2)
+            rects = [
+                (body[0], body[1], max(body[0] + 10, mid_x - gap), max(body[1] + 10, mid_y - gap)),
+                (min(body[2] - 10, mid_x + gap), body[1], body[2], max(body[1] + 10, mid_y - gap)),
+                (body[0], min(body[3] - 10, mid_y + gap), max(body[0] + 10, mid_x - gap), body[3]),
+                (min(body[2] - 10, mid_x + gap), min(body[3] - 10, mid_y + gap), body[2], body[3]),
+            ]
+            for rect_i, (p_mode, p_corner, p_title) in zip(rects, panel_specs):
+                draw_mesh_panel(
+                    draw,
+                    rect_i,
+                    resolved,
+                    mode=p_mode,
+                    iso_corner=p_corner,
+                    panel_title=p_title,
+                    panel_bg=_PANEL_BG,
+                    border_color=_BORDER_COLOR,
+                    text_accent=_TEXT_ACCENT,
+                    font_label=font_label,
+                    draw_empty_panel=_draw_empty_panel,
+                )
+
+        png = _encode_png(img)
+
+    meta = {
+        "render_mode_used": used_mode,
+        "mesh_blocks_rendered": mesh_rendered if used_mode == "mesh" else 0,
+        "box_fallback_blocks": box_fallbacks if used_mode == "mesh" else 0,
+        "region": region_meta,
+    }
+    return png, meta
+
+
+def render_views_png(
+    loaded: LoadedBlueprint,
+    *,
+    views: str = "4view",
+    overlay: str = "paint",
+    loaded_diff: LoadedDiff | None = None,
+    loaded_lint: LoadedLint | None = None,
+    construct_index: int | None = None,
+    width: int = DEFAULT_VIEWS_WIDTH,
+    height: int = DEFAULT_VIEWS_HEIGHT,
+    show_legend: bool = True,
+    include_decorations: bool = True,
+    catalog: Any = None,
+    render_mode: str = "auto",
+    iso_corner: str = "bow_stbd",
+    min_pos: Any = None,
+    max_pos: Any = None,
+) -> bytes:
+    """Render blueprint orthographic/isometric views as PNG bytes."""
+    png, _meta = render_views_png_with_meta(
+        loaded,
+        views=views,
+        overlay=overlay,
+        loaded_diff=loaded_diff,
+        loaded_lint=loaded_lint,
+        construct_index=construct_index,
+        width=width,
+        height=height,
+        show_legend=show_legend,
+        include_decorations=include_decorations,
+        catalog=catalog,
+        render_mode=render_mode,
+        iso_corner=iso_corner,
+        min_pos=min_pos,
+        max_pos=max_pos,
+    )
+    return png
+
+
+def render_slice_png_with_meta(
+    loaded: LoadedBlueprint,
+    *,
+    axis: str = "y",
+    coord: int = 0,
+    overlay: str = "paint",
+    loaded_diff: LoadedDiff | None = None,
+    loaded_lint: LoadedLint | None = None,
+    construct_index: int | None = None,
+    width: int = DEFAULT_SLICE_WIDTH,
+    height: int = DEFAULT_SLICE_HEIGHT,
+    show_grid: bool = True,
+    show_legend: bool = True,
+    include_decorations: bool = True,
+    catalog: Any = None,
+    render_mode: str = "auto",
+    min_pos: Any = None,
+    max_pos: Any = None,
+) -> tuple[bytes, dict[str, Any]]:
+    """Render a 2D blueprint slice as PNG bytes plus render telemetry."""
+    width, height = _validate_dims(width, height)
+    norm_axis = str(axis).strip().lower() if isinstance(axis, str) else ""
+    norm_mode = str(render_mode).strip().lower() if isinstance(render_mode, str) else ""
+    if norm_axis not in VALID_AXES:
+        raise ValueError(f"Invalid axis {axis!r}; expected one of {VALID_AXES}")
+    if norm_mode not in VALID_RENDER_MODES:
+        raise ValueError(f"Invalid render_mode {render_mode!r}; expected one of {VALID_RENDER_MODES}")
+    if norm_mode == "mesh" and catalog is None:
+        raise ValueError("render_mode='mesh' requires catalog")
+    if isinstance(coord, bool) or not isinstance(coord, int) or abs(coord) > MAX_ABS_COORD:
+        raise ValueError(f"Invalid slice coordinate {coord!r}")
+
+    r_lo, r_hi, region_meta = validate_region_args(min_pos, max_pos, MAX_ABS_COORD)
+    region = (r_lo, r_hi) if (r_lo is not None and r_hi is not None) else None
+    norm_overlay = _validate_overlay(overlay, loaded, loaded_diff, loaded_lint)
+    construct_index = _validate_construct_index(construct_index, loaded, norm_overlay, loaded_diff)
+
+    blocks: list[_MeshBlockInstance] = []
+    has_obj = False
+    if catalog is not None and norm_mode in ("auto", "mesh"):
+        blocks, has_obj = _extract_mesh_blocks(
+            loaded,
+            catalog,
+            overlay=norm_overlay,
+            loaded_diff=loaded_diff,
+            loaded_lint=loaded_lint,
+            construct_index=construct_index,
+            include_decorations=include_decorations,
+            region=region,
+            diff_u8=_DIFF_U8,
+            lint_u8=_LINT_U8,
+            ghost_rgb=_GHOST_RGB,
+            is_record_decoration=_is_record_decoration,
+        )
+
+    used_mode = "mesh" if (norm_mode == "mesh" or (norm_mode == "auto" and has_obj)) else "voxel"
+    mesh_rendered = 0
+    box_fallbacks = 0
+
+    if used_mode == "voxel" and region is None:
+        png = _legacy_render_slice_png(
+            loaded,
+            axis=norm_axis,
+            coord=coord,
+            overlay=norm_overlay,
+            loaded_diff=loaded_diff,
+            loaded_lint=loaded_lint,
+            construct_index=construct_index,
+            width=width,
+            height=height,
+            show_grid=show_grid,
+            show_legend=show_legend,
+            include_decorations=include_decorations,
+        )
+    else:
+        if used_mode == "voxel":
+            # Build box-only blocks for cropped voxel slice
+            scene = _extract_view_scene(
+                loaded,
+                overlay=norm_overlay,
+                loaded_diff=loaded_diff,
+                loaded_lint=loaded_lint,
+                construct_index=construct_index,
+                include_decorations=include_decorations,
+            )
+            blocks = []
+            for i in range(scene.count):
+                x0, x1 = scene.ix0[i], scene.ix1[i]
+                y0, y1 = scene.iy0[i], scene.iy1[i]
+                z0, z1 = scene.iz0[i], scene.iz1[i]
+                if region is not None:
+                    r0, r1 = region
+                    if x1 < r0[0] or x0 > r1[0] or y1 < r0[1] or y0 > r1[1] or z1 < r0[2] or z0 > r1[2]:
+                        continue
+                packed = scene.rgb[i]
+                blocks.append(
+                    _MeshBlockInstance(
+                        construct_index=0,
+                        local_pos=(float(x0), float(y0), float(z0)),
+                        blr=0,
+                        world_pos=IDENTITY_POS,
+                        world_rot=IDENTITY_ROT,
+                        is_identity_construct=True,
+                        color=((packed >> 16) & 255, (packed >> 8) & 255, packed & 255),
+                        prio=scene.prio[i],
+                        is_full_opaque_box=True,
+                        is_structural=True,
+                        size_neg=(0, 0, 0),
+                        size_pos=(max(0, x1 - x0), max(0, y1 - y0), max(0, z1 - z0)),
+                        mesh=None,
+                        guid=None,
+                    )
+                )
+
+        img = Image.new("RGB", (width, height), _BG_COLOR)
+        draw = ImageDraw.Draw(img)
+        compact = width < 320 or height < 240
+        header_h = max(20, min(38, height // 14)) if not compact else 18
+        legend_h = (max(20, min(32, height // 18)) if not compact else 16) if show_legend else 0
+        font_title = _get_font(14 if not compact else 10)
+        font_meta = _get_font(12 if not compact else 9)
+        font_small = _get_font(11 if not compact else 9)
+
+        craft_name = str(loaded.scene.get("name") or "Blueprint")
+        c_suffix = f" [C{construct_index}]" if construct_index is not None else ""
+        badge = used_mode.upper() + (" CROP" if region is not None else "")
+        left_title = f"{craft_name}{c_suffix}  |  {norm_axis.upper()}={coord}m  |  {norm_overlay.upper()}  |  {badge}"
+        _draw_header(draw, width, header_h, left_title, f"Blocks: {len(blocks):,}", font_title, font_meta)
+
+        if show_legend and legend_h > 0:
+            legend_items = _build_legend_items(loaded, norm_overlay, loaded_diff, loaded_lint)
+            _draw_legend(draw, width, height - legend_h, legend_h, legend_items, font_small)
+
+        pad = 8 if not compact else 4
+        panel_rect = (pad, header_h + pad, width - 1 - pad, height - 1 - legend_h - pad)
+        com = (loaded.scene.get("summary") or {}).get("center_of_mass") if construct_index is None else None
+        mesh_rendered, box_fallbacks = render_mesh_slice_canvas(
+            img,
+            draw,
+            panel_rect,
+            blocks,
+            axis=norm_axis,
+            coord=coord,
+            construct_index=construct_index,
+            region=region,
+            show_grid=show_grid,
+            com=com,
+            panel_bg=_PANEL_BG,
+            border_color=_BORDER_COLOR,
+            grid_minor=_GRID_MINOR,
+            grid_major=_GRID_MAJOR,
+            text_accent=_TEXT_ACCENT,
+            com_color=_COM_COLOR,
+            font_label=font_meta,
+            font_small=font_small,
+            draw_empty_panel=_draw_empty_panel,
+        )
+        png = _encode_png(img)
+
+    meta = {
+        "render_mode_used": used_mode,
+        "mesh_blocks_rendered": mesh_rendered if used_mode == "mesh" else 0,
+        "box_fallback_blocks": box_fallbacks if used_mode == "mesh" else 0,
+        "region": region_meta,
+    }
+    return png, meta
+
+
+def render_slice_png(
+    loaded: LoadedBlueprint,
+    *,
+    axis: str = "y",
+    coord: int = 0,
+    overlay: str = "paint",
+    loaded_diff: LoadedDiff | None = None,
+    loaded_lint: LoadedLint | None = None,
+    construct_index: int | None = None,
+    width: int = DEFAULT_SLICE_WIDTH,
+    height: int = DEFAULT_SLICE_HEIGHT,
+    show_grid: bool = True,
+    show_legend: bool = True,
+    include_decorations: bool = True,
+    catalog: Any = None,
+    render_mode: str = "auto",
+    min_pos: Any = None,
+    max_pos: Any = None,
+) -> bytes:
+    """Render a 2D blueprint cross-section slice as PNG bytes."""
+    png, _meta = render_slice_png_with_meta(
+        loaded,
+        axis=axis,
+        coord=coord,
+        overlay=overlay,
+        loaded_diff=loaded_diff,
+        loaded_lint=loaded_lint,
+        construct_index=construct_index,
+        width=width,
+        height=height,
+        show_grid=show_grid,
+        show_legend=show_legend,
+        include_decorations=include_decorations,
+        catalog=catalog,
+        render_mode=render_mode,
+        min_pos=min_pos,
+        max_pos=max_pos,
+    )
+    return png

@@ -22,14 +22,14 @@ from ftd_cad.renderer import (
     render_views_png_with_meta,
 )
 try:
-    from tests.test_geometry_and_blr_solver import (
+    from tests._mesh_fixtures import (
         build_obj_from_ftd_tris,
         make_ftd_box_tris,
         make_slope_tris,
         make_triangle_corner_tris,
     )
 except ImportError:
-    from test_geometry_and_blr_solver import (  # type: ignore[no-redef]
+    from _mesh_fixtures import (  # type: ignore[no-redef]
         build_obj_from_ftd_tris,
         make_ftd_box_tris,
         make_slope_tris,
@@ -407,3 +407,67 @@ def test_mesh_mode_preserves_buried_critical_lint_and_rotated_subconstruct(tmp_p
         if raw[i] >= 180 and raw[i + 1] <= 95 and raw[i + 2] <= 95
     )
     assert crit_red_px > 20, "Buried Critical lint highlight must remain visible in mesh mode"
+
+
+def test_mesh_mode_diff_overlay_and_multivoxel_beam_sizing(tmp_path: Path) -> None:
+    """Verify overlay='diff' renders green/red/amber in mesh mode and 1x1x4 beams span full 4m."""
+    from ftd_cad.diff import diff_blueprints
+
+    cat = _make_render_catalog(tmp_path, with_obj=True)
+    beam_guid = "66666666-ffff-4fff-8fff-666666666666"
+    beam_item = CatalogItem(
+        guid=beam_guid,
+        display_name="Metal Beam 4m",
+        raw_name="Metal Beam 4m",
+        category="Core_Structural",
+        category_label="Structural",
+        material_group="Metal",
+        category_color=[0.5, 0.55, 0.65],
+        lod_color=[0.55, 0.60, 0.68, 1.0],
+        cost=20.0,
+        weight=40.0,
+        health=1200.0,
+        armour_class=40.0,
+        size_neg=[0, 0, 0],
+        size_pos=[0, 0, 3],
+        local_center=[0.0, 0.0, 1.5],
+        voxel_count=4,
+        flags={"structural_component": True},
+        attach_directions={"up": True, "down": True, "left": True, "right": True, "forwards": True, "back": True},
+        mesh_guid="mesh-cube",
+        is_full_opaque_box=True,
+    )
+    cat.items[beam_guid] = beam_item
+
+    anchors = [(1, (0, 0, 0), 0), (1, (0, 0, 1), 0), (1, (0, 0, 2), 0)]
+    base_raw = _bp_from_blocks(anchors + [(2, (1, 0, 0), 0), (2, (-1, 0, 0), 0)], name="Diff Base")
+    target_raw = _bp_from_blocks(anchors + [(2, (1, 0, 0), 2), (2, (2, 0, 0), 0)], name="Diff Target")
+    bp_base = parse_blueprint_data(base_raw, cat)
+    bp_target = parse_blueprint_data(target_raw, cat)
+    loaded_diff = diff_blueprints(bp_base, bp_target, cat)
+
+    diff_png, diff_meta = render_views_png_with_meta(
+        bp_target,
+        views="iso",
+        overlay="diff",
+        loaded_diff=loaded_diff,
+        catalog=cat,
+        render_mode="mesh",
+        width=480,
+        height=360,
+        show_legend=False,
+    )
+    assert diff_meta["render_mode_used"] == "mesh"
+    raw = _crop_canvas(_decode(diff_png))
+    green_px = sum(1 for i in range(0, len(raw), 3) if raw[i + 1] >= 160 and raw[i] <= 90)
+    red_px = sum(1 for i in range(0, len(raw), 3) if raw[i] >= 180 and raw[i + 1] <= 95 and raw[i + 2] <= 95)
+    amber_px = sum(1 for i in range(0, len(raw), 3) if raw[i] >= 180 and raw[i + 1] >= 120 and raw[i + 2] <= 70)
+    assert green_px > 20 and red_px > 20 and amber_px > 20
+
+    # Verify 1x1x4 opaque beam renders distinctly from a 1x1x1 cube in side view
+    raw_cube = _bp_from_blocks([(1, (0, 0, 0), 0)], name="Cube1m")
+    raw_beam = _bp_from_blocks([(6, (0, 0, 0), 0)], name="Beam4m")
+    raw_beam["ItemDictionary"]["6"] = beam_guid
+    png_cube = render_views_png(parse_blueprint_data(raw_cube, cat), views="side", catalog=cat, render_mode="mesh", width=360, height=280)
+    png_beam = render_views_png(parse_blueprint_data(raw_beam, cat), views="side", catalog=cat, render_mode="mesh", width=360, height=280)
+    assert _crop_canvas(_decode(png_cube)) != _crop_canvas(_decode(png_beam))

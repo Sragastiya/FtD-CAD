@@ -106,4 +106,4 @@ For every triangle `(p0, p1, p2)` in Three.js space:
   - Runs `solve_block_rotation` against the observed solid-neighbor/open-air directions to attach `suggested_blr` (and `suggested_guid` when a chiral twin is needed) to the finding.
 - **`SLOPE_SEAM_MISMATCH` (`SEVERITY_INFO` / `1`):**
   - Fires on exterior sloped blocks sharing a voxel face with another non-opaque neighbor where one face is partial (`0.05 <= cov_a < 0.90`) and the neighbor's opposing face is either empty (`cov_b < 0.05`) or strongly mismatched (`|cov_a - cov_b| > 0.25`) while neither face is full (`< 0.90`).
-- **Incremental Parity:** `IncrementalLintSession` maintains exact parity with `lint_blueprint` using local 6-neighbor invalidation on each block edit.
+- **Incremental Parity:** `IncrementalWorkspaceLint` maintains exact parity with `lint_blueprint` using local 6-neighbor invalidation on each block edit.

@@ -9,24 +9,23 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from ftd_cad.api import AppState, create_app
+from ftd_cad.api import create_app
 from ftd_cad.blueprint import parse_blueprint_data
 from ftd_cad.catalog import Catalog, CatalogItem, MeshRecord
 from ftd_cad.config import Settings
 from ftd_cad.editor import BlueprintWorkspace
-from ftd_cad.incremental_lint import IncrementalLintSession
 from ftd_cad.linter import LintOptions, lint_blueprint
 from ftd_cad.mcp_server import FtdCadMcpServer
 from ftd_cad.rotations import BLR_MATRICES, mat_apply
 try:
-    from tests.test_geometry_and_blr_solver import (
+    from tests._mesh_fixtures import (
         build_obj_from_ftd_tris,
         make_ftd_box_tris,
         make_slope_tris,
         make_strict_chiral_tris,
     )
 except ImportError:
-    from test_geometry_and_blr_solver import (  # type: ignore[no-redef]
+    from _mesh_fixtures import (  # type: ignore[no-redef]
         build_obj_from_ftd_tris,
         make_ftd_box_tris,
         make_slope_tris,
@@ -98,9 +97,9 @@ def _make_seam_catalog(tmp_path: Path, *, with_obj: bool = True) -> Catalog:
         health=150.0,
         armour_class=40.0,
         size_neg=[0, 0, 0],
-        size_pos=[0, 0, 0],
-        local_center=[0.0, 0.0, 0.0],
-        voxel_count=1,
+        size_pos=[0, 0, 1],
+        local_center=[0.0, 0.0, 0.5],
+        voxel_count=2,
         flags={"structural_component": True},
         attach_directions={"up": False, "down": True, "left": True, "right": False, "forwards": False, "back": True},
         mesh_guid="mesh-chiral-l" if with_obj else None,
@@ -121,9 +120,9 @@ def _make_seam_catalog(tmp_path: Path, *, with_obj: bool = True) -> Catalog:
         health=150.0,
         armour_class=40.0,
         size_neg=[0, 0, 0],
-        size_pos=[0, 0, 0],
-        local_center=[0.0, 0.0, 0.0],
-        voxel_count=1,
+        size_pos=[0, 0, 1],
+        local_center=[0.0, 0.0, 0.5],
+        voxel_count=2,
         flags={"structural_component": True},
         attach_directions={"up": False, "down": True, "left": False, "right": True, "forwards": False, "back": True},
         mesh_guid="mesh-chiral-r" if with_obj else None,
@@ -133,15 +132,15 @@ def _make_seam_catalog(tmp_path: Path, *, with_obj: bool = True) -> Catalog:
 
     meshes: dict[str, MeshRecord] = {}
     if with_obj:
-        for m_guid, tris in (
-            ("mesh-cube", make_ftd_box_tris()),
-            ("mesh-slope", make_slope_tris(length_z=1, height_y=1.0)),
-            ("mesh-chiral-l", make_strict_chiral_tris("left")),
-            ("mesh-chiral-r", make_strict_chiral_tris("right")),
+        for m_guid, tris, scale, offset in (
+            ("mesh-cube", make_ftd_box_tris(), [1.0, 1.0, 1.0], [0.0, 0.0, 0.0]),
+            ("mesh-slope", make_slope_tris(length_z=1, height_y=1.0), [1.0, 1.0, 1.0], [0.0, 0.0, 0.0]),
+            ("mesh-chiral-l", make_strict_chiral_tris("left"), [1.0, 1.0, 2.0], [0.0, 0.0, 0.5]),
+            ("mesh-chiral-r", make_strict_chiral_tris("right"), [1.0, 1.0, 2.0], [0.0, 0.0, 0.5]),
         ):
             p = tmp_path / f"{m_guid}.obj"
             p.write_text(build_obj_from_ftd_tris(tris), encoding="utf-8")
-            meshes[m_guid] = MeshRecord(m_guid, m_guid, str(p), [1.0, 1.0, 1.0], "Synthetic", [0.0, 0.0, 0.0])
+            meshes[m_guid] = MeshRecord(m_guid, m_guid, str(p), scale, "Synthetic", offset)
 
     return Catalog(
         items={it.guid: it for it in (cube, slope, chiral_l, chiral_r)},
@@ -314,7 +313,9 @@ def test_incremental_lint_exact_parity_for_geometry_rules(tmp_path: Path) -> Non
         enable_structural_rules=False,
         enable_geometry_rules=True,
     )
-    inc = IncrementalLintSession(ws, opts)
+    # Prime incremental lint session before edits
+    init_inc = ws.lint_current(opts)
+    assert init_inc.scene["findings"] == []
 
     def _norm_findings(loaded_lint) -> list[tuple[str, str, int, int, int | None]]:
         return [
@@ -328,21 +329,21 @@ def test_incremental_lint_exact_parity_for_geometry_rules(tmp_path: Path) -> Non
         "construct_index": 0,
         "blocks": [{"guid": SLOPE_GUID, "position": [0, 1, 1], "rotation_index": blr_reversed, "color_index": 0}],
     })
-    inc_report_1 = inc.sync()
-    full_report_1 = lint_blueprint(ws.to_loaded_blueprint(), cat, opts)
+    inc_report_1 = ws.lint_current(opts)
+    full_report_1 = lint_blueprint(ws.current_loaded, cat, opts)
     assert _norm_findings(inc_report_1) == _norm_findings(full_report_1)
     assert len(inc_report_1.scene["findings"]) == 1
     assert inc_report_1.scene["findings"][0]["rule_id"] == "SLOPE_REVERSED_EXTERIOR"
 
     # Step 2: Replace with properly oriented BLR=0 slope -> finding disappears in both!
-    ws.apply_operation({"type": "delete_blocks", "construct_index": 0, "positions": [[0, 1, 1]]})
+    ws.apply_operation({"type": "delete_region", "construct_index": 0, "min_pos": [0, 1, 1], "max_pos": [0, 1, 1]})
     ws.apply_operation({
         "type": "place_blocks",
         "construct_index": 0,
         "blocks": [{"guid": SLOPE_GUID, "position": [0, 1, 1], "rotation_index": 0, "color_index": 0}],
     })
-    inc_report_2 = inc.sync()
-    full_report_2 = lint_blueprint(ws.to_loaded_blueprint(), cat, opts)
+    inc_report_2 = ws.lint_current(opts)
+    full_report_2 = lint_blueprint(ws.current_loaded, cat, opts)
     assert _norm_findings(inc_report_2) == _norm_findings(full_report_2) == []
 
 
@@ -361,9 +362,9 @@ def test_rest_api_and_mcp_d19_endpoints_and_tools(tmp_path: Path) -> None:
         json.dumps(_bp_raw([(1, (0, 0, 0), 0), (1, (0, 0, 1), 0), (1, (0, 1, 0), 0), (2, (0, 1, 1), 0)])),
         encoding="utf-8",
     )
-    settings = Settings(game_dir=tmp_path, blueprint_dirs=(bp_dir,), catalog_cache=tmp_path / "catalog.json")
-    state = AppState(settings=settings, catalog=cat)
-    app = create_app(settings=settings, state=state)
+    settings = Settings(game_dir=tmp_path, blueprint_dirs=(bp_dir,), catalog_cache_path=tmp_path / "catalog.json")
+    app = create_app(settings=settings, catalog=cat)
+    state = app.state.ftd_cad
     client = TestClient(app)
 
     # 1. REST GET /api/catalog/block/{guid}/geometry
@@ -384,6 +385,7 @@ def test_rest_api_and_mcp_d19_endpoints_and_tools(tmp_path: Path) -> None:
             "full_faces": ["-Y"],
             "open_faces": ["-X", "+Y", "+Z"],
             "partial_faces": ["-Z", "+X"],
+            "long_axis": "z",
         },
     )
     assert r_solve.status_code == 200, r_solve.text
@@ -412,31 +414,33 @@ def test_rest_api_and_mcp_d19_endpoints_and_tools(tmp_path: Path) -> None:
 
     # 4. MCP server tools #15 & #16 + render_views_png / render_slice_png telemetry
     server = FtdCadMcpServer(state=state)
-    tools_resp = server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+    tools_resp = server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+    assert tools_resp is not None
     tool_names = [t["name"] for t in tools_resp["result"]["tools"]]
     assert "inspect_block_geometry" in tool_names
     assert "find_block_rotation" in tool_names
     assert len(tool_names) == 16
 
     # Initialize instructions length stays within 500..2000 contract
-    init_resp = server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {}})
+    init_resp = server.handle_message({"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {}})
+    assert init_resp is not None
     instr = init_resp["result"]["instructions"]
     assert 500 <= len(instr) <= 2000
     assert "find_block_rotation" in instr
 
     # Call inspect_block_geometry via MCP
-    mcp_geo = server.handle_request({
+    mcp_geo = server.handle_message({
         "jsonrpc": "2.0",
         "id": 3,
         "method": "tools/call",
         "params": {"name": "inspect_block_geometry", "arguments": {"guid": SLOPE_GUID, "rotation_index": 0}},
     })
-    assert not mcp_geo["result"].get("isError")
+    assert mcp_geo is not None and not mcp_geo["result"].get("isError")
     mcp_geo_payload = json.loads(mcp_geo["result"]["content"][0]["text"])
     assert mcp_geo_payload["sloped_normals"][0]["direction_label"] == "+Y+Z"
 
     # Call find_block_rotation via MCP
-    mcp_solve = server.handle_request({
+    mcp_solve = server.handle_message({
         "jsonrpc": "2.0",
         "id": 4,
         "method": "tools/call",
@@ -445,12 +449,12 @@ def test_rest_api_and_mcp_d19_endpoints_and_tools(tmp_path: Path) -> None:
             "arguments": {"guid": SLOPE_GUID, "slope_facing": "+Y+Z", "full_faces": ["-Y", "-Z"]},
         },
     })
-    assert not mcp_solve["result"].get("isError")
+    assert mcp_solve is not None and not mcp_solve["result"].get("isError")
     mcp_solve_payload = json.loads(mcp_solve["result"]["content"][0]["text"])
     assert mcp_solve_payload["recommended_blr"] == 0
 
     # Call render_views_png via MCP with iso_all + region crop + telemetry check
-    mcp_render = server.handle_request({
+    mcp_render = server.handle_message({
         "jsonrpc": "2.0",
         "id": 5,
         "method": "tools/call",
@@ -467,7 +471,7 @@ def test_rest_api_and_mcp_d19_endpoints_and_tools(tmp_path: Path) -> None:
             },
         },
     })
-    assert not mcp_render["result"].get("isError")
+    assert mcp_render is not None and not mcp_render["result"].get("isError")
     mcp_render_meta = json.loads(mcp_render["result"]["content"][1]["text"])
     assert mcp_render_meta["render_mode_used"] == "mesh"
     assert mcp_render_meta["region"] == {"min_pos": [0.0, 0.0, 0.0], "max_pos": [1.0, 1.0, 1.0]}

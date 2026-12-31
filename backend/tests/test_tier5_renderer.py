@@ -233,7 +233,7 @@ def test_contract_constants() -> None:
     assert DEFAULT_VIEWS_WIDTH == 1280
     assert DEFAULT_VIEWS_HEIGHT == 960
     assert VALID_OVERLAYS == ("paint", "armour", "category", "diff", "lint")
-    assert VALID_VIEW_MODES == ("4view", "top", "side", "front", "iso")
+    assert VALID_VIEW_MODES == ("4view", "top", "bottom", "side", "left", "front", "back", "iso", "iso_all")
 
 
 @pytest.mark.parametrize("axis", ["x", "y", "z"])

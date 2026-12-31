@@ -132,9 +132,13 @@ def _metadata_geometry(item: CatalogItem) -> dict[str, Any]:
                                 voxel_faces.append({"voxel": [x, y, z], "face": minus, "coverage": 1.0})
     return {
         "guid": item.guid,
+        "display_name": item.display_name,
         "geometry_source": "metadata_only",
         "size_neg": list(item.size_neg),
         "size_pos": list(item.size_pos),
+        "is_full_opaque_box": opaque,
+        "mirror_lateral_guid": item.mirror_lateral_guid,
+        "mirror_vertical_guid": item.mirror_vertical_guid,
         "faces": faces,
         "voxel_faces": voxel_faces,
         "sloped_normals": [],
@@ -232,25 +236,43 @@ def _analyze(item: CatalogItem, mesh: Any) -> dict[str, Any]:
                 u_axis, v_axis = 0, 1
             clipped = _clip_rect(uv, (mins[u_axis], maxs[u_axis], mins[v_axis], maxs[v_axis]))
             sums[face] += _polygon_area(clipped)
-            for x in range(-int(item.size_neg[0]), int(item.size_pos[0]) + 1):
-                for y in range(-int(item.size_neg[1]), int(item.size_pos[1]) + 1):
-                    for z in range(-int(item.size_neg[2]), int(item.size_pos[2]) + 1):
-                        voxel = (x, y, z)
-                        u_center, v_center = voxel[u_axis], voxel[v_axis]
-                        cell = _clip_rect(uv, (u_center - 0.5, u_center + 0.5, v_center - 0.5, v_center + 0.5))
-                        cell_area = _polygon_area(cell)
-                        if cell_area > 1e-10:
-                            key = (x, y, z, face)
-                            cell_sums[key] = cell_sums.get(key, 0.0) + cell_area
+            fixed_coord = int(item.size_pos[axis]) if face[0] == "+" else -int(item.size_neg[axis])
+            for u_coord in range(-int(item.size_neg[u_axis]), int(item.size_pos[u_axis]) + 1):
+                for v_coord in range(-int(item.size_neg[v_axis]), int(item.size_pos[v_axis]) + 1):
+                    cell = _clip_rect(uv, (u_coord - 0.5, u_coord + 0.5, v_coord - 0.5, v_coord + 0.5))
+                    cell_area = _polygon_area(cell)
+                    if cell_area > 1e-10:
+                        voxel_pos = [0, 0, 0]
+                        voxel_pos[axis] = fixed_coord
+                        voxel_pos[u_axis] = u_coord
+                        voxel_pos[v_axis] = v_coord
+                        key = (voxel_pos[0], voxel_pos[1], voxel_pos[2], face)
+                        cell_sums[key] = cell_sums.get(key, 0.0) + cell_area
     faces: dict[str, dict[str, Any]] = {}
     for face in _FACES:
         coverage = _round_coverage(sums[face] / face_area[face] if face_area[face] > 0 else 0.0)
         faces[face] = {"coverage": coverage, "classification": _classification(coverage)}
     voxel_faces = []
-    for (x, y, z, face), area in sorted(cell_sums.items()):
-        coverage = _round_coverage(area)
-        if coverage > 0:
-            voxel_faces.append({"voxel": [int(x), int(y), int(z)], "face": face, "coverage": coverage})
+    for x in range(-int(item.size_neg[0]), int(item.size_pos[0]) + 1):
+        for y in range(-int(item.size_neg[1]), int(item.size_pos[1]) + 1):
+            for z in range(-int(item.size_neg[2]), int(item.size_pos[2]) + 1):
+                for coord, low, high, plus, minus in (
+                    (x, -int(item.size_neg[0]), int(item.size_pos[0]), "+X", "-X"),
+                    (y, -int(item.size_neg[1]), int(item.size_pos[1]), "+Y", "-Y"),
+                    (z, -int(item.size_neg[2]), int(item.size_pos[2]), "+Z", "-Z"),
+                ):
+                    if coord == high:
+                        voxel_faces.append({
+                            "voxel": [x, y, z],
+                            "face": plus,
+                            "coverage": _round_coverage(cell_sums.get((x, y, z, plus), 0.0)),
+                        })
+                    if coord == low:
+                        voxel_faces.append({
+                            "voxel": [x, y, z],
+                            "face": minus,
+                            "coverage": _round_coverage(cell_sums.get((x, y, z, minus), 0.0)),
+                        })
     slopes = []
     for cluster in slope_clusters:
         norm = math.sqrt(sum(v * v for v in cluster["weighted"]))
@@ -261,10 +283,20 @@ def _analyze(item: CatalogItem, mesh: Any) -> dict[str, Any]:
         slopes.append({"normal": vector, "area": round(cluster["area"], 4), "direction_label": label})
     slopes.sort(key=lambda entry: (-entry["area"], entry["direction_label"]))
     return {
-        "guid": item.guid, "geometry_source": "obj_mesh", "size_neg": list(item.size_neg),
-        "size_pos": list(item.size_pos), "faces": faces, "voxel_faces": voxel_faces,
-        "sloped_normals": slopes, "attach_directions": copy.deepcopy(item.attach_directions),
-        "rotated_min": [-int(v) for v in item.size_neg], "rotated_max": [int(v) for v in item.size_pos],
+        "guid": item.guid,
+        "display_name": item.display_name,
+        "geometry_source": "obj_mesh",
+        "size_neg": list(item.size_neg),
+        "size_pos": list(item.size_pos),
+        "is_full_opaque_box": bool(item.is_full_opaque_box),
+        "mirror_lateral_guid": item.mirror_lateral_guid,
+        "mirror_vertical_guid": item.mirror_vertical_guid,
+        "faces": faces,
+        "voxel_faces": voxel_faces,
+        "sloped_normals": slopes,
+        "attach_directions": copy.deepcopy(item.attach_directions),
+        "rotated_min": [-int(v) for v in item.size_neg],
+        "rotated_max": [int(v) for v in item.size_pos],
         "extents": [float(a + b + 1) for a, b in zip(item.size_neg, item.size_pos)],
         "rotation_index": 0,
     }
@@ -338,37 +370,38 @@ def project_geometry_at_blr(base_geo: dict[str, Any], blr: int) -> dict[str, Any
     return result
 
 
-def _parse_slope(value: Any) -> tuple[float, float, float] | None:
+def _parse_slope(value: Any) -> tuple[str, tuple[float, float, float]] | None:
     """Parse a slope label or strict finite, non-zero three-component vector."""
     if value is None:
         return None
     if isinstance(value, str):
-        if not value:
+        cleaned = value.strip().upper().replace(" ", "")
+        if not cleaned:
             raise ValueError("slope_facing must be a direction label or 3-vector")
         axis_map = {"X": 0, "Y": 1, "Z": 2}
         vector = [0.0, 0.0, 0.0]
         index = 0
-        while index < len(value):
-            sign = 1.0 if value[index] == "+" else -1.0 if value[index] == "-" else 0.0
-            if sign == 0 or index + 1 >= len(value) or value[index + 1] not in axis_map:
+        while index < len(cleaned):
+            sign = 1.0 if cleaned[index] == "+" else -1.0 if cleaned[index] == "-" else 0.0
+            if sign == 0 or index + 1 >= len(cleaned) or cleaned[index + 1] not in axis_map:
                 raise ValueError("invalid slope direction label")
-            axis = axis_map[value[index + 1]]
+            axis = axis_map[cleaned[index + 1]]
             if vector[axis] != 0.0:
                 raise ValueError("duplicate slope direction axis")
             vector[axis] = sign
             index += 2
-        return tuple(vector)
+        return "label", (vector[0], vector[1], vector[2])
     if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)) or len(value) != 3:
         raise ValueError("slope_facing must be a direction label or 3-vector")
     if any(isinstance(component, bool) for component in value):
         raise ValueError("slope vector components cannot be bool")
     try:
-        vector = tuple(float(component) for component in value)
+        vec = tuple(float(component) for component in value)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError("slope vector components must be finite numbers") from exc
-    if not all(math.isfinite(component) for component in vector) or sum(v * v for v in vector) <= 1e-24:
+    if not all(math.isfinite(component) for component in vec) or sum(v * v for v in vec) <= 1e-24:
         raise ValueError("slope vector must be finite and non-zero")
-    return vector
+    return "vector", vec
 
 
 def solve_block_rotation(
@@ -381,7 +414,9 @@ def solve_block_rotation(
     item = catalog.items.get(item_or_guid) if isinstance(item_or_guid, str) else item_or_guid
     if item is None or item.guid not in catalog.items:
         raise ValueError("item GUID was not found in catalog")
-    slope = _parse_slope(slope_facing)
+    parsed_slope = _parse_slope(slope_facing)
+    slope_kind = parsed_slope[0] if parsed_slope is not None else None
+    slope = parsed_slope[1] if parsed_slope is not None else None
     groups = (("full", full_faces), ("empty", open_faces), ("partial", partial_faces))
     wanted: list[tuple[str, str]] = []
     for kind, names in groups:
@@ -409,26 +444,50 @@ def solve_block_rotation(
                     reasons.append(f"face geometry unavailable for {face}")
                 elif projected["faces"][face]["classification"] != classification:
                     reasons.append(f"{face} is {projected['faces'][face]['classification']}, expected {classification}")
-            if partial_faces and projected.get("faces") is not None:
-                partial_coverages = [projected["faces"][face]["coverage"] for face in partial_faces]
-                if any(left < right for left, right in zip(partial_coverages, partial_coverages[1:])):
-                    reasons.append("partial face coverage order does not match the requested order")
             attach_map = projected.get("attach_directions", {})
+            attach_key_map = {
+                "+X": "right",
+                "-X": "left",
+                "+Y": "up",
+                "-Y": "down",
+                "+Z": "forwards",
+                "-Z": "back",
+            }
             for face in attach_faces or ():
-                if projected.get("faces") is None:
-                    reasons.append(f"attach geometry unavailable for {face}")
-                elif projected["faces"][face]["classification"] != "full" or not attach_map.get({"+X":"right","-X":"left","+Y":"up","-Y":"down","+Z":"forwards","-Z":"back"}[face], False):
+                if not attach_map.get(attach_key_map[face], False):
                     reasons.append(f"attach constraint failed for {face}")
-            cosines = []
+            if long_axis is not None:
+                axis_idx = "xyz".index(long_axis)
+                extents = projected.get("extents") or [1.0, 1.0, 1.0]
+                if extents[axis_idx] < max(extents) - 1e-6:
+                    reasons.append(f"long_axis {long_axis} is not maximal (extents={extents})")
+            cosines: list[float] = []
+            best_any_cosine = -1.0
             if slope is not None:
-                target_norm = math.sqrt(sum(v * v for v in slope))
-                target = [v / target_norm for v in slope]
-                for entry in projected.get("sloped_normals", []):
-                    normal = entry["normal"]
-                    cosines.append(sum(normal[i] * target[i] for i in range(3)))
-                if not cosines:
-                    reasons.append("slope geometry unavailable")
-            cosine = max(cosines, default=0.0)
+                if base.get("geometry_source") != "obj_mesh":
+                    reasons.append("slope geometry unavailable (metadata_only)")
+                else:
+                    target_norm = math.sqrt(sum(v * v for v in slope))
+                    target = [v / target_norm for v in slope]
+                    for entry in projected.get("sloped_normals", []):
+                        normal = entry["normal"]
+                        dot_val = sum(normal[i] * target[i] for i in range(3))
+                        if dot_val > best_any_cosine:
+                            best_any_cosine = dot_val
+                        if slope_kind == "label":
+                            matches_signs = all(
+                                (abs(slope[i]) <= 0.05 and abs(normal[i]) <= 0.05)
+                                or (slope[i] * normal[i] > 0.0 and abs(normal[i]) > 0.05)
+                                for i in range(3)
+                            )
+                            if matches_signs:
+                                cosines.append(dot_val)
+                        else:
+                            if dot_val >= 0.90:
+                                cosines.append(dot_val)
+                    if not cosines:
+                        reasons.append("requested slope_facing did not match any sloped normal")
+            cosine = max(cosines) if cosines else (best_any_cosine if best_any_cosine > -1.0 else 0.0)
             record = {"blr": blr, "slope_cosine": round(cosine, 8), "reasons": reasons}
             (rejects if reasons else matches).append(record)
         matches.sort(key=lambda record: (-record["slope_cosine"], record["blr"]))

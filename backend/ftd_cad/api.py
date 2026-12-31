@@ -24,6 +24,7 @@ from .config import Settings, discover_blueprint_files
 from .diff import LoadedDiff, diff_blueprints
 from .editor import BlueprintWorkspace, empty_instances_payload, strip_scene_instances
 from .linter import LintOptions, LoadedLint, lint_blueprint
+from .geometry import analyze_item_geometry, project_geometry_at_blr, solve_block_rotation
 from .meshes import MeshTooLargeError, clear_mesh_cache, load_mesh_geometry
 from .serializer import parse_block_data_tlv
 
@@ -88,6 +89,17 @@ class MeshGeometryResponse(BaseModel):
 
 class MeshBatchRequest(BaseModel):
     guids: list[str]
+
+
+class FindRotationRequest(BaseModel):
+    guid: str
+    full_faces: list[str] | None = None
+    open_faces: list[str] | None = None
+    partial_faces: list[str] | None = None
+    slope_facing: str | list[float] | None = None
+    long_axis: str | None = None
+    attach_faces: list[str] | None = None
+    check_mirror_twin: bool = True
 
 
 class MeshBatchResponse(BaseModel):
@@ -405,6 +417,7 @@ class LintRequest(BaseModel):
     enable_armor_rules: bool = True
     enable_volatility_rules: bool = True
     enable_structural_rules: bool = True
+    enable_geometry_rules: bool = True
     min_armor_m: int = 2
     min_armor_ac: float = 30.0
     min_chokepoint_blocks: int = 25
@@ -418,6 +431,7 @@ class LintOptionsResponse(BaseModel):
     enable_armor_rules: bool
     enable_volatility_rules: bool
     enable_structural_rules: bool
+    enable_geometry_rules: bool = True
     min_armor_m: int
     min_armor_ac: float
     min_chokepoint_blocks: int
@@ -477,6 +491,7 @@ class LintSummary(BaseModel):
     bounds_max: list[float]
     center_of_mass: list[float]
     dimensions: list[float]
+    geometry_rules_available: bool = False
 
 
 class LintFinding(BaseModel):
@@ -500,6 +515,8 @@ class LintFinding(BaseModel):
     armor_profile: dict[str, ArmorRayProfile] | None
     detached_count: int | None
     detached_pct: float | None
+    suggested_blr: int | None = None
+    suggested_guid: str | None = None
 
 
 class LintInstancesPayload(InstancesPayload):
@@ -594,6 +611,7 @@ class EditorLintRequest(BaseModel):
     enable_armor_rules: bool = True
     enable_volatility_rules: bool = True
     enable_structural_rules: bool = True
+    enable_geometry_rules: bool = True
     min_armor_m: int = 2
     min_armor_ac: float = 30.0
     min_chokepoint_blocks: int = 25
@@ -1116,6 +1134,32 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
             raise HTTPException(status_code=500, detail=f"Catalog error: {exc}") from exc
         return cat.status_dict()
 
+    @app.get("/api/catalog/block/{guid}/geometry")
+    def get_catalog_block_geometry(guid: str, rotation_index: int = 0) -> dict[str, Any]:
+        """Return mesh-derived block geometry projected at a requested BLR."""
+        if not 0 <= rotation_index <= 23:
+            raise HTTPException(status_code=400, detail="rotation_index must be in 0..23.")
+        catalog = state.get_catalog()
+        item = catalog.get(guid)
+        if item is None:
+            raise HTTPException(status_code=404, detail=f"Catalog block not found: {guid}")
+        return project_geometry_at_blr(analyze_item_geometry(item, catalog), rotation_index)
+
+    @app.post("/api/catalog/block/find-rotation")
+    def find_catalog_block_rotation(payload: FindRotationRequest) -> dict[str, Any]:
+        """Solve a catalog block orientation matching requested face constraints."""
+        catalog = state.get_catalog()
+        item = catalog.get(payload.guid)
+        if item is None:
+            raise HTTPException(status_code=404, detail=f"Catalog block not found: {payload.guid}")
+        try:
+            return solve_block_rotation(item, catalog, full_faces=payload.full_faces, open_faces=payload.open_faces,
+                                        partial_faces=payload.partial_faces, slope_facing=payload.slope_facing,
+                                        long_axis=payload.long_axis, attach_faces=payload.attach_faces,
+                                        check_mirror_twin=payload.check_mirror_twin)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/catalog/rebuild", response_model=CatalogStatusResponse)
     def catalog_rebuild() -> dict[str, Any]:
         try:
@@ -1345,6 +1389,7 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
             enable_armor_rules=payload.enable_armor_rules,
             enable_volatility_rules=payload.enable_volatility_rules,
             enable_structural_rules=payload.enable_structural_rules,
+            enable_geometry_rules=payload.enable_geometry_rules,
             min_armor_m=payload.min_armor_m,
             min_armor_ac=payload.min_armor_ac,
             min_chokepoint_blocks=payload.min_chokepoint_blocks,
@@ -1565,6 +1610,7 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
             enable_armor_rules=payload.enable_armor_rules,
             enable_volatility_rules=payload.enable_volatility_rules,
             enable_structural_rules=payload.enable_structural_rules,
+            enable_geometry_rules=payload.enable_geometry_rules,
             min_armor_m=payload.min_armor_m,
             min_armor_ac=payload.min_armor_ac,
             min_chokepoint_blocks=payload.min_chokepoint_blocks,
@@ -1711,8 +1757,15 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
         show_grid: bool = True,
         show_legend: bool = True,
         include_decorations: bool = True,
+        render_mode: str = "auto",
+        min_x: float | None = None,
+        min_y: float | None = None,
+        min_z: float | None = None,
+        max_x: float | None = None,
+        max_y: float | None = None,
+        max_z: float | None = None,
     ) -> Response:
-        from .renderer import render_slice_png
+        from .renderer import render_slice_png_with_meta
 
         loaded = state.get_blueprint_strict(blueprint_id)
         if loaded is None:
@@ -1728,7 +1781,12 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
             if loaded_lint is None:
                 raise HTTPException(status_code=404, detail=f"Lint report not found: {lint_id}")
         try:
-            png_bytes = render_slice_png(
+            bounds = (min_x, min_y, min_z, max_x, max_y, max_z)
+            if any(v is not None for v in bounds) and not all(v is not None for v in bounds):
+                raise HTTPException(status_code=400, detail="Provide all 6 region bounds (min_x..max_z) or none.")
+            min_pos = (min_x, min_y, min_z) if all(v is not None for v in bounds) else None
+            max_pos = (max_x, max_y, max_z) if all(v is not None for v in bounds) else None
+            png_bytes, meta = render_slice_png_with_meta(
                 loaded,
                 axis=axis,
                 coord=coord,
@@ -1741,12 +1799,17 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
                 show_grid=show_grid,
                 show_legend=show_legend,
                 include_decorations=include_decorations,
+                catalog=state.get_catalog(), render_mode=render_mode, min_pos=min_pos, max_pos=max_pos,
             )
         except IndexError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (ValueError, TypeError, OverflowError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return Response(content=png_bytes, media_type="image/png")
+        return Response(content=png_bytes, media_type="image/png", headers={
+            "X-Render-Mode-Used": str(meta.get("render_mode_used", "voxel")),
+            "X-Mesh-Blocks-Rendered": str(meta.get("mesh_blocks_rendered", 0)),
+            "X-Box-Fallback-Blocks": str(meta.get("box_fallback_blocks", 0)),
+        })
 
     @app.get("/api/blueprints/{blueprint_id}/render/views.png")
     def get_blueprint_views_png(
@@ -1760,8 +1823,16 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
         height: int = 960,
         show_legend: bool = True,
         include_decorations: bool = True,
+        render_mode: str = "auto",
+        iso_corner: str = "bow_stbd",
+        min_x: float | None = None,
+        min_y: float | None = None,
+        min_z: float | None = None,
+        max_x: float | None = None,
+        max_y: float | None = None,
+        max_z: float | None = None,
     ) -> Response:
-        from .renderer import render_views_png
+        from .renderer import render_views_png_with_meta
 
         loaded = state.get_blueprint_strict(blueprint_id)
         if loaded is None:
@@ -1777,7 +1848,12 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
             if loaded_lint is None:
                 raise HTTPException(status_code=404, detail=f"Lint report not found: {lint_id}")
         try:
-            png_bytes = render_views_png(
+            bounds = (min_x, min_y, min_z, max_x, max_y, max_z)
+            if any(v is not None for v in bounds) and not all(v is not None for v in bounds):
+                raise HTTPException(status_code=400, detail="Provide all 6 region bounds (min_x..max_z) or none.")
+            min_pos = (min_x, min_y, min_z) if all(v is not None for v in bounds) else None
+            max_pos = (max_x, max_y, max_z) if all(v is not None for v in bounds) else None
+            png_bytes, meta = render_views_png_with_meta(
                 loaded,
                 views=views,
                 overlay=overlay,
@@ -1788,12 +1864,18 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
                 height=height,
                 show_legend=show_legend,
                 include_decorations=include_decorations,
+                catalog=state.get_catalog(), render_mode=render_mode, iso_corner=iso_corner,
+                min_pos=min_pos, max_pos=max_pos,
             )
         except IndexError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (ValueError, TypeError, OverflowError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return Response(content=png_bytes, media_type="image/png")
+        return Response(content=png_bytes, media_type="image/png", headers={
+            "X-Render-Mode-Used": str(meta.get("render_mode_used", "voxel")),
+            "X-Mesh-Blocks-Rendered": str(meta.get("mesh_blocks_rendered", 0)),
+            "X-Box-Fallback-Blocks": str(meta.get("box_fallback_blocks", 0)),
+        })
 
     # Serve built frontend static assets after all /api/* routes when dist/ exists.
     dist_dir = resolved_settings.frontend_dist_dir
