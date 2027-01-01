@@ -24,7 +24,19 @@ from .config import Settings, discover_blueprint_files, discover_prefab_files
 from .diff import LoadedDiff, diff_blueprints
 from .editor import BlueprintWorkspace, empty_instances_payload, strip_scene_instances
 from .linter import LintOptions, LoadedLint, lint_blueprint
-from .prefabs import PREFAB_KINDS, PrefabStore
+from .prefab_extract import (
+    VALID_BOUNDARY_MODES,
+    VALID_COLOR_MODES,
+    PrefabExtractError,
+    extract_prefab_from_raw,
+)
+from .prefabs import (
+    PREFAB_KINDS,
+    PrefabStore,
+    PrefabTooLargeError,
+    PrefabValidationError,
+    inspect_prefab_bytes,
+)
 from .geometry import analyze_item_geometry, project_geometry_at_blr, solve_block_rotation
 from .meshes import MeshTooLargeError, clear_mesh_cache, load_mesh_geometry
 from .serializer import parse_block_data_tlv
@@ -54,6 +66,8 @@ MAX_CACHED_DIFFS = 8
 MAX_CACHED_LINTS = 8
 MAX_CACHED_WORKSPACES = 8
 MAX_BLUEPRINT_BYTES = 64 * 1024 * 1024  # 64 MB safety cap
+MAX_BLUEPRINT_SOURCE_KINDS = 64  # bounded source_kind tags for cached blueprints
+MAX_WORKSPACE_SOURCE_KINDS = 32  # bounded source_kind tags for cached workspaces
 MAX_MESH_BATCH_GUIDS = 512
 ALLOWED_BLUEPRINT_EXTENSIONS = {".blueprint", ".json"}
 
@@ -123,7 +137,8 @@ class BlueprintListResponse(BaseModel):
 
 
 class LoadBlueprintRequest(BaseModel):
-    path: str
+    path: str | None = None
+    prefab_id: str | None = None
     include_instances: bool = True
 
 
@@ -211,6 +226,7 @@ class BlueprintSceneResponse(BaseModel):
     palette: list[list[float]]
     constructs: list[ConstructEntry]
     instances: InstancesPayload
+    source_kind: str = "constructable"
 
 
 class BlockFlags(BaseModel):
@@ -585,6 +601,7 @@ class PaletteResponse(BaseModel):
 class EditorOpenRequest(BaseModel):
     path: str | None = None
     blueprint_id: str | None = None
+    prefab_id: str | None = None
     blank: bool = False
     name: str | None = None
     include_instances: bool = True
@@ -631,6 +648,30 @@ class EditorSaveCopyResponse(BaseModel):
     name: str
 
 
+class PrefabInspectRequest(BaseModel):
+    path: str | None = None
+    prefab_id: str | None = None
+
+
+class PrefabCreateRequest(BaseModel):
+    workspace_id: str | None = None
+    blueprint_id: str | None = None
+    path: str | None = None
+    name: str
+    mode: str = "region"
+    # `int | bool` / `list[int | bool]` keep JSON booleans intact so the core can
+    # reject them with 400 instead of letting Pydantic coerce True -> 1.
+    construct_index: int | bool = 0
+    min_pos: list[int | bool] | None = None
+    max_pos: list[int | bool] | None = None
+    include_child_subconstructs: bool = True
+    color_mode: str = "preserve_bci"
+    boundary_mode: str = "anchor"
+    save_target: str = "session"
+    filename: str | None = None
+    profile: str | None = None
+
+
 class EditorLastOp(BaseModel):
     type: str
     label: str
@@ -659,6 +700,7 @@ class EditorWorkspaceResponse(BaseModel):
     summary: BlueprintSummary | None = None
     constructs: list[ConstructEntry] | None = None
     patch: dict[str, Any] | None = None
+    source_kind: str = "constructable"
 
 
 class AppState:
@@ -671,6 +713,8 @@ class AppState:
         self._diffs: OrderedDict[str, LoadedDiff] = OrderedDict()
         self._lints: OrderedDict[str, LoadedLint] = OrderedDict()
         self._workspaces: OrderedDict[str, BlueprintWorkspace] = OrderedDict()
+        self._blueprint_source_kinds: OrderedDict[str, str] = OrderedDict()
+        self._workspace_source_kinds: OrderedDict[str, str] = OrderedDict()
         self.prefab_store = PrefabStore()
 
     def get_catalog(self) -> Catalog:
@@ -695,6 +739,8 @@ class AppState:
             self._diffs.clear()
             self._lints.clear()
             self._workspaces.clear()
+            self._blueprint_source_kinds.clear()
+            self._workspace_source_kinds.clear()
             clear_mesh_cache()
             return self._catalog
 
@@ -834,6 +880,30 @@ class AppState:
                 self._workspaces.move_to_end(workspace_id)
             return workspace, self._catalog_generation
 
+    def set_blueprint_source_kind(self, blueprint_id: str, source_kind: str) -> None:
+        """Record how a cached blueprint was opened (bounded LRU, default 'constructable')."""
+        with self._lock:
+            self._blueprint_source_kinds[blueprint_id] = source_kind
+            self._blueprint_source_kinds.move_to_end(blueprint_id)
+            while len(self._blueprint_source_kinds) > MAX_BLUEPRINT_SOURCE_KINDS:
+                self._blueprint_source_kinds.popitem(last=False)
+
+    def get_blueprint_source_kind(self, blueprint_id: str) -> str:
+        with self._lock:
+            return self._blueprint_source_kinds.get(blueprint_id, "constructable")
+
+    def set_workspace_source_kind(self, workspace_id: str, source_kind: str) -> None:
+        """Record how a cached workspace was opened (bounded LRU, default 'constructable')."""
+        with self._lock:
+            self._workspace_source_kinds[workspace_id] = source_kind
+            self._workspace_source_kinds.move_to_end(workspace_id)
+            while len(self._workspace_source_kinds) > MAX_WORKSPACE_SOURCE_KINDS:
+                self._workspace_source_kinds.popitem(last=False)
+
+    def get_workspace_source_kind(self, workspace_id: str) -> str:
+        with self._lock:
+            return self._workspace_source_kinds.get(workspace_id, "constructable")
+
     def allowed_blueprint_roots(self) -> list[str]:
         allowed_roots: list[str] = []
         for base_dir in self.settings.blueprint_dirs:
@@ -878,6 +948,67 @@ class AppState:
         if Path(real_target).suffix.lower() not in ALLOWED_BLUEPRINT_EXTENSIONS:
             return False
         for real_base in self.allowed_blueprint_roots():
+            try:
+                if os.path.commonpath([real_base, real_target]) == real_base:
+                    return True
+            except ValueError:
+                continue
+        return False
+
+    def _read_only_prefab_roots(self) -> list[tuple[Path, str]]:
+        """(root, kind) read-only prefab roots, mirroring config discovery (direct extra-mod Prefab Blocks win over children)."""
+        streaming = self.settings.game_dir / "From_The_Depths_Data" / "StreamingAssets"
+        roots: list[tuple[Path, str]] = [(streaming / "DefaultPrefabs", "default_prefab")]
+
+        def _children(directory: Path) -> list[Path]:
+            try:
+                return sorted(directory.iterdir())
+            except OSError:
+                return []
+
+        game_mods = streaming / "Mods"
+        if game_mods.is_dir():
+            roots += [(child / "Prefab Blocks", "mod_prefab") for child in _children(game_mods) if child.is_dir()]
+        for extra_dir in self.settings.resolved_extra_mod_dirs():
+            if not extra_dir:
+                continue
+            direct = extra_dir / "Prefab Blocks"
+            if direct.is_dir():
+                roots.append((direct, "mod_prefab"))
+                continue
+            roots += [(child / "Prefab Blocks", "mod_prefab") for child in _children(extra_dir) if child.is_dir()]
+        return roots
+
+    def allowed_prefab_read_roots(self) -> list[str]:
+        """Realpaths of existing read-only prefab roots (game DefaultPrefabs and mod Prefab Blocks)."""
+        roots: list[str] = []
+        seen: set[str] = set()
+        for candidate, _kind in self._read_only_prefab_roots():
+            try:
+                if not candidate.is_dir():
+                    continue
+                real = os.path.realpath(str(candidate))
+            except OSError:
+                continue
+            if real not in seen:
+                seen.add(real)
+                roots.append(real)
+        return roots
+
+    def is_allowed_prefab_read_path(self, target: Path) -> bool:
+        """Read containment: blueprint_dirs roots plus the read-only game/mod prefab roots."""
+        raw_str = str(target)
+        if "\x00" in raw_str:
+            return False
+        if target.suffix.lower() not in ALLOWED_BLUEPRINT_EXTENSIONS:
+            return False
+        try:
+            real_target = os.path.realpath(raw_str)
+        except (OSError, ValueError):
+            return False
+        if Path(real_target).suffix.lower() not in ALLOWED_BLUEPRINT_EXTENSIONS:
+            return False
+        for real_base in [*self.allowed_blueprint_roots(), *self.allowed_prefab_read_roots()]:
             try:
                 if os.path.commonpath([real_base, real_target]) == real_base:
                     return True
@@ -966,27 +1097,119 @@ def _resolve_save_copy_dir(state: AppState, raw_target_dir: str | None) -> Path:
     raise HTTPException(status_code=400, detail="No writable blueprint directory is configured.")
 
 
-def _write_save_copy(
+def _resolve_prefab_save_dir(state: AppState, save_target: str, profile: str | None) -> tuple[Path, str]:
+    """Resolve ``(dest_dir, profile_name)`` for a prefab/subobject save inside writable blueprint_dirs.
+
+    Only user `Player Profiles/<profile>/(PrefabsVersion2|SubObjectsVersion2)` folders are ever
+    writable targets; game `DefaultPrefabs`, `Mods`, and `extra_mod_dirs` stay read-only.
+    """
+    if not isinstance(save_target, str):
+        raise HTTPException(status_code=400, detail="save_target must be a string.")
+    normalized = save_target.strip().lower()
+    folder_name = {"prefabs": "PrefabsVersion2", "subobjects": "SubObjectsVersion2"}.get(normalized)
+    if folder_name is None:
+        raise HTTPException(status_code=400, detail="save_target must be 'prefabs' or 'subobjects'.")
+
+    if profile is not None:
+        if not isinstance(profile, str):
+            raise HTTPException(status_code=400, detail="profile must be a string.")
+        cleaned = profile.strip()
+        if (
+            not cleaned
+            or "\x00" in profile
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in profile)
+            or "/" in cleaned
+            or "\\" in cleaned
+            or ".." in cleaned
+            or cleaned.startswith(".")
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="profile must be a plain profile folder name (no separators, '..', control chars, or leading dot).",
+            )
+        found: Path | None = None
+        for base_dir in state.settings.blueprint_dirs:
+            if not base_dir or not base_dir.exists() or not base_dir.is_dir():
+                continue
+            candidate = Path(os.path.realpath(str(base_dir))) / "Player Profiles" / cleaned
+            if candidate.is_dir():
+                found = candidate
+                break
+        if found is None:
+            raise HTTPException(status_code=404, detail=f"Player profile not found: {cleaned}")
+        profile_dir = found
+        if not state.is_allowed_blueprint_dir(profile_dir):
+            raise HTTPException(status_code=403, detail="Resolved profile directory escapes configured blueprint directories.")
+        if not os.access(str(profile_dir), os.W_OK):
+            raise HTTPException(status_code=400, detail=f"Profile directory is not writable: {cleaned}")
+        profile_name = profile_dir.name
+    else:
+        candidates: list[Path] = []
+        for base_dir in state.settings.blueprint_dirs:
+            if not base_dir or not base_dir.exists() or not base_dir.is_dir():
+                continue
+            profiles_root = Path(os.path.realpath(str(base_dir))) / "Player Profiles"
+            if not profiles_root.is_dir():
+                continue
+            try:
+                children = sorted(profiles_root.iterdir())
+            except OSError:
+                continue
+            for child in children:
+                if child.is_dir() and os.access(str(child), os.W_OK):
+                    candidates.append(child)
+        if not candidates:
+            raise HTTPException(status_code=400, detail="No writable player profile directory is configured.")
+        preferred = next((cand for cand in candidates if (cand / folder_name).is_dir()), None)
+        profile_dir = preferred if preferred is not None else candidates[0]
+        profile_name = profile_dir.name
+
+    if not state.is_allowed_blueprint_dir(profile_dir):
+        raise HTTPException(status_code=403, detail="Resolved profile directory escapes configured blueprint directories.")
+    dest_dir = profile_dir / folder_name
+    try:
+        dest_dir.mkdir(exist_ok=True)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to create prefab save directory: {exc}") from exc
+    real_dest = Path(os.path.realpath(str(dest_dir)))
+    inside_roots = False
+    for real_base in state.allowed_blueprint_roots():
+        try:
+            if os.path.commonpath([real_base, str(real_dest)]) == real_base:
+                inside_roots = True
+                break
+        except ValueError:
+            continue
+    if not inside_roots:
+        raise HTTPException(status_code=403, detail="Prefab save directory must stay inside configured blueprint directories.")
+    if not os.access(str(real_dest), os.W_OK):
+        raise HTTPException(status_code=400, detail="Prefab save directory is not writable.")
+    return real_dest, profile_name
+
+
+def _write_bytes_exclusive(
     state: AppState,
-    workspace: BlueprintWorkspace,
-    filename: str,
-    raw_target_dir: str | None = None,
+    target_dir: Path,
+    safe_filename: str,
+    raw_bytes: bytes,
 ) -> dict[str, Any]:
-    """Atomically write a non-overwriting blueprint copy inside configured blueprint_dirs."""
-    safe_filename = _validate_save_copy_filename(filename)
-    target_dir = _resolve_save_copy_dir(state, raw_target_dir)
-    dest = target_dir / safe_filename
-    if not state.is_allowed_blueprint_path(dest):
+    """Atomically write bytes with ``O_WRONLY|O_CREAT|O_EXCL`` (never overwrites) inside blueprint_dirs."""
+    if len(raw_bytes) > MAX_BLUEPRINT_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Payload exceeds maximum allowed size ({MAX_BLUEPRINT_BYTES // (1024 * 1024)} MB).",
+        )
+    filename = _validate_save_copy_filename(safe_filename)
+    if not state.is_allowed_blueprint_dir(target_dir):
         raise HTTPException(
             status_code=403,
             detail="Destination path must be inside configured blueprint directories.",
         )
-    raw_bytes = workspace.export_bytes()
-    ws_name = workspace.name
-    if len(raw_bytes) > MAX_BLUEPRINT_BYTES:
+    dest = target_dir / filename
+    if not state.is_allowed_blueprint_path(dest):
         raise HTTPException(
-            status_code=413,
-            detail=f"Exported blueprint exceeds maximum allowed size ({MAX_BLUEPRINT_BYTES // (1024 * 1024)} MB).",
+            status_code=403,
+            detail="Destination path must be inside configured blueprint directories.",
         )
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_BINARY"):
@@ -1000,13 +1223,13 @@ def _write_save_copy(
             if hasattr(os, "O_NOFOLLOW"):
                 dir_flags |= os.O_NOFOLLOW
             dir_fd = os.open(str(target_dir), dir_flags)
-            fd = os.open(safe_filename, flags, 0o644, dir_fd=dir_fd)
+            fd = os.open(filename, flags, 0o644, dir_fd=dir_fd)
         else:
             fd = os.open(str(dest), flags, 0o644)
     except FileExistsError as exc:
         raise HTTPException(
             status_code=409,
-            detail=f"Destination file already exists and will not be overwritten: {safe_filename}",
+            detail=f"Destination file already exists and will not be overwritten: {filename}",
         ) from exc
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"Failed to create blueprint copy: {exc}") from exc
@@ -1028,19 +1251,128 @@ def _write_save_copy(
     return {
         "saved_path": os.path.realpath(str(dest)),
         "size_bytes": len(raw_bytes),
-        "name": ws_name,
     }
 
 
-def _load_blueprint_from_path(state: AppState, raw_path: str) -> LoadedBlueprint:
+def _write_save_copy(
+    state: AppState,
+    workspace: BlueprintWorkspace,
+    filename: str,
+    raw_target_dir: str | None = None,
+) -> dict[str, Any]:
+    """Atomically write a non-overwriting blueprint copy inside configured blueprint_dirs."""
+    safe_filename = _validate_save_copy_filename(filename)
+    target_dir = _resolve_save_copy_dir(state, raw_target_dir)
+    raw_bytes = workspace.export_bytes()
+    result = _write_bytes_exclusive(state, target_dir, safe_filename, raw_bytes)
+    return {**result, "name": workspace.name}
+
+
+def _infer_source_kind(state: AppState, real_path: Path) -> str:
+    """Classify a resolved blueprint path as prefab/subobject/default/mod/constructable."""
+    try:
+        real_target = os.path.realpath(str(real_path))
+    except (OSError, ValueError):
+        return "constructable"
+
+    def _inside(base: Path) -> bool:
+        try:
+            real_base = os.path.realpath(str(base))
+        except (OSError, ValueError):
+            return False
+        try:
+            return os.path.commonpath([real_base, real_target]) == real_base
+        except ValueError:
+            return False
+
+    for base_dir in state.settings.blueprint_dirs:
+        if not base_dir or not base_dir.exists() or not base_dir.is_dir():
+            continue
+        profiles_root = base_dir / "Player Profiles"
+        if not profiles_root.is_dir():
+            continue
+        try:
+            profile_dirs = sorted(profiles_root.iterdir())
+        except OSError:
+            continue
+        for profile_dir in profile_dirs:
+            if not profile_dir.is_dir():
+                continue
+            if _inside(profile_dir / "PrefabsVersion2"):
+                return "prefab"
+            if _inside(profile_dir / "SubObjectsVersion2"):
+                return "subobject"
+
+    for root, kind in state._read_only_prefab_roots():
+        if _inside(root):
+            return kind
+    return "constructable"
+
+
+def _load_prefab_from_session(state: AppState, prefab_id: str) -> tuple[LoadedBlueprint, str]:
+    """Load an in-session prefab entry as a blueprint; returns ``(loaded, source_kind)``."""
+    if not isinstance(prefab_id, str) or not prefab_id.strip() or "\x00" in prefab_id:
+        raise HTTPException(status_code=400, detail="prefab_id must be a non-empty string without NUL bytes.")
+    raw_bytes = state.prefab_store.get_bytes(prefab_id)
+    entry = state.prefab_store.get_entry(prefab_id)
+    if raw_bytes is None or entry is None:
+        raise HTTPException(status_code=404, detail=f"Session prefab not found: {prefab_id}")
+    if len(raw_bytes) > MAX_BLUEPRINT_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Session prefab exceeds maximum allowed size ({MAX_BLUEPRINT_BYTES // (1024 * 1024)} MB).",
+        )
+    try:
+        data = json.loads(raw_bytes.decode("utf-8-sig"))
+        if not isinstance(data, dict):
+            raise ValueError("Prefab JSON root must be an object")
+        cat, gen = state.get_catalog_with_generation()
+        loaded = parse_blueprint_data(
+            data,
+            cat,
+            source_path=None,
+            name=data.get("Name") or entry.get("name") or prefab_id,
+            blueprint_id=prefab_id,
+            keep_raw=True,
+            copy_raw=False,
+        )
+    except HTTPException:
+        raise
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (ValueError, TypeError, OverflowError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid session prefab: {exc}") from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to read session prefab: {exc}") from exc
+    source_kind = str(entry.get("source_kind") or "session")
+    state.set_blueprint_source_kind(prefab_id, source_kind)
+    state.cache_blueprint(loaded, generation=gen)
+    return loaded, source_kind
+
+
+def _load_blueprint_from_path(
+    state: AppState,
+    raw_path: str,
+    *,
+    allow_readonly_prefabs: bool = False,
+) -> LoadedBlueprint:
     """Validate path containment/size, parse a blueprint file, and cache it."""
     if not raw_path or not raw_path.strip() or "\x00" in raw_path:
         raise HTTPException(status_code=400, detail="Blueprint path must not be empty or contain NUL bytes.")
     target = Path(raw_path)
-    if not state.is_allowed_blueprint_path(target):
+    if allow_readonly_prefabs:
+        allowed = state.is_allowed_prefab_read_path(target)
+        denied_detail = (
+            "Blueprint or prefab path must be a .blueprint/.json file "
+            "inside configured blueprint or prefab directories."
+        )
+    else:
+        allowed = state.is_allowed_blueprint_path(target)
+        denied_detail = "Blueprint path must be a .blueprint/.json file inside configured blueprint directories."
+    if not allowed:
         raise HTTPException(
             status_code=403,
-            detail="Blueprint path must be a .blueprint/.json file inside configured blueprint directories.",
+            detail=denied_detail,
         )
     real_target = Path(os.path.realpath(str(target)))
     if not real_target.exists() or not real_target.is_file():
@@ -1085,6 +1417,7 @@ def _load_blueprint_from_path(state: AppState, raw_path: str) -> LoadedBlueprint
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"Failed to read blueprint: {exc}") from exc
     state.cache_blueprint(loaded, generation=gen)
+    state.set_blueprint_source_kind(loaded.blueprint_id, _infer_source_kind(state, real_target))
     return loaded
 
 
@@ -1112,6 +1445,181 @@ def _resolve_diff_blueprint(
     if loaded is None:
         raise HTTPException(status_code=404, detail=f"{label} blueprint not loaded: {blueprint_id}")
     return loaded
+
+
+def _extract_prefab_core(
+    state: AppState,
+    *,
+    workspace_id: str | None,
+    blueprint_id: str | None,
+    path: str | None,
+    name: str,
+    mode: str,
+    construct_index: Any,
+    min_pos: Any,
+    max_pos: Any,
+    include_child_subconstructs: Any,
+    color_mode: str,
+    boundary_mode: str,
+    save_target: str,
+    filename: str | None,
+    profile: str | None,
+) -> dict[str, Any] | Response:
+    """Shared `create_prefab` logic for REST and MCP: validate, extract, then save."""
+    selector_count = sum(item is not None for item in (workspace_id, blueprint_id, path))
+    if selector_count != 1:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide exactly one of workspace_id, blueprint_id, or path.",
+        )
+    if not isinstance(name, str):
+        raise HTTPException(status_code=400, detail="name must be a string.")
+    if not isinstance(mode, str):
+        raise HTTPException(status_code=400, detail="mode must be a string.")
+    normalized_mode = mode.strip().lower()
+    if normalized_mode not in ("region", "subconstruct"):
+        raise HTTPException(status_code=400, detail="mode must be 'region' or 'subconstruct'.")
+    if not isinstance(color_mode, str) or color_mode.strip().lower() not in VALID_COLOR_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"color_mode must be one of: {', '.join(VALID_COLOR_MODES)}.",
+        )
+    normalized_color = color_mode.strip().lower()
+    if not isinstance(boundary_mode, str) or boundary_mode.strip().lower() not in VALID_BOUNDARY_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"boundary_mode must be one of: {', '.join(VALID_BOUNDARY_MODES)}.",
+        )
+    normalized_boundary = boundary_mode.strip().lower()
+    if not isinstance(save_target, str):
+        raise HTTPException(status_code=400, detail="save_target must be a string.")
+    normalized_save_target = save_target.strip().lower()
+    if normalized_save_target not in ("session", "download", "prefabs", "subobjects"):
+        raise HTTPException(
+            status_code=400,
+            detail="save_target must be one of: session, download, prefabs, subobjects.",
+        )
+    if isinstance(construct_index, bool) or not isinstance(construct_index, int) or construct_index < 0:
+        raise HTTPException(status_code=400, detail="construct_index must be a non-negative integer.")
+    for label, bounds in (("min_pos", min_pos), ("max_pos", max_pos)):
+        if bounds is None:
+            continue
+        if not isinstance(bounds, (list, tuple)) or len(bounds) != 3:
+            raise HTTPException(status_code=400, detail=f"{label} must be a 3-element integer array [x, y, z].")
+        for item in bounds:
+            if isinstance(item, bool) or not isinstance(item, int):
+                raise HTTPException(status_code=400, detail=f"{label} must contain integers (not booleans).")
+    if (min_pos is None) != (max_pos is None):
+        raise HTTPException(status_code=400, detail="Provide both min_pos and max_pos, or neither.")
+    if normalized_mode == "region" and min_pos is None:
+        raise HTTPException(status_code=400, detail="region mode requires both min_pos and max_pos.")
+    if normalized_mode == "subconstruct" and min_pos is not None:
+        raise HTTPException(status_code=400, detail="subconstruct mode must not provide min_pos or max_pos.")
+    if not isinstance(include_child_subconstructs, bool):
+        raise HTTPException(status_code=400, detail="include_child_subconstructs must be a boolean.")
+
+    raw: dict[str, Any] | None
+    if workspace_id is not None:
+        if not isinstance(workspace_id, str) or not workspace_id.strip():
+            raise HTTPException(status_code=400, detail="workspace_id must be a non-empty string.")
+        workspace = state.get_workspace(workspace_id)
+        if workspace is None:
+            raise HTTPException(status_code=404, detail=f"Editor workspace not found: {workspace_id}")
+        try:
+            raw = json.loads(workspace.export_bytes().decode("utf-8-sig"))
+        except (ValueError, TypeError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise HTTPException(status_code=400, detail=f"Failed to serialize workspace blueprint: {exc}") from exc
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to serialize workspace blueprint: {exc}") from exc
+        if not isinstance(raw, dict):
+            raise HTTPException(status_code=400, detail="Workspace blueprint JSON root must be an object.")
+    elif blueprint_id is not None:
+        if not isinstance(blueprint_id, str) or not blueprint_id.strip():
+            raise HTTPException(status_code=400, detail="blueprint_id must be a non-empty string.")
+        loaded = state.get_blueprint_strict(blueprint_id)
+        if loaded is None:
+            raise HTTPException(status_code=404, detail=f"Blueprint not loaded: {blueprint_id}")
+        raw = loaded.raw_data
+        if raw is None:
+            raise HTTPException(status_code=400, detail=f"Blueprint has no raw source data: {blueprint_id}")
+    else:
+        assert path is not None
+        loaded = _load_blueprint_from_path(state, path, allow_readonly_prefabs=True)
+        raw = loaded.raw_data
+        if raw is None:
+            raise HTTPException(status_code=400, detail="Blueprint has no raw source data.")
+
+    try:
+        cat = state.get_catalog()
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=500, detail=f"Catalog error: {exc}") from exc
+
+    try:
+        json_bytes, meta = extract_prefab_from_raw(
+            raw,
+            name=name,
+            construct_index=construct_index,
+            min_pos=tuple(min_pos) if min_pos is not None else None,
+            max_pos=tuple(max_pos) if max_pos is not None else None,
+            boundary_mode=normalized_boundary,
+            include_child_subconstructs=include_child_subconstructs,
+            color_mode=normalized_color,
+            catalog=cat,
+        )
+    except PrefabExtractError as exc:
+        raise HTTPException(status_code=400, detail=f"Prefab extraction failed: {exc}") from exc
+    except IndexError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail=f"Prefab extraction failed: {exc}") from exc
+
+    if len(json_bytes) > MAX_BLUEPRINT_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Extracted prefab exceeds maximum allowed size ({MAX_BLUEPRINT_BYTES // (1024 * 1024)} MB).",
+        )
+
+    if normalized_save_target == "session":
+        try:
+            entry = state.prefab_store.put(
+                json_bytes,
+                summary=meta,
+                name=meta["name"],
+                source_kind=meta["source_kind"],
+            )
+        except PrefabTooLargeError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        except PrefabValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"save_target": "session", "prefab_id": entry["id"], "entry": entry, "metadata": meta}
+
+    if normalized_save_target == "download":
+        download_name = _validate_save_copy_filename(filename) if isinstance(filename, str) and filename.strip() else meta["name"]
+        return Response(
+            content=json_bytes,
+            media_type="application/json",
+            headers={
+                "Content-Disposition": _sanitize_download_headers(download_name),
+                "X-Prefab-Source-Kind": str(meta["source_kind"]),
+                "X-Prefab-Subconstruct-Count": str(meta["subconstruct_count"]),
+            },
+        )
+
+    # save_target in ("prefabs", "subobjects"): writable Player Profiles tree only.
+    raw_filename = filename if filename is not None else meta["name"]
+    safe_filename = _validate_save_copy_filename(raw_filename)
+    dest_dir, profile_name = _resolve_prefab_save_dir(state, normalized_save_target, profile)
+    result = _write_bytes_exclusive(state, dest_dir, safe_filename, json_bytes)
+    return {
+        "save_target": normalized_save_target,
+        "saved_path": result["saved_path"],
+        "size_bytes": result["size_bytes"],
+        "name": meta["name"],
+        "profile": profile_name,
+        "metadata": meta,
+    }
 
 
 def create_app(settings: Settings | None = None, catalog: Catalog | None = None) -> FastAPI:
@@ -1222,12 +1730,161 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
             "session": session,
         }
 
+    @app.post("/api/prefabs/inspect")
+    def inspect_prefab(payload: PrefabInspectRequest) -> dict[str, Any]:
+        """Inspect prefab/subobject bytes from a read-only path or an in-session prefab_id."""
+        has_path = payload.path is not None
+        has_prefab_id = payload.prefab_id is not None
+        if has_path == has_prefab_id:
+            raise HTTPException(status_code=400, detail="Provide exactly one of path or prefab_id.")
+
+        if has_path:
+            raw_path = payload.path
+            assert raw_path is not None
+            if not raw_path.strip() or "\x00" in raw_path:
+                raise HTTPException(status_code=400, detail="Prefab path must not be empty or contain NUL bytes.")
+            target = Path(raw_path)
+            if not state.is_allowed_prefab_read_path(target):
+                raise HTTPException(
+                    status_code=403,
+                    detail=(
+                        "Prefab path must be a .blueprint/.json file "
+                        "inside configured blueprint or prefab directories."
+                    ),
+                )
+            real_path = Path(os.path.realpath(str(target)))
+            if not real_path.exists() or not real_path.is_file():
+                raise HTTPException(status_code=404, detail=f"Prefab file not found: {raw_path}")
+            try:
+                file_size = real_path.stat().st_size
+            except OSError as exc:
+                raise HTTPException(status_code=500, detail=f"Failed to stat prefab: {exc}") from exc
+            if file_size > MAX_BLUEPRINT_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Prefab file exceeds maximum allowed size ({MAX_BLUEPRINT_BYTES // (1024 * 1024)} MB).",
+                )
+            try:
+                with open(real_path, "rb") as fh:
+                    raw_bytes = fh.read(MAX_BLUEPRINT_BYTES + 1)
+            except OSError as exc:
+                raise HTTPException(status_code=500, detail=f"Failed to read prefab: {exc}") from exc
+            if len(raw_bytes) > MAX_BLUEPRINT_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Prefab file exceeds maximum allowed size ({MAX_BLUEPRINT_BYTES // (1024 * 1024)} MB).",
+                )
+            source_kind = _infer_source_kind(state, real_path)
+            inspect_kwargs: dict[str, Any] = {
+                "source_kind": source_kind,
+                "name": None,
+                "path": str(real_path),
+                "read_only": source_kind in ("default_prefab", "mod_prefab"),
+            }
+        else:
+            prefab_id = payload.prefab_id
+            assert prefab_id is not None
+            if not prefab_id.strip() or "\x00" in prefab_id:
+                raise HTTPException(status_code=400, detail="prefab_id must be a non-empty string without NUL bytes.")
+            entry = state.prefab_store.get_entry(prefab_id)
+            raw_bytes = state.prefab_store.get_bytes(prefab_id)
+            if entry is None or raw_bytes is None:
+                raise HTTPException(status_code=404, detail=f"Session prefab not found: {prefab_id}")
+            inspect_kwargs = {
+                "source_kind": str(entry.get("source_kind") or "session"),
+                "name": entry.get("name"),
+                "path": None,
+                "read_only": False,
+            }
+
+        try:
+            cat = state.get_catalog()
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=500, detail=f"Catalog error: {exc}") from exc
+        try:
+            return inspect_prefab_bytes(
+                raw_bytes,
+                catalog=cat,
+                max_bytes=MAX_BLUEPRINT_BYTES,
+                **inspect_kwargs,
+            )
+        except PrefabTooLargeError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        except PrefabValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/prefabs/create", response_model=None)
+    def create_prefab(payload: PrefabCreateRequest) -> dict[str, Any] | Response:
+        """Extract a prefab/subobject from a workspace, blueprint, or path and save it."""
+        return _extract_prefab_core(
+            state,
+            workspace_id=payload.workspace_id,
+            blueprint_id=payload.blueprint_id,
+            path=payload.path,
+            name=payload.name,
+            mode=payload.mode,
+            construct_index=payload.construct_index,
+            min_pos=payload.min_pos,
+            max_pos=payload.max_pos,
+            include_child_subconstructs=payload.include_child_subconstructs,
+            color_mode=payload.color_mode,
+            boundary_mode=payload.boundary_mode,
+            save_target=payload.save_target,
+            filename=payload.filename,
+            profile=payload.profile,
+        )
+
+    @app.get("/api/prefabs/{prefab_id}")
+    def get_prefab_entry(prefab_id: str) -> dict[str, Any]:
+        """Return one in-session prefab entry's metadata."""
+        entry = state.prefab_store.get_entry(prefab_id)
+        if entry is None:
+            raise HTTPException(status_code=404, detail=f"Session prefab not found: {prefab_id}")
+        return entry
+
+    @app.delete("/api/prefabs/{prefab_id}")
+    def delete_prefab_entry(prefab_id: str) -> dict[str, Any]:
+        """Delete one in-session prefab entry."""
+        if not state.prefab_store.delete(prefab_id):
+            raise HTTPException(status_code=404, detail=f"Session prefab not found: {prefab_id}")
+        return {"deleted": True, "prefab_id": prefab_id}
+
+    @app.get("/api/prefabs/{prefab_id}/download")
+    def download_prefab_entry(prefab_id: str) -> Response:
+        """Stream an in-session prefab's raw JSON bytes as an attachment."""
+        entry = state.prefab_store.get_entry(prefab_id)
+        raw_bytes = state.prefab_store.get_bytes(prefab_id)
+        if entry is None or raw_bytes is None:
+            raise HTTPException(status_code=404, detail=f"Session prefab not found: {prefab_id}")
+        if len(raw_bytes) > MAX_BLUEPRINT_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Session prefab exceeds maximum allowed size ({MAX_BLUEPRINT_BYTES // (1024 * 1024)} MB).",
+            )
+        return Response(
+            content=raw_bytes,
+            media_type="application/json",
+            headers={
+                "Content-Disposition": _sanitize_download_headers(str(entry.get("name") or prefab_id)),
+                "X-Prefab-Source-Kind": str(entry.get("source_kind") or "session"),
+            },
+        )
+
     @app.post("/api/blueprints/load", response_model=BlueprintSceneResponse)
     def load_blueprint(payload: LoadBlueprintRequest) -> dict[str, Any]:
-        loaded = _load_blueprint_from_path(state, payload.path)
-        if payload.include_instances:
-            return loaded.scene
-        return strip_scene_instances(loaded.scene)
+        has_path = payload.path is not None
+        has_prefab_id = payload.prefab_id is not None
+        if has_path == has_prefab_id:
+            raise HTTPException(status_code=400, detail="Provide exactly one of path or prefab_id.")
+        if has_path:
+            loaded = _load_blueprint_from_path(state, payload.path, allow_readonly_prefabs=True)
+            source_kind = state.get_blueprint_source_kind(loaded.blueprint_id)
+        else:
+            loaded, source_kind = _load_prefab_from_session(state, payload.prefab_id)
+        scene = loaded.scene if payload.include_instances else strip_scene_instances(loaded.scene)
+        return {**scene, "source_kind": source_kind}
 
     @app.post("/api/blueprints/upload", response_model=BlueprintSceneResponse)
     async def upload_blueprint(
@@ -1272,9 +1929,9 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
         except (ValueError, TypeError, OverflowError, json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise HTTPException(status_code=400, detail=f"Invalid uploaded blueprint: {exc}") from exc
         state.cache_blueprint(loaded, generation=gen)
-        if include_instances:
-            return loaded.scene
-        return strip_scene_instances(loaded.scene)
+        state.set_blueprint_source_kind(loaded.blueprint_id, "constructable")
+        scene = loaded.scene if include_instances else strip_scene_instances(loaded.scene)
+        return {**scene, "source_kind": "constructable"}
 
     @app.get("/api/meshes/{mesh_guid}", response_model=MeshGeometryResponse)
     def get_mesh_geometry(mesh_guid: str) -> dict[str, Any]:
@@ -1522,11 +2179,12 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
     def editor_open(payload: EditorOpenRequest) -> dict[str, Any]:
         has_path = payload.path is not None
         has_id = payload.blueprint_id is not None
+        has_prefab_id = payload.prefab_id is not None
         has_blank = bool(payload.blank)
-        if sum((has_path, has_id, has_blank)) != 1:
+        if sum((has_path, has_id, has_prefab_id, has_blank)) != 1:
             raise HTTPException(
                 status_code=400,
-                detail="Provide exactly one of path, blueprint_id, or blank=true.",
+                detail="Provide exactly one of path, blueprint_id, prefab_id, or blank=true.",
             )
         try:
             cat, gen = state.get_catalog_with_generation()
@@ -1535,6 +2193,7 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             raise HTTPException(status_code=500, detail=f"Catalog error: {exc}") from exc
 
+        source_kind = "constructable"
         try:
             if has_blank:
                 workspace = BlueprintWorkspace.create_blank(
@@ -1543,7 +2202,12 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
                 )
             elif has_path:
                 assert payload.path is not None
-                loaded = _load_blueprint_from_path(state, payload.path)
+                loaded = _load_blueprint_from_path(state, payload.path, allow_readonly_prefabs=True)
+                source_kind = state.get_blueprint_source_kind(loaded.blueprint_id)
+                workspace = BlueprintWorkspace.from_loaded(loaded, cat, name=payload.name)
+            elif has_prefab_id:
+                assert payload.prefab_id is not None
+                loaded, source_kind = _load_prefab_from_session(state, payload.prefab_id)
                 workspace = BlueprintWorkspace.from_loaded(loaded, cat, name=payload.name)
             else:
                 assert payload.blueprint_id is not None
@@ -1552,6 +2216,7 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
                 loaded = state.get_blueprint(payload.blueprint_id)
                 if loaded is None:
                     raise HTTPException(status_code=404, detail=f"Blueprint not loaded: {payload.blueprint_id}")
+                source_kind = state.get_blueprint_source_kind(payload.blueprint_id)
                 workspace = BlueprintWorkspace.from_loaded(loaded, cat, name=payload.name)
         except (ValueError, TypeError, OverflowError) as exc:
             raise HTTPException(status_code=400, detail=f"Failed to open editor workspace: {exc}") from exc
@@ -1561,14 +2226,18 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
                 status_code=409,
                 detail="Catalog was rebuilt while opening workspace; please retry.",
             )
-        return workspace.to_response(include_instances=payload.include_instances)
+        state.set_workspace_source_kind(workspace.workspace_id, source_kind)
+        return {**workspace.to_response(include_instances=payload.include_instances), "source_kind": source_kind}
 
     @app.get("/api/editor/{workspace_id}", response_model=EditorWorkspaceResponse)
     def editor_get_workspace(workspace_id: str, include_instances: bool = True) -> dict[str, Any]:
         workspace = state.get_workspace(workspace_id)
         if workspace is None:
             raise HTTPException(status_code=404, detail=f"Editor workspace not found: {workspace_id}")
-        return workspace.to_response(include_instances=include_instances)
+        return {
+            **workspace.to_response(include_instances=include_instances),
+            "source_kind": state.get_workspace_source_kind(workspace_id),
+        }
 
     @app.post("/api/editor/{workspace_id}/ops", response_model=EditorWorkspaceResponse)
     def editor_apply_op(workspace_id: str, payload: EditorOpRequest) -> dict[str, Any]:
@@ -1576,13 +2245,14 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
         if workspace is None:
             raise HTTPException(status_code=404, detail=f"Editor workspace not found: {workspace_id}")
         try:
-            return workspace.apply_operation_response(
+            response = workspace.apply_operation_response(
                 payload.op,
                 include_instances=payload.include_instances,
                 response_mode=payload.response_mode,
             )
         except (ValueError, IndexError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {**response, "source_kind": state.get_workspace_source_kind(workspace_id)}
 
     @app.post("/api/editor/{workspace_id}/undo", response_model=EditorWorkspaceResponse)
     def editor_undo(
@@ -1593,12 +2263,13 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
         if workspace is None:
             raise HTTPException(status_code=404, detail=f"Editor workspace not found: {workspace_id}")
         try:
-            return workspace.undo_response(
+            response = workspace.undo_response(
                 include_instances=payload.include_instances,
                 response_mode=payload.response_mode,
             )
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {**response, "source_kind": state.get_workspace_source_kind(workspace_id)}
 
     @app.post("/api/editor/{workspace_id}/redo", response_model=EditorWorkspaceResponse)
     def editor_redo(
@@ -1609,12 +2280,13 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
         if workspace is None:
             raise HTTPException(status_code=404, detail=f"Editor workspace not found: {workspace_id}")
         try:
-            return workspace.redo_response(
+            response = workspace.redo_response(
                 include_instances=payload.include_instances,
                 response_mode=payload.response_mode,
             )
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {**response, "source_kind": state.get_workspace_source_kind(workspace_id)}
 
     @app.post("/api/editor/{workspace_id}/diff", response_model=DiffSceneResponse)
     def editor_diff(

@@ -1,6 +1,6 @@
 """Local MCP (Model Context Protocol) JSON-RPC 2.0 stdio server for FtD CAD Tier 5.
 
-Exposes all 16 typed Tier 5/5.5 inspection, geometry solver, spatial query, headless PNG rendering,
+Exposes all 18 typed Tier 5/5.5 inspection, geometry solver, spatial query, headless PNG rendering,
 and structural CAD editing tools directly over newline-delimited stdio against
 an in-process :class:`ftd_cad.api.AppState`.
 
@@ -24,7 +24,9 @@ from . import __version__
 from .api import (
     MAX_BLUEPRINT_BYTES,
     AppState,
+    _extract_prefab_core,
     _load_blueprint_from_path,
+    _load_prefab_from_session,
     _resolve_diff_blueprint,
     _write_save_copy,
     strip_diff_instances,
@@ -32,11 +34,12 @@ from .api import (
 )
 from .blueprint import LoadedBlueprint
 from .catalog import Catalog
-from .config import Settings, discover_blueprint_files
+from .config import Settings, discover_blueprint_files, discover_prefab_files
 from .diff import LoadedDiff, diff_blueprints
 from .editor import BlueprintWorkspace, strip_scene_instances
 from .linter import LintOptions, LoadedLint, lint_blueprint
 from .geometry import analyze_item_geometry, project_geometry_at_blr, solve_block_rotation
+from .prefabs import PREFAB_KINDS
 from .serializer import parse_block_data_tlv
 
 logger = logging.getLogger("ftd_cad.mcp")
@@ -543,7 +546,7 @@ def _compact_workspace_payload(
 
 
 def _tool_definitions() -> list[dict[str, Any]]:
-    """Return full MCP JSON Schema definitions for all 14 Tier 5 tools."""
+    """Return full MCP JSON Schema definitions for all 18 Tier 5 tools."""
     lint_props = _lint_options_schema_props()
     return [
         {
@@ -574,18 +577,22 @@ def _tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "load_blueprint",
             "description": (
-                "Load and cache a .blueprint/.json file inside configured blueprint_dirs, "
-                "returning compact summary, bounds, constructs, and blueprint_id without instance arrays."
+                "Load and cache a .blueprint/.json file or an in-session prefab inside configured blueprint "
+                "or read-only prefab directories, returning compact summary, bounds, constructs, "
+                "blueprint_id, and source_kind without instance arrays."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "Absolute path to a .blueprint or .json file inside configured blueprint_dirs.",
+                        "description": "Absolute path to a .blueprint or .json file (exclusive with prefab_id).",
+                    },
+                    "prefab_id": {
+                        "type": "string",
+                        "description": "In-session prefab ID returned by create_prefab (exclusive with path).",
                     },
                 },
-                "required": ["path"],
                 "additionalProperties": False,
             },
         },
@@ -825,14 +832,16 @@ def _tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "open_workspace",
             "description": (
-                "Open an editable Tier 4 CAD workspace from a blueprint path, loaded blueprint_id, or blank=true, "
-                "returning a compact workspace summary without per-instance arrays."
+                "Open an editable Tier 4 CAD workspace from a blueprint path, loaded blueprint_id, "
+                "in-session prefab_id, or blank=true, returning a compact workspace summary "
+                "with source_kind and without per-instance arrays."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Blueprint path (exclusive with blueprint_id and blank)."},
-                    "blueprint_id": {"type": "string", "description": "Loaded blueprint ID (exclusive with path and blank)."},
+                    "path": {"type": "string", "description": "Blueprint path (exclusive with blueprint_id, prefab_id, and blank)."},
+                    "blueprint_id": {"type": "string", "description": "Loaded blueprint ID (exclusive with path, prefab_id, and blank)."},
+                    "prefab_id": {"type": "string", "description": "In-session prefab ID (exclusive with path, blueprint_id, and blank)."},
                     "blank": {"type": "boolean", "default": False, "description": "Create a new empty workspace."},
                     "name": {"type": "string", "description": "Optional override name for the workspace."},
                 },
@@ -965,6 +974,130 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "additionalProperties": False,
             },
         },
+        {
+            "name": "list_prefabs",
+            "description": (
+                "List discoverable prefab/subobject blueprint files (user PrefabsVersion2/SubObjectsVersion2, "
+                "game DefaultPrefabs, mod Prefab Blocks) plus in-session prefab entries, optionally filtered "
+                "by kind and a case-insensitive substring query."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["prefab", "subobject", "default_prefab", "mod_prefab", "session"],
+                        "description": (
+                            "Optional kind filter: a disk prefab kind, or 'session' for in-session entries."
+                        ),
+                    },
+                    "query": {
+                        "type": "string",
+                        "default": "",
+                        "description": (
+                            "Optional case-insensitive substring filter on name, folder/source_kind, "
+                            "profile, mod, path, or id."
+                        ),
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "default": 50,
+                        "minimum": 1,
+                        "maximum": MAX_LIST_BLUEPRINTS_LIMIT,
+                        "description": "Maximum number of combined entries to return (default 50, max 500).",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "create_prefab",
+            "description": (
+                "Extract a prefab/subobject (region box or sub-construct) from a workspace, loaded blueprint, "
+                "or blueprint path, then save it to the in-session store or a writable Player Profiles "
+                "PrefabsVersion2/SubObjectsVersion2 folder. Never writes into game or mod directories."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace_id": {
+                        "type": "string",
+                        "description": "Active editor workspace ID (exclusive with blueprint_id and path).",
+                    },
+                    "blueprint_id": {
+                        "type": "string",
+                        "description": "Loaded blueprint ID (exclusive with workspace_id and path).",
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Blueprint path (exclusive with workspace_id and blueprint_id).",
+                    },
+                    "name": {"type": "string", "description": "Prefab name to store."},
+                    "mode": {
+                        "type": "string",
+                        "enum": ["region", "subconstruct"],
+                        "default": "region",
+                        "description": "'region' extracts a min_pos/max_pos box; 'subconstruct' extracts one sub-construct.",
+                    },
+                    "construct_index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 0,
+                        "description": "Sub-construct index for mode='subconstruct' (0 = main hull).",
+                    },
+                    "min_pos": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "minItems": 3,
+                        "maxItems": 3,
+                        "description": "Region minimum corner [x, y, z] (required for mode='region').",
+                    },
+                    "max_pos": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "minItems": 3,
+                        "maxItems": 3,
+                        "description": "Region maximum corner [x, y, z] (required for mode='region').",
+                    },
+                    "include_child_subconstructs": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Include child sub-constructs reachable from the extracted region.",
+                    },
+                    "color_mode": {
+                        "type": "string",
+                        "enum": ["preserve_bci", "reset_slot_0"],
+                        "default": "preserve_bci",
+                        "description": "Block color handling for the extracted prefab.",
+                    },
+                    "boundary_mode": {
+                        "type": "string",
+                        "enum": ["anchor", "contained"],
+                        "default": "anchor",
+                        "description": "Boundary handling for the extracted prefab.",
+                    },
+                    "save_target": {
+                        "type": "string",
+                        "enum": ["session", "prefabs", "subobjects"],
+                        "default": "session",
+                        "description": (
+                            "'session' keeps the prefab in memory; 'prefabs'/'subobjects' write into a "
+                            "writable Player Profiles folder (never game or mod directories)."
+                        ),
+                    },
+                    "filename": {
+                        "type": "string",
+                        "description": "Optional safe filename for 'prefabs'/'subobjects' saves.",
+                    },
+                    "profile": {
+                        "type": "string",
+                        "description": "Optional Player Profile folder name for 'prefabs'/'subobjects' saves.",
+                    },
+                },
+                "required": ["name"],
+                "additionalProperties": False,
+            },
+        },
     ]
 
 
@@ -986,6 +1119,7 @@ class FtdCadMcpServer:
         self._tools: list[dict[str, Any]] = _tool_definitions()
         self._handlers: dict[str, Callable[[dict[str, Any]], list[dict[str, Any]]]] = {
             "list_blueprints": self._tool_list_blueprints,
+            "list_prefabs": self._tool_list_prefabs,
             "load_blueprint": self._tool_load_blueprint,
             "search_catalog_palette": self._tool_search_catalog_palette,
             "query_region": self._tool_query_region,
@@ -998,6 +1132,7 @@ class FtdCadMcpServer:
             "inspect_block_geometry": self._tool_inspect_block_geometry,
             "find_block_rotation": self._tool_find_block_rotation,
             "open_workspace": self._tool_open_workspace,
+            "create_prefab": self._tool_create_prefab,
             "apply_cad_ops": self._tool_apply_cad_ops,
             "undo_redo_workspace": self._tool_undo_redo_workspace,
             "export_blueprint": self._tool_export_blueprint,
@@ -1312,7 +1447,7 @@ class FtdCadMcpServer:
         return loaded_diff, loaded_lint
 
     # ------------------------------------------------------------------
-    # Tool implementations (14 tools per docs/tier5-contract.md §5.2)
+    # Tool implementations (18 tools; base 14 cataloged in docs/tier5-contract.md §5.3)
     # ------------------------------------------------------------------
 
     def _tool_list_blueprints(self, args: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1342,10 +1477,83 @@ class FtdCadMcpServer:
             }
         )
 
+    def _tool_list_prefabs(self, args: dict[str, Any]) -> list[dict[str, Any]]:
+        kind = _require_optional_str(args, "kind", non_empty=True)
+        query = _require_str(args.get("query", ""), "query").strip().lower()
+        limit = _require_int(args.get("limit", 50), "limit", min_value=1, max_value=MAX_LIST_BLUEPRINTS_LIMIT)
+
+        normalized_kind = None
+        if kind is not None:
+            normalized_kind = kind.strip().lower()
+            if normalized_kind not in (*PREFAB_KINDS, "session"):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Invalid prefab kind: {kind!r}. "
+                        "Must be one of prefab, subobject, default_prefab, mod_prefab, or session."
+                    ),
+                )
+
+        files = discover_prefab_files(
+            self.state.settings.blueprint_dirs,
+            self.state.settings.game_dir,
+            extra_mod_dirs=self.state.settings.resolved_extra_mod_dirs(),
+        )
+        session_entries = self.state.prefab_store.list_entries()
+        if normalized_kind == "session":
+            candidates: list[tuple[str, dict[str, Any]]] = [("session", entry) for entry in session_entries]
+        else:
+            if normalized_kind is not None:
+                files = [entry for entry in files if entry["kind"] == normalized_kind]
+                session_entries = [
+                    entry for entry in session_entries if entry.get("source_kind") == normalized_kind
+                ]
+            candidates = [("file", entry) for entry in files] + [("session", entry) for entry in session_entries]
+
+        if query:
+            candidates = [
+                (tag, entry)
+                for tag, entry in candidates
+                if any(
+                    isinstance(entry.get(field), str) and query in entry[field].lower()
+                    for field in ("name", "folder", "source_kind", "profile", "mod", "path", "id")
+                )
+            ]
+
+        total_found = len(candidates)
+        sliced = candidates[:limit]
+        return self._text_content(
+            {
+                "blueprint_dirs": [
+                    os.path.realpath(str(p)) if p.exists() else str(p)
+                    for p in self.state.settings.blueprint_dirs
+                ],
+                "game_dir": (
+                    os.path.realpath(str(self.state.settings.game_dir))
+                    if self.state.settings.game_dir.exists()
+                    else str(self.state.settings.game_dir)
+                ),
+                "total_found": total_found,
+                "returned_count": len(sliced),
+                "truncated": total_found > len(sliced),
+                "files": [entry for tag, entry in sliced if tag == "file"],
+                "session": [entry for tag, entry in sliced if tag == "session"],
+            }
+        )
+
     def _tool_load_blueprint(self, args: dict[str, Any]) -> list[dict[str, Any]]:
-        path = _require_str(args.get("path"), "path", non_empty=True)
-        loaded = _load_blueprint_from_path(self.state, path)
-        return self._text_content(strip_scene_instances(loaded.scene))
+        path = _require_optional_str(args, "path", non_empty=True)
+        prefab_id = _require_optional_str(args, "prefab_id", non_empty=True)
+        if (path is None) == (prefab_id is None):
+            raise HTTPException(status_code=400, detail="Provide exactly one of path or prefab_id.")
+        if path is not None:
+            loaded = _load_blueprint_from_path(self.state, path, allow_readonly_prefabs=True)
+            source_kind = self.state.get_blueprint_source_kind(loaded.blueprint_id)
+        else:
+            assert prefab_id is not None
+            loaded, source_kind = _load_prefab_from_session(self.state, prefab_id)
+        scene = strip_scene_instances(loaded.scene)
+        return self._text_content({**scene, "source_kind": source_kind})
 
     def _tool_search_catalog_palette(self, args: dict[str, Any]) -> list[dict[str, Any]]:
         q = _require_str(args.get("q", ""), "q")
@@ -1682,15 +1890,18 @@ class FtdCadMcpServer:
     def _tool_open_workspace(self, args: dict[str, Any]) -> list[dict[str, Any]]:
         path = _require_optional_str(args, "path")
         bp_id = _require_optional_str(args, "blueprint_id")
+        prefab_id = _require_optional_str(args, "prefab_id")
         blank = _require_bool(args.get("blank", False), "blank")
         name = _require_optional_str(args, "name")
 
         has_path = path is not None
         has_id = bp_id is not None
-        if sum((has_path, has_id, blank)) != 1:
-            raise ValueError("Provide exactly one of path, blueprint_id, or blank=true.")
+        has_prefab = prefab_id is not None
+        if sum((has_path, has_id, has_prefab, blank)) != 1:
+            raise ValueError("Provide exactly one of path, blueprint_id, prefab_id, or blank=true.")
 
         cat, gen = self.state.get_catalog_with_generation()
+        source_kind = "constructable"
         if blank:
             workspace = BlueprintWorkspace.create_blank(
                 cat,
@@ -1698,7 +1909,12 @@ class FtdCadMcpServer:
             )
         elif has_path:
             assert path is not None
-            loaded = _load_blueprint_from_path(self.state, path)
+            loaded = _load_blueprint_from_path(self.state, path, allow_readonly_prefabs=True)
+            source_kind = self.state.get_blueprint_source_kind(loaded.blueprint_id)
+            workspace = BlueprintWorkspace.from_loaded(loaded, cat, name=name)
+        elif has_prefab:
+            assert prefab_id is not None
+            loaded, source_kind = _load_prefab_from_session(self.state, prefab_id)
             workspace = BlueprintWorkspace.from_loaded(loaded, cat, name=name)
         else:
             assert bp_id is not None
@@ -1707,6 +1923,7 @@ class FtdCadMcpServer:
             loaded = self.state.get_blueprint(bp_id)
             if loaded is None:
                 raise HTTPException(status_code=404, detail=f"Blueprint not loaded: {bp_id}")
+            source_kind = self.state.get_blueprint_source_kind(bp_id)
             workspace = BlueprintWorkspace.from_loaded(loaded, cat, name=name)
 
         if not self.state.cache_workspace(workspace, generation=gen):
@@ -1714,8 +1931,58 @@ class FtdCadMcpServer:
                 status_code=409,
                 detail="Catalog was rebuilt while opening workspace; please retry.",
             )
+        self.state.set_workspace_source_kind(workspace.workspace_id, source_kind)
         resp = workspace.to_response(include_instances=False)
-        return self._text_content(_compact_workspace_payload(resp))
+        return self._text_content(_compact_workspace_payload({**resp, "source_kind": source_kind}))
+
+    def _tool_create_prefab(self, args: dict[str, Any]) -> list[dict[str, Any]]:
+        workspace_id = _require_optional_str(args, "workspace_id", non_empty=True)
+        blueprint_id = _require_optional_str(args, "blueprint_id", non_empty=True)
+        path = _require_optional_str(args, "path", non_empty=True)
+        name = _require_str(args.get("name"), "name", non_empty=True)
+        mode = _require_str(args.get("mode", "region"), "mode", non_empty=True)
+        color_mode = _require_str(args.get("color_mode", "preserve_bci"), "color_mode", non_empty=True)
+        boundary_mode = _require_str(args.get("boundary_mode", "anchor"), "boundary_mode", non_empty=True)
+        save_target = _require_str(args.get("save_target", "session"), "save_target", non_empty=True)
+        filename = _require_optional_str(args, "filename")
+        profile = _require_optional_str(args, "profile")
+        construct_index = _require_int(args.get("construct_index", 0), "construct_index", min_value=0)
+        include_child_subconstructs = _require_bool(
+            args.get("include_child_subconstructs", True),
+            "include_child_subconstructs",
+        )
+        raw_min = args.get("min_pos")
+        min_pos = None if raw_min is None else _require_int_vec3(raw_min, "min_pos")
+        raw_max = args.get("max_pos")
+        max_pos = None if raw_max is None else _require_int_vec3(raw_max, "max_pos")
+
+        # MCP has no HTTP 'download' response, so reject it here; the shared core validates the rest.
+        if save_target.strip().lower() not in ("session", "prefabs", "subobjects"):
+            raise HTTPException(
+                status_code=400,
+                detail="save_target must be one of: session, prefabs, subobjects.",
+            )
+
+        result = _extract_prefab_core(
+            self.state,
+            workspace_id=workspace_id,
+            blueprint_id=blueprint_id,
+            path=path,
+            name=name,
+            mode=mode,
+            construct_index=construct_index,
+            min_pos=min_pos,
+            max_pos=max_pos,
+            include_child_subconstructs=include_child_subconstructs,
+            color_mode=color_mode,
+            boundary_mode=boundary_mode,
+            save_target=save_target,
+            filename=filename,
+            profile=profile,
+        )
+        if not isinstance(result, dict):
+            raise HTTPException(status_code=500, detail="create_prefab produced a non-JSON response.")
+        return self._text_content(result)
 
     def _tool_apply_cad_ops(self, args: dict[str, Any]) -> list[dict[str, Any]]:
         ws_id = _require_str(args.get("workspace_id"), "workspace_id", non_empty=True)
