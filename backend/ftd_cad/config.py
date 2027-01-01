@@ -211,3 +211,130 @@ def discover_blueprint_files(blueprint_dirs: tuple[Path, ...] | list[Path]) -> l
 
     entries.sort(key=lambda item: (-item[0], item[1]["name"].lower(), item[1]["path"]))
     return [item[1] for item in entries]
+
+
+_PREFAB_KIND_RANKS: dict[str, int] = {"prefab": 0, "subobject": 1, "default_prefab": 2, "mod_prefab": 3}
+
+
+def _iter_prefab_roots(
+    blueprint_dirs: tuple[Path, ...] | list[Path],
+    game_dir: Path,
+    extra_mod_dirs: tuple[Path, ...] | list[Path],
+) -> list[tuple[Path, str, bool, str | None, str | None]]:
+    """Return (root_dir, kind, read_only, profile, mod) roots for prefab/subobject scanning."""
+    roots: list[tuple[Path, str, bool, str | None, str | None]] = []
+
+    def _safe_children(directory: Path) -> list[Path]:
+        try:
+            return sorted(directory.iterdir())
+        except OSError:
+            return []
+
+    for base_dir in blueprint_dirs:
+        if not base_dir or not base_dir.exists() or not base_dir.is_dir():
+            continue
+        profiles_root = base_dir / "Player Profiles"
+        if not profiles_root.is_dir():
+            continue
+        for profile_dir in _safe_children(profiles_root):
+            if not profile_dir.is_dir():
+                continue
+            prefabs_root = profile_dir / "PrefabsVersion2"
+            if prefabs_root.is_dir():
+                roots.append((prefabs_root, "prefab", False, profile_dir.name, None))
+            subobjects_root = profile_dir / "SubObjectsVersion2"
+            if subobjects_root.is_dir():
+                roots.append((subobjects_root, "subobject", False, profile_dir.name, None))
+
+    streaming = game_dir / "From_The_Depths_Data" / "StreamingAssets"
+    default_prefabs = streaming / "DefaultPrefabs"
+    if default_prefabs.is_dir():
+        roots.append((default_prefabs, "default_prefab", True, None, None))
+    game_mods = streaming / "Mods"
+    if game_mods.is_dir():
+        for mod_dir in _safe_children(game_mods):
+            prefab_blocks = mod_dir / "Prefab Blocks"
+            if prefab_blocks.is_dir():
+                roots.append((prefab_blocks, "mod_prefab", True, None, mod_dir.name))
+
+    for extra_dir in extra_mod_dirs:
+        if not extra_dir or not extra_dir.exists() or not extra_dir.is_dir():
+            continue
+        direct_prefab_blocks = extra_dir / "Prefab Blocks"
+        if direct_prefab_blocks.is_dir():
+            roots.append((direct_prefab_blocks, "mod_prefab", True, None, extra_dir.name))
+            continue
+        for mod_dir in _safe_children(extra_dir):
+            if not mod_dir.is_dir():
+                continue
+            mod_prefab_blocks = mod_dir / "Prefab Blocks"
+            if mod_prefab_blocks.is_dir():
+                roots.append((mod_prefab_blocks, "mod_prefab", True, None, mod_dir.name))
+
+    return roots
+
+
+def discover_prefab_files(
+    blueprint_dirs: tuple[Path, ...] | list[Path],
+    game_dir: Path,
+    *,
+    extra_mod_dirs: tuple[Path, ...] | list[Path] = (),
+) -> list[dict[str, Any]]:
+    """Discover user prefab/subobject blueprints plus game default and mod prefab blueprints.
+
+    Deduplicates by resolved realpath with writable precedence (`prefab` > `subobject` >
+    `default_prefab` > `mod_prefab`), skips empty/unreadable files, guards against symlink
+    cycles with a per-root visited `(st_dev, st_ino)` set, and sorts deterministically by
+    `(-modified_at, kind_rank, name.lower(), path)`.
+    """
+    best_by_realpath: dict[str, tuple[int, float, dict[str, Any]]] = {}
+
+    for root, kind, read_only, profile, mod in _iter_prefab_roots(blueprint_dirs, game_dir, extra_mod_dirs):
+        rank = _PREFAB_KIND_RANKS[kind]
+        visited_dirs: set[tuple[int, int]] = set()
+        try:
+            for dirpath, dirnames, filenames in os.walk(str(root), followlinks=True):
+                try:
+                    dir_stat = os.stat(dirpath)
+                    dir_key = (dir_stat.st_dev, dir_stat.st_ino)
+                except OSError:
+                    dirnames[:] = []
+                    continue
+                if dir_key in visited_dirs:
+                    dirnames[:] = []
+                    continue
+                visited_dirs.add(dir_key)
+
+                for filename in filenames:
+                    if not filename.lower().endswith(".blueprint"):
+                        continue
+                    candidate_str = os.path.join(dirpath, filename)
+                    try:
+                        real_str = os.path.realpath(candidate_str)
+                        stat = os.stat(real_str)
+                        if not os.path.isfile(real_str) or stat.st_size <= 0:
+                            continue
+                        prev = best_by_realpath.get(real_str)
+                        if prev is not None and prev[0] <= rank:
+                            continue
+                        real_path = Path(real_str)
+                        entry = {
+                            "id": stable_file_id(real_str),
+                            "name": real_path.stem,
+                            "path": real_str,
+                            "folder": real_path.parent.name,
+                            "kind": kind,
+                            "read_only": read_only,
+                            "profile": profile,
+                            "mod": mod,
+                            "size_bytes": int(stat.st_size),
+                            "modified_at": _format_utc_iso(stat.st_mtime),
+                        }
+                        best_by_realpath[real_str] = (rank, stat.st_mtime, entry)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+    ranked = sorted(best_by_realpath.values(), key=lambda item: (-item[1], item[0], item[2]["name"].lower(), item[2]["path"]))
+    return [item[2] for item in ranked]

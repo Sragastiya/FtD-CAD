@@ -20,10 +20,11 @@ from pydantic import BaseModel, Field
 from . import __version__
 from .blueprint import LoadedBlueprint, parse_blueprint_data, parse_blueprint_file
 from .catalog import Catalog, load_or_build_catalog
-from .config import Settings, discover_blueprint_files
+from .config import Settings, discover_blueprint_files, discover_prefab_files
 from .diff import LoadedDiff, diff_blueprints
 from .editor import BlueprintWorkspace, empty_instances_payload, strip_scene_instances
 from .linter import LintOptions, LoadedLint, lint_blueprint
+from .prefabs import PREFAB_KINDS, PrefabStore
 from .geometry import analyze_item_geometry, project_geometry_at_blr, solve_block_rotation
 from .meshes import MeshTooLargeError, clear_mesh_cache, load_mesh_geometry
 from .serializer import parse_block_data_tlv
@@ -670,6 +671,7 @@ class AppState:
         self._diffs: OrderedDict[str, LoadedDiff] = OrderedDict()
         self._lints: OrderedDict[str, LoadedLint] = OrderedDict()
         self._workspaces: OrderedDict[str, BlueprintWorkspace] = OrderedDict()
+        self.prefab_store = PrefabStore()
 
     def get_catalog(self) -> Catalog:
         with self._lock:
@@ -1182,6 +1184,42 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
         return {
             "blueprint_dirs": [os.path.realpath(str(p)) if p.exists() else str(p) for p in state.settings.blueprint_dirs],
             "files": files,
+        }
+
+    @app.get("/api/prefabs")
+    def list_prefabs(kind: str | None = None) -> dict[str, Any]:
+        """List discoverable prefab/subobject blueprint files and/or in-session prefab entries."""
+        normalized_kind = None
+        if kind is not None:
+            normalized_kind = kind.strip().lower()
+            if normalized_kind not in PREFAB_KINDS + ("session",):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Invalid prefab kind: {kind!r}. "
+                        "Must be one of prefab, subobject, default_prefab, mod_prefab, or session."
+                    ),
+                )
+        discovered = discover_prefab_files(
+            state.settings.blueprint_dirs,
+            state.settings.game_dir,
+            extra_mod_dirs=state.settings.resolved_extra_mod_dirs(),
+        )
+        session_entries = state.prefab_store.list_entries()
+        if normalized_kind == "session":
+            files: list[dict[str, Any]] = []
+            session = session_entries
+        elif normalized_kind is not None:
+            files = [f for f in discovered if f["kind"] == normalized_kind]
+            session = []
+        else:
+            files = discovered
+            session = session_entries
+        return {
+            "blueprint_dirs": [os.path.realpath(str(p)) if p.exists() else str(p) for p in state.settings.blueprint_dirs],
+            "game_dir": os.path.realpath(str(state.settings.game_dir)) if state.settings.game_dir.exists() else str(state.settings.game_dir),
+            "files": files,
+            "session": session,
         }
 
     @app.post("/api/blueprints/load", response_model=BlueprintSceneResponse)
