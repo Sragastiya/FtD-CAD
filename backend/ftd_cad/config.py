@@ -288,15 +288,41 @@ def discover_prefab_files(
     `(-modified_at, kind_rank, name.lower(), path)`.
     """
     best_by_realpath: dict[str, tuple[int, float, dict[str, Any]]] = {}
+    prefab_roots = _iter_prefab_roots(blueprint_dirs, game_dir, extra_mod_dirs)
+    allowed_real_roots: list[str] = []
+    seen_allowed: set[str] = set()
+    for candidate_root in [root for root, *_ in prefab_roots] + [
+        base_dir for base_dir in blueprint_dirs if base_dir and base_dir.exists()
+    ]:
+        try:
+            real_root = os.path.realpath(str(candidate_root))
+        except OSError:
+            continue
+        norm_key = os.path.normcase(real_root)
+        if norm_key not in seen_allowed:
+            seen_allowed.add(norm_key)
+            allowed_real_roots.append(real_root)
 
-    for root, kind, read_only, profile, mod in _iter_prefab_roots(blueprint_dirs, game_dir, extra_mod_dirs):
+    def _is_contained_in_allowed_roots(real_target: str) -> bool:
+        for real_base in allowed_real_roots:
+            try:
+                if os.path.commonpath([real_base, real_target]) == real_base:
+                    return True
+            except ValueError:
+                continue
+        return False
+
+    for root, kind, read_only, profile, mod in prefab_roots:
         rank = _PREFAB_KIND_RANKS[kind]
-        visited_dirs: set[tuple[int, int]] = set()
+        visited_dirs: set[tuple[Any, ...]] = set()
         try:
             for dirpath, dirnames, filenames in os.walk(str(root), followlinks=True):
                 try:
                     dir_stat = os.stat(dirpath)
-                    dir_key = (dir_stat.st_dev, dir_stat.st_ino)
+                    if dir_stat.st_ino:
+                        dir_key: tuple[Any, ...] = ("ino", dir_stat.st_dev, dir_stat.st_ino)
+                    else:
+                        dir_key = ("realpath", os.path.normcase(os.path.realpath(dirpath)))
                 except OSError:
                     dirnames[:] = []
                     continue
@@ -311,6 +337,8 @@ def discover_prefab_files(
                     candidate_str = os.path.join(dirpath, filename)
                     try:
                         real_str = os.path.realpath(candidate_str)
+                        if not _is_contained_in_allowed_roots(real_str):
+                            continue
                         stat = os.stat(real_str)
                         if not os.path.isfile(real_str) or stat.st_size <= 0:
                             continue

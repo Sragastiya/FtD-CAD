@@ -574,6 +574,8 @@ def extract_prefab_from_raw(
         out_root["MinCords"] = min_cords
         out_root["MaxCords"] = max_cords
         out_root["COL"] = None
+        if "blueprintName" in out_root:
+            out_root["blueprintName"] = clean_name
         mode = "region"
     else:
         min_cords, max_cords = _source_cords(src_root)
@@ -591,6 +593,8 @@ def extract_prefab_from_raw(
         out_root["COL"] = None
         out_root["MinCords"] = min_cords
         out_root["MaxCords"] = max_cords
+        if "blueprintName" in out_root:
+            out_root["blueprintName"] = clean_name
         mode = "subconstruct"
 
     for _, out_node, _, _ in specs[1:]:

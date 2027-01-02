@@ -913,7 +913,8 @@ class AppState:
             # Also allow immediate symlinked subdirectories (e.g. Player Profiles -> Windows Docs)
             try:
                 for child in base_dir.iterdir():
-                    if child.is_symlink() and child.is_dir():
+                    is_link = child.is_symlink() or (hasattr(child, "is_junction") and child.is_junction())
+                    if is_link and child.is_dir():
                         allowed_roots.append(os.path.realpath(str(child)))
             except OSError:
                 pass
@@ -1120,12 +1121,14 @@ def _resolve_prefab_save_dir(state: AppState, save_target: str, profile: str | N
             or any(ord(ch) < 32 or ord(ch) == 127 for ch in profile)
             or "/" in cleaned
             or "\\" in cleaned
+            or ":" in cleaned
+            or any(ch in cleaned for ch in '<>"|?*')
             or ".." in cleaned
             or cleaned.startswith(".")
         ):
             raise HTTPException(
                 status_code=400,
-                detail="profile must be a plain profile folder name (no separators, '..', control chars, or leading dot).",
+                detail="profile must be a plain profile folder name (no separators, drive letters, '..', control chars, or leading dot).",
             )
         found: Path | None = None
         for base_dir in state.settings.blueprint_dirs:
@@ -1156,7 +1159,7 @@ def _resolve_prefab_save_dir(state: AppState, save_target: str, profile: str | N
             except OSError:
                 continue
             for child in children:
-                if child.is_dir() and os.access(str(child), os.W_OK):
+                if child.is_dir() and state.is_allowed_blueprint_dir(child) and os.access(str(child), os.W_OK):
                     candidates.append(child)
         if not candidates:
             raise HTTPException(status_code=400, detail="No writable player profile directory is configured.")
@@ -1572,7 +1575,7 @@ def _extract_prefab_core(
         raise HTTPException(status_code=400, detail=f"Prefab extraction failed: {exc}") from exc
     except IndexError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except (ValueError, TypeError) as exc:
+    except (ValueError, TypeError, OverflowError) as exc:
         raise HTTPException(status_code=400, detail=f"Prefab extraction failed: {exc}") from exc
 
     if len(json_bytes) > MAX_BLUEPRINT_BYTES:

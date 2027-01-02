@@ -179,13 +179,21 @@ def _root_blp_bounds(blp: Any) -> tuple[list[int], list[int], list[int]]:
                 coords = [int(part) for part in parts]
             except ValueError:
                 try:
-                    coords = [int(round(float(part))) for part in parts]
-                except ValueError:
+                    floats = [float(part) for part in parts]
+                    if not all(math.isfinite(v) for v in floats):
+                        continue
+                    coords = [int(round(v)) for v in floats]
+                except (ValueError, OverflowError):
                     continue
         elif isinstance(entry, (list, tuple)) and len(entry) >= 3:
+            if any(isinstance(item, bool) for item in entry[:3]):
+                continue
             try:
-                coords = [int(item) for item in entry[:3]]
-            except (TypeError, ValueError):
+                floats = [float(item) for item in entry[:3]]
+                if not all(math.isfinite(v) for v in floats):
+                    continue
+                coords = [int(round(v)) for v in floats]
+            except (TypeError, ValueError, OverflowError):
                 continue
         else:
             continue
@@ -253,7 +261,10 @@ def inspect_prefab_bytes(
         resolved_name = "Untitled Prefab"
 
     if catalog is not None:
-        loaded = parse_blueprint_data(data, catalog, name=resolved_name, keep_raw=False, copy_raw=False)
+        try:
+            loaded = parse_blueprint_data(data, catalog, name=resolved_name, keep_raw=False, copy_raw=False)
+        except (ValueError, TypeError, AttributeError, OverflowError, KeyError) as exc:
+            raise PrefabValidationError(f"Invalid prefab blueprint structure: {exc}") from exc
         summary = loaded.scene["summary"]
         bounds_min = summary["bounds_min"]
         bounds_max = summary["bounds_max"]

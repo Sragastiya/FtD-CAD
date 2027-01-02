@@ -208,6 +208,32 @@ def test_discovery_requires_matching_material_and_excludes_functional_roles():
     assert malformed_cube.guid not in families
 
 
+def test_discovery_matches_real_ftd_catalog_naming_conventions():
+    alloy_1m = _item("guid-ftd-alloy-1m", "Light-weight alloy block", [0, 0, 0], [0, 0, 0], 1, mat="Alloy")
+    alloy_2m = _item("guid-ftd-alloy-2m", "Alloy beam (2m)", [0, 0, 0], [0, 0, 1], 2, mat="Alloy")
+    alloy_3m = _item("guid-ftd-alloy-3m", "Alloy beam (3m)", [0, 0, 0], [0, 0, 2], 3, mat="Alloy")
+    alloy_4m = _item("guid-ftd-alloy-4m", "Alloy beam (4m)", [0, 0, 0], [0, 0, 3], 4, mat="Alloy")
+    heavy_1m = _item("guid-ftd-heavy-1m", "Heavy armour", [0, 0, 0], [0, 0, 0], 1, mat="Heavy Armour")
+    heavy_2m = _item("guid-ftd-heavy-2m", "Heavy armour beam (2m)", [0, 0, 0], [0, 0, 1], 2, mat="Heavy Armour")
+    heavy_4m = _item("guid-ftd-heavy-4m", "Heavy armour beam (4m)", [0, 0, 0], [0, 0, 3], 4, mat="Heavy Armour")
+    morph_wood = _item("guid-ftd-morph-wood", "Morph wood block", [0, 0, 0], [0, 0, 0], 1, mat="Wood")
+    variant_wood = _item("guid-ftd-variant-wood", "Wood Block Variant 2", [0, 0, 0], [0, 0, 0], 1, mat="Wood")
+    alloy_slope = _item("guid-ftd-alloy-slope-4m", "Alloy beam slope (4m)", [0, 0, 0], [0, 0, 3], 4, mat="Alloy")
+
+    catalog = _catalog((
+        alloy_1m, alloy_2m, alloy_3m, alloy_4m,
+        heavy_1m, heavy_2m, heavy_4m,
+        morph_wood, variant_wood, alloy_slope,
+    ))
+    families = discover_beam_families(catalog)
+
+    assert families[alloy_1m.guid] == {2: alloy_2m.guid, 3: alloy_3m.guid, 4: alloy_4m.guid}
+    assert families[heavy_1m.guid] == {2: heavy_2m.guid, 4: heavy_4m.guid}
+    assert morph_wood.guid not in families
+    assert variant_wood.guid not in families
+    assert all(alloy_slope.guid not in mapping.values() for mapping in families.values())
+
+
 @pytest.mark.parametrize("run_length,expected_lengths", [
     (9, [4, 4]),
     (7, [4, 3]),

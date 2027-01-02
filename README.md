@@ -93,7 +93,7 @@ Open [http://127.0.0.1:8000](http://127.0.0.1:8000) in your browser.
 # or: .venv\Scripts\python.exe -m ftd_cad.mcp_server
 ```
 
-Exposes 16 typed MCP tools covering blueprint discovery/loading, catalog palette search, mesh geometry inspection (`inspect_block_geometry`) and deterministic `BLR` rotation solving (`find_block_rotation`), 3D region and 2D ASCII slice queries, blueprint diffing and vulnerability/seam linting, headless `.obj`-mesh PNG slice/multi-view renders (returned as native MCP `image/png` + text metadata), and Tier 4 workspace editing, undo/redo, and safe export. See `docs/tier5-contract.md` and `docs/tier55-mesh-render-blr-contract.md` for full schemas and safety caps.
+Exposes 18 typed MCP tools covering blueprint and prefab/subobject discovery (`list_blueprints`, `list_prefabs`), loading (`load_blueprint` by `path` or `prefab_id`), catalog palette search, mesh geometry inspection (`inspect_block_geometry`) and deterministic `BLR` rotation solving (`find_block_rotation`), 3D region and 2D ASCII slice queries, blueprint diffing and vulnerability/seam linting, headless `.obj`-mesh PNG slice/multi-view renders (returned as native MCP `image/png` + text metadata), prefab/subobject extraction (`create_prefab`), and Tier 4 workspace editing, undo/redo, and safe export. See `docs/tier5-contract.md` and `docs/tier55-mesh-render-blr-contract.md` for full schemas and safety caps.
 
 ### Configurable CAD Controls & Camera Navigation
 

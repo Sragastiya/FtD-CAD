@@ -17,6 +17,7 @@ from typing import Any
 from .rotations import blr_matrix, parse_vec3
 
 BEAM_LENGTHS: tuple[int, ...] = (4, 3, 2)
+MAX_PLACE_BLOCKS_PER_OP: int = 20_000
 
 _AXIS_ORDER: dict[str, int] = {"z": 0, "x": 1, "y": 2}
 _AXIS_INDEX: dict[str, int] = {"x": 0, "y": 1, "z": 2}
@@ -25,7 +26,8 @@ _AXIS_NAME_BY_INDEX: tuple[str, str, str] = ("x", "y", "z")
 _BAD_NAME_TOKENS: frozenset[str] = frozenset({
     "slope", "wedge", "corner", "triangle", "pole", "duct", "strut",
     "plate", "prism", "pyramid", "offset", "transition", "window",
-    "porthole", "mimic", "hologram", "cage",
+    "porthole", "mimic", "hologram", "cage", "morph", "variant",
+    "mirrored", "inverted",
 })
 _FUNCTIONAL_ROLES: frozenset[str] = frozenset({
     "decoration",
@@ -46,6 +48,8 @@ _UNIT_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 _BEAM_PATTERNS: tuple[tuple[re.Pattern[str], bool], ...] = (
     # (pattern, length group is 2 when the length prefixes the name)
+    (re.compile(r"^(.+?)\s+beam\s*\((\d+)m\)$"), False),
+    (re.compile(r"^(.+?)\s+\((\d+)m\)\s+beam$"), False),
     (re.compile(r"^(.+?)\s+(\d+)m\s+beam$"), False),
     (re.compile(r"^(.+?)\s+beam\s+(\d+)m$"), False),
     (re.compile(r"^(\d+)m\s+(.+?)\s+beam$"), True),
@@ -121,9 +125,13 @@ def _is_beam_shape(item: Any, length: int) -> bool:
 
 
 def _is_unit_cube_item(item: Any) -> bool:
+    sn = getattr(item, "size_neg", None)
+    sp = getattr(item, "size_pos", None)
+    if not isinstance(sn, (list, tuple)) or not isinstance(sp, (list, tuple)):
+        return False
     return (
-        getattr(item, "size_neg", None) == [0, 0, 0]
-        and getattr(item, "size_pos", None) == [0, 0, 0]
+        list(sn) == [0, 0, 0]
+        and list(sp) == [0, 0, 0]
         and _dims(item) == [1, 1, 1]
         and _safe_int(getattr(item, "voxel_count", None)) == 1
     )
@@ -169,12 +177,20 @@ def _is_structural_category(category: Any) -> bool:
 
 def _unit_stems(item: Any) -> set[str]:
     stems: set[str] = set()
+    material = _normalize_name(getattr(item, "material_group", ""))
     for name in _item_names(item):
+        matched = False
         for pattern in _UNIT_PATTERNS:
             match = pattern.match(name)
             if match:
-                stems.add(match.group(1).strip())
+                stem = match.group(1).strip()
+                stems.add(stem)
+                if material and (stem == material or stem.endswith(f" {material}")):
+                    stems.add(material)
+                matched = True
                 break
+        if not matched and material and name == material:
+            stems.add(material)
     return stems
 
 
@@ -652,14 +668,13 @@ def plan_beam_consolidation(
                     }))
     candidates.sort(key=lambda pair: pair[0])
 
-    used: dict[tuple[str, int | None], set[tuple[int, int, int]]] = {key: set() for key in groups}
+    used_cells: set[tuple[int, int, int]] = set()
     placements: list[dict[str, Any]] = []
     removed_indices: list[int] = []
     by_length: dict[str, int] = {"4": 0, "3": 0, "2": 0}
 
     for _key, cand in candidates:
         group_key = (cand["unit_guid"], cand["group_color"])
-        used_cells = used[group_key]
         if any(cell in used_cells for cell in cand["cells"]):
             continue
         used_cells.update(cand["cells"])
@@ -687,26 +702,30 @@ def plan_beam_consolidation(
 
     ops: list[dict[str, Any]] = []
     if placements:
-        ops = [
+        ops.append(
             {
                 "type": "delete_blocks",
                 "construct_index": ci,
                 "block_indices": sorted(removed_indices),
-            },
+            }
+        )
+        block_payloads = [
             {
-                "type": "place_blocks",
-                "construct_index": ci,
-                "blocks": [
-                    {
-                        "guid": p["guid"],
-                        "position": list(p["position"]),
-                        "rotation_index": p["rotation_index"],
-                        "color_index": p["color_index"],
-                    }
-                    for p in placements
-                ],
-            },
+                "guid": p["guid"],
+                "position": list(p["position"]),
+                "rotation_index": p["rotation_index"],
+                "color_index": p["color_index"],
+            }
+            for p in placements
         ]
+        for start_idx in range(0, len(block_payloads), MAX_PLACE_BLOCKS_PER_OP):
+            ops.append(
+                {
+                    "type": "place_blocks",
+                    "construct_index": ci,
+                    "blocks": block_payloads[start_idx : start_idx + MAX_PLACE_BLOCKS_PER_OP],
+                }
+            )
 
     removed_unit_count = len(removed_indices)
     return {

@@ -997,6 +997,9 @@ def test_initialize_instructions_and_agent_guide_resource(mcp_env: dict[str, Any
     assert "ftd_tlv_v1" in instructions
     assert "subsystems" in instructions
     assert "save_copy" in instructions
+    assert "list_prefabs" in instructions
+    assert "create_prefab" in instructions
+    assert "prefab_id" in instructions
 
     # 2. resources/list exposes ftd-cad://guide/agent as text/markdown
     list_resp = server.handle_message({"jsonrpc": "2.0", "id": 2, "method": "resources/list"})
@@ -1024,6 +1027,9 @@ def test_initialize_instructions_and_agent_guide_resource(mcp_env: dict[str, Any
     assert "ftd_tlv_v1" in guide_text
     assert "raw_hex_fallback" in guide_text
     assert "has_block_data" in guide_text
+    assert "list_prefabs" in guide_text
+    assert "create_prefab" in guide_text
+    assert "prefab_id" in guide_text
 
     # Verify every BLR row 0..23 matches rotations.py BLR_MATRICES
     for i in range(24):

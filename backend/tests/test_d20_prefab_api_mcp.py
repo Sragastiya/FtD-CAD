@@ -85,7 +85,18 @@ def env(tmp_path: Path) -> dict[str, Any]:
         path.write_bytes(_raw_bytes(key))
     bad = prefabs_dir / "bad.blueprint"
     bad.write_bytes(b"not json")
-    os.symlink(files["outside"], prefabs_dir / "escape.blueprint")
+    escape_path = prefabs_dir / "escape.blueprint"
+    try:
+        os.symlink(files["outside"], escape_path)
+    except OSError:
+        if os.name == "nt":
+            import _winapi
+
+            escape_dir = prefabs_dir / "escape_dir"
+            _winapi.CreateJunction(str(outside), str(escape_dir))
+            escape_path = escape_dir / "secret.blueprint"
+        else:
+            raise
 
     settings = Settings(
         game_dir=tmp_path / "game", blueprint_dirs=(bp_dir,), extra_mod_dirs=(extra_dir,),
@@ -96,6 +107,7 @@ def env(tmp_path: Path) -> dict[str, Any]:
     return {
         "client": TestClient(app), "state": app.state.ftd_cad, "settings": settings, "catalog": catalog,
         "mcp": FtdCadMcpServer(settings=settings, catalog=catalog), "files": files, "bad": bad,
+        "escape_path": escape_path,
         "profile": profile, "prefabs_dir": prefabs_dir, "subobjects_dir": subobjects_dir,
         "game_dir": tmp_path / "game", "default_dir": default_dir, "mods_dir": streaming / "Mods",
     }
@@ -195,7 +207,10 @@ def test_inspect_session_and_errors(env: dict[str, Any], monkeypatch: pytest.Mon
     assert client.post("/api/prefabs/inspect", json=both).status_code == 400
     assert client.post("/api/prefabs/inspect", json={"path": str(env["bad"])}).status_code == 400
     assert client.post("/api/prefabs/inspect", json={"path": str(env["files"]["outside"])}).status_code == 403
-    assert client.post("/api/prefabs/inspect", json={"path": str(env["prefabs_dir"] / "escape.blueprint")}).status_code == 403
+    assert client.post("/api/prefabs/inspect", json={"path": str(env["escape_path"])}).status_code == 403
+    malformed = env["prefabs_dir"] / "malformed_struct.blueprint"
+    malformed.write_text(json.dumps({"ItemDictionary": [], "Blueprint": {"BlockIds": 123}}), encoding="utf-8")
+    assert client.post("/api/prefabs/inspect", json={"path": str(malformed)}).status_code == 400
     missing = env["prefabs_dir"] / "nope.blueprint"
     assert client.post("/api/prefabs/inspect", json={"path": str(missing)}).status_code == 404
 
@@ -264,6 +279,7 @@ def test_create_save_targets_and_duplicate(env: dict[str, Any]) -> None:
         ({"min_pos": [True, 0, 0]}, 400),
         ({"max_pos": [0, False, 0]}, 400),
         ({"save_target": "prefabs", "profile": "../x"}, 400),
+        ({"save_target": "prefabs", "profile": "D:"}, 400),
         ({"save_target": "prefabs", "profile": "Nope"}, 404),
         ({"save_target": "prefabs", "filename": "a/b"}, 400),
         ({"mode": "box"}, 400),
@@ -363,6 +379,10 @@ def test_mcp_create_prefab_targets_and_errors(env: dict[str, Any]) -> None:
     assert loaded["source_kind"] == "prefab"
     opened = _mcp_json(env, "open_workspace", {"prefab_id": session["prefab_id"]})
     assert opened["source_kind"] == "prefab"
+    edited = _mcp_json(env, "apply_cad_ops", {"workspace_id": opened["workspace_id"], "op": {"type": "rename", "name": "RenamedPrefab"}})
+    assert edited["source_kind"] == "prefab"
+    undone = _mcp_json(env, "undo_redo_workspace", {"workspace_id": opened["workspace_id"], "action": "undo"})
+    assert undone["source_kind"] == "prefab"
 
     session_list = _mcp_json(env, "list_prefabs", {"kind": "session"})
     assert [e["id"] for e in session_list["session"]] == [session["prefab_id"]]

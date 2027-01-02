@@ -70,29 +70,27 @@ MCP_SERVER_INSTRUCTIONS = (
     "Front looks from +Z toward -Z (-X Port right, +X Stbd left).\n"
     "\n"
     "Workflow:\n"
-    "1. list_blueprints -> load_blueprint (check constructs[].subsystems first to identify "
-    "turrets/weapons instead of guessing by block count).\n"
-    "2. Before placing slopes, corners, or transitions, call find_block_rotation; inspect details "
+    "1. list_blueprints / list_prefabs -> load_blueprint(path|prefab_id) (check "
+    "constructs[].subsystems first instead of guessing by block count).\n"
+    "2. Before placing slopes/corners/transitions, call find_block_rotation; inspect details "
     "with inspect_block_geometry. Verify with render_views_png(render_mode='mesh', views='iso_all', "
     "min_pos=[...], max_pos=[...]) or render_slice_png, plus query tools.\n"
-    "3. open_workspace -> apply_cad_ops (single op or ops batch, max 50).\n"
+    "3. open_workspace(path|blueprint_id|prefab_id|blank) -> apply_cad_ops (op or ops, max 50).\n"
     "4. Check export_blueprint(mode='diff'|'lint') and re-render.\n"
-    "5. Persist with export_blueprint(mode='save_copy').\n"
+    "5. Persist with export_blueprint(mode='save_copy') or extract via create_prefab.\n"
     "\n"
     "Critical rules:\n"
     "- Use move_region (NEVER copy_paste_region + delete_region) to relocate blocks, "
-    "especially across overlapping regions. It preserves BlockData, BlockStringData, "
-    "BP1/BP2, and block states atomically.\n"
+    "especially across overlapping regions; preserves BlockData, BlockStringData, BP1/BP2, states.\n"
     "- Heed moved_with_block_data / copied_with_block_data warnings: binary BlockData is "
-    "preserved verbatim, so embedded local references may need in-game relinking.\n"
-    "- inspect_block(include_block_data_tlv=true) returns neutral lossless ftd_tlv_v1 "
-    "framing (tag_id, field_id, raw hex, finite numeric previews) or raw_hex_fallback "
-    "without guessing unverified semantic field names.\n"
-    "- save_copy is strictly non-overwriting (409 on collision) and confined to configured "
-    "blueprint_dirs (403 outside; 64 MB cap / 413).\n"
+    "verbatim, so embedded local references may need in-game relinking.\n"
+    "- inspect_block(include_block_data_tlv=true) returns lossless ftd_tlv_v1 framing "
+    "(tag_id, field_id, raw hex, finite numeric previews) or raw_hex_fallback.\n"
+    "- save_copy and create_prefab(save_target='prefabs'|'subobjects') are non-overwriting "
+    "(409 on collision) and confined to blueprint_dirs (403 outside; 64 MB cap / 413).\n"
     "\n"
     "Read MCP resource ftd-cad://guide/agent (resources/list, resources/read) for exact "
-    "JSON examples of all 10 CAD ops and verified BLR 0..23 rotation indices."
+    "JSON examples of all 10 CAD ops, prefab tools, and verified BLR 0..23 indices."
 )
 
 MCP_AGENT_GUIDE_MARKDOWN = """# FtD CAD Agent Guide (`ftd-cad://guide/agent`)
@@ -126,17 +124,26 @@ Construct hierarchy:
 
 ## 2. Recommended End-to-End Workflow
 
-1. **Discover & load:** `list_blueprints(query=..., limit=...)` -> `load_blueprint(path=...)`.
+1. **Discover & load:** `list_blueprints(query=..., limit=...)` or `list_prefabs(kind=..., query=..., limit=...)` -> `load_blueprint(path=... | prefab_id=...)`.
    - Read `constructs[].subsystems` first to identify turrets, APS/CRAM/missile/laser weapons, AI, engines, and propulsion instead of guessing by block count.
+   - `load_blueprint` and `open_workspace` accept read-only game/mod prefab paths (`DefaultPrefabs`, `Prefab Blocks`) or an in-session `prefab_id`, and return `source_kind` (`constructable`, `prefab`, `subobject`, `default_prefab`, `mod_prefab`).
 2. **Visual & spatial verification:**
    - Render overview sheets via `render_views_png(blueprint_id=..., views="4view", overlay="paint"|"armour"|"category")`.
    - Inspect interiors via `render_slice_png` and `query_slice` (ASCII grid + legend), and query exact block indices/GUIDs/positions via `query_region`.
    - Inspect single-block metadata, strings, and optional binary framing via `inspect_block`.
    - Run baseline `diff_blueprints` / `lint_blueprint` as needed; pass returned `diff_id` / `lint_id` into `query_slice`, `render_slice_png`, or `render_views_png`.
-3. **Edit in workspace:** `open_workspace(path=... | blueprint_id=... | blank=true)` -> `apply_cad_ops(workspace_id=..., op={...})` or `ops=[...]`.
+3. **Edit in workspace:** `open_workspace(path=... | blueprint_id=... | prefab_id=... | blank=true)` -> `apply_cad_ops(workspace_id=..., op={...})` or `ops=[...]`.
    - Use `search_catalog_palette` to look up valid block GUIDs, materials, extents, and refit targets.
 4. **Verify edits:** Query/render directly against `workspace_id`, and run `export_blueprint(workspace_id=..., mode="diff")` and `export_blueprint(workspace_id=..., mode="lint")`.
-5. **Persist safely:** `export_blueprint(workspace_id=..., mode="save_copy", filename="...", target_dir=...)`.
+5. **Persist safely:** `export_blueprint(workspace_id=..., mode="save_copy", filename="...", target_dir=...)`, or extract a region/sub-construct via `create_prefab(...)`.
+
+## 2.6 Prefabs & Subobjects (`list_prefabs`, `create_prefab`, `prefab_id`)
+
+- **`list_prefabs(kind=..., query=..., limit=...)`:** Lists discovered `.blueprint` files across `PrefabsVersion2` (`kind="prefab"`), `SubObjectsVersion2` (`kind="subobject"`), read-only Steam `DefaultPrefabs` (`kind="default_prefab"`), read-only game/mod `Prefab Blocks` (`kind="mod_prefab"`), and in-memory session entries (`kind="session"`).
+- **`create_prefab(...)`:** Extracts a 3D region (`mode="region"`, `min_pos`, `max_pos`, `boundary_mode="anchor"|"contained"`, `include_child_subconstructs=true|false`) or an existing sub-construct (`mode="subconstruct"`, `construct_index >= 1`) from exactly one source (`workspace_id`, `blueprint_id`, or `path`).
+  - `color_mode`: `"preserve_bci"` (default, keeps `BCI` paint slot indices with `COL: null`) or `"reset_slot_0"`.
+  - `save_target`: `"session"` (default; stores in-memory and returns `prefab_id` usable with `load_blueprint` and `open_workspace`), `"prefabs"` (writes to `Player Profiles/<profile>/PrefabsVersion2`), or `"subobjects"` (writes to `Player Profiles/<profile>/SubObjectsVersion2`). Disk targets use `O_EXCL` atomic non-overwriting writes (`409` on collision) and reject paths outside configured `blueprint_dirs` (`403`).
+- **`prefab_id` selector:** Pass `prefab_id` (exclusively, without `path`/`blueprint_id`/`blank`) to `load_blueprint` or `open_workspace` to inspect or edit an in-session prefab. Workspace responses (`open_workspace`, `apply_cad_ops`, `undo_redo_workspace`) include `source_kind`.
 
 ## 2.5 Geometry Orientation & Mesh Rendering Checks
 
@@ -2028,9 +2035,10 @@ class FtdCadMcpServer:
             results.append(last_op)
 
         resp = workspace.to_response(include_instances=False, last_op=results[-1])
+        source_kind = self.state.get_workspace_source_kind(ws_id)
         return self._text_content(
             _compact_workspace_payload(
-                resp,
+                {**resp, "source_kind": source_kind},
                 extra={
                     "applied_count": len(results),
                     "results": results,
@@ -2062,9 +2070,10 @@ class FtdCadMcpServer:
             steps_applied += 1
 
         resp = workspace.to_response(include_instances=False, last_op=results[-1])
+        source_kind = self.state.get_workspace_source_kind(ws_id)
         return self._text_content(
             _compact_workspace_payload(
-                resp,
+                {**resp, "source_kind": source_kind},
                 extra={
                     "action": action,
                     "steps_requested": steps,

@@ -191,6 +191,18 @@ def test_discover_prefab_files_case_insensitive_and_skips_empty(tmp_path: Path) 
     assert files[0]["size_bytes"] == mixed.stat().st_size
 
 
+def _link_dir(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError:
+        if os.name == "nt":
+            import _winapi
+
+            _winapi.CreateJunction(str(target), str(link))
+        else:
+            raise
+
+
 def test_discover_prefab_files_symlink_loop_terminates(tmp_path: Path) -> None:
     bp_dir = tmp_path / "bps"
     prefabs_dir = bp_dir / "Player Profiles" / "P1" / "PrefabsVersion2"
@@ -198,14 +210,29 @@ def test_discover_prefab_files_symlink_loop_terminates(tmp_path: Path) -> None:
     nested.mkdir(parents=True)
     real_file = prefabs_dir / "real.blueprint"
     real_file.write_bytes(_make_prefab_bytes(name="Real"))
-    # Symlink pointing back at an ancestor -> naive os.walk(followlinks=True) would loop forever.
+    # Symlink (or NTFS junction on Windows) pointing back at an ancestor -> naive os.walk(followlinks=True) loops forever.
     loop_link = prefabs_dir / "loop"
-    os.symlink(str(prefabs_dir), str(loop_link))
+    _link_dir(loop_link, prefabs_dir)
     nested_link = nested / "self"
-    os.symlink(str(nested), str(nested_link))
+    _link_dir(nested_link, nested)
 
     files = discover_prefab_files((bp_dir,), tmp_path / "missing_game")
     assert [f["name"] for f in files] == ["real"]
+
+
+def test_discover_prefab_files_excludes_out_of_bounds_symlink(tmp_path: Path) -> None:
+    bp_dir = tmp_path / "bps"
+    prefabs_dir = bp_dir / "Player Profiles" / "P1" / "PrefabsVersion2"
+    prefabs_dir.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "secret.blueprint"
+    secret.write_bytes(_make_prefab_bytes(name="Secret"))
+    (prefabs_dir / "legit.blueprint").write_bytes(_make_prefab_bytes(name="Legit"))
+    _link_dir(prefabs_dir / "escape_dir", outside)
+
+    files = discover_prefab_files((bp_dir,), tmp_path / "missing_game")
+    assert [f["name"] for f in files] == ["legit"]
 
 
 def test_discover_prefab_files_dedup_prefers_writable(tmp_path: Path) -> None:
@@ -217,9 +244,15 @@ def test_discover_prefab_files_dedup_prefers_writable(tmp_path: Path) -> None:
     default_prefabs_dir.mkdir(parents=True)
     shared = default_prefabs_dir / "shared.blueprint"
     shared.write_bytes(_make_prefab_bytes(name="Shared"))
-    # Symlink into the read-only default-prefabs tree: same realpath, two kinds.
+    # Symlink into the read-only default-prefabs tree (or directory junction on Windows): same realpath, two kinds.
     link = prefabs_dir / "shared_link.blueprint"
-    os.symlink(str(shared), str(link))
+    try:
+        os.symlink(str(shared), str(link))
+    except OSError:
+        if os.name == "nt":
+            _link_dir(prefabs_dir / "shared_dir_link", default_prefabs_dir)
+        else:
+            raise
 
     files = discover_prefab_files((bp_dir,), game_dir)
     assert len(files) == 1
