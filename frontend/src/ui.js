@@ -194,6 +194,184 @@ function fmtIntVec3(vec) {
   return `(${Math.round(vec[0])}, ${Math.round(vec[1])}, ${Math.round(vec[2])})`;
 }
 
+const PREFAB_KIND_LABELS = {
+  prefab: "My Prefab",
+  subobject: "My Subobject",
+  default_prefab: "Default",
+  mod_prefab: "Mod",
+  session: "Session",
+  upload: "Session",
+};
+
+const SYMMETRY_STATUS_META = {
+  symmetric: { label: "Symmetric", short: "OK", tone: "ok" },
+  missing_counterpart: { label: "Missing", short: "MISS", tone: "danger" },
+  mismatched_item: { label: "Item Mismatch", short: "ITEM", tone: "warn" },
+  mismatched_rotation: { label: "Rotation", short: "ROT", tone: "warn" },
+  mismatched_color: { label: "Color", short: "COL", tone: "info" },
+  straddling_asymmetric: { label: "Straddling", short: "STRAD", tone: "danger" },
+};
+
+/**
+ * Normalize backend `GET /api/prefabs` responses across both `{ files, session }`
+ * and unified `{ prefabs }` shapes into a consistent list for the Prefab Library modal.
+ */
+export function normalizePrefabCatalogResponse(raw) {
+  if (!raw || typeof raw !== "object") return [];
+  const out = [];
+  const seenKeys = new Set();
+
+  const pushEntry = (entry) => {
+    if (!entry || !entry.key || seenKeys.has(entry.key)) return;
+    seenKeys.add(entry.key);
+    out.push(entry);
+  };
+
+  if (Array.isArray(raw.prefabs)) {
+    for (const item of raw.prefabs) {
+      if (!item || typeof item !== "object") continue;
+      const prefabId =
+        typeof item.prefab_id === "string" && item.prefab_id.trim()
+          ? item.prefab_id.trim()
+          : typeof item.id === "string" && !item.path
+            ? item.id.trim()
+            : null;
+      const path =
+        typeof item.path === "string" && item.path.trim() ? item.path.trim() : null;
+      const isSession = Boolean(prefabId && !path);
+      const kind = isSession
+        ? "session"
+        : String(item.kind || item.source_kind || "prefab").toLowerCase();
+      const summary = item.summary && typeof item.summary === "object" ? item.summary : null;
+      pushEntry({
+        key: isSession ? `session:${prefabId}` : `path:${path || item.name || out.length}`,
+        name: String(item.name || "Untitled Prefab"),
+        kind,
+        source_kind: String(item.source_kind || kind).toLowerCase(),
+        read_only: Boolean(item.read_only),
+        path,
+        prefab_id: prefabId,
+        folder: typeof item.folder === "string" ? item.folder : "",
+        profile: typeof item.profile === "string" ? item.profile : "",
+        mod: typeof item.mod === "string" ? item.mod : "",
+        size_bytes: Number.isFinite(Number(item.size_bytes)) ? Number(item.size_bytes) : 0,
+        root_block_count: Number.isFinite(Number(item.root_block_count))
+          ? Number(item.root_block_count)
+          : Number.isFinite(Number(summary?.root_block_count))
+            ? Number(summary.root_block_count)
+            : null,
+        total_block_count: Number.isFinite(Number(item.total_block_count))
+          ? Number(item.total_block_count)
+          : Number.isFinite(Number(summary?.total_block_count))
+            ? Number(summary.total_block_count)
+            : null,
+        subconstruct_count: Number.isFinite(Number(item.subconstruct_count))
+          ? Number(item.subconstruct_count)
+          : Number.isFinite(Number(summary?.subconstruct_count))
+            ? Number(summary.subconstruct_count)
+            : null,
+      });
+    }
+  }
+
+  if (Array.isArray(raw.session)) {
+    for (const s of raw.session) {
+      if (!s || typeof s !== "object") continue;
+      const prefabId = String(s.prefab_id || s.id || "").trim();
+      if (!prefabId) continue;
+      const summary = s.summary && typeof s.summary === "object" ? s.summary : null;
+      pushEntry({
+        key: `session:${prefabId}`,
+        name: String(s.name || summary?.name || prefabId),
+        kind: "session",
+        source_kind: String(s.source_kind || "session").toLowerCase(),
+        read_only: false,
+        path: null,
+        prefab_id: prefabId,
+        folder: "Session",
+        profile: "",
+        mod: "",
+        size_bytes: Number.isFinite(Number(s.size_bytes)) ? Number(s.size_bytes) : 0,
+        root_block_count: Number.isFinite(Number(summary?.root_block_count))
+          ? Number(summary.root_block_count)
+          : null,
+        total_block_count: Number.isFinite(Number(summary?.total_block_count))
+          ? Number(summary.total_block_count)
+          : null,
+        subconstruct_count: Number.isFinite(Number(summary?.subconstruct_count))
+          ? Number(summary.subconstruct_count)
+          : null,
+      });
+    }
+  }
+
+  if (Array.isArray(raw.files)) {
+    for (const f of raw.files) {
+      if (!f || typeof f !== "object") continue;
+      const path = typeof f.path === "string" && f.path.trim() ? f.path.trim() : null;
+      if (!path) continue;
+      const kind = String(f.kind || "prefab").toLowerCase();
+      pushEntry({
+        key: `path:${path}`,
+        name: String(f.name || "Untitled Prefab"),
+        kind,
+        source_kind: String(f.source_kind || kind).toLowerCase(),
+        read_only: Boolean(f.read_only),
+        path,
+        prefab_id: null,
+        folder: typeof f.folder === "string" ? f.folder : "",
+        profile: typeof f.profile === "string" ? f.profile : "",
+        mod: typeof f.mod === "string" ? f.mod : "",
+        size_bytes: Number.isFinite(Number(f.size_bytes)) ? Number(f.size_bytes) : 0,
+        root_block_count: Number.isFinite(Number(f.root_block_count))
+          ? Number(f.root_block_count)
+          : null,
+        total_block_count: Number.isFinite(Number(f.total_block_count))
+          ? Number(f.total_block_count)
+          : null,
+        subconstruct_count: Number.isFinite(Number(f.subconstruct_count))
+          ? Number(f.subconstruct_count)
+          : null,
+      });
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Filter normalized prefab entries by category tab and search query.
+ */
+export function filterPrefabEntries(entries, tab = "all", query = "") {
+  const list = Array.isArray(entries) ? entries : [];
+  const normTab = typeof tab === "string" ? tab.trim().toLowerCase() : "all";
+  const q = typeof query === "string" ? query.trim().toLowerCase() : "";
+
+  return list.filter((entry) => {
+    if (!entry) return false;
+    if (normTab && normTab !== "all") {
+      if (normTab === "session") {
+        if (!entry.prefab_id && entry.kind !== "session") return false;
+      } else if (entry.kind !== normTab) {
+        return false;
+      }
+    }
+    if (!q) return true;
+    const hay = [
+      entry.name,
+      entry.folder,
+      entry.mod,
+      entry.profile,
+      entry.kind,
+      entry.source_kind,
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+    return hay.includes(q);
+  });
+}
+
 export class UIController {
   constructor(dom) {
     this.dom = dom;
@@ -4121,6 +4299,21 @@ export class UIController {
       this.dom.btnEditCopyRegion.disabled = !hasWs;
     }
     if (this.dom.btnEditRefit) this.dom.btnEditRefit.disabled = !hasWs;
+    if (this.dom.btnOptBeamsPreview) {
+      this.dom.btnOptBeamsPreview.disabled = !hasWs;
+    }
+    if (this.dom.btnOptBeamsApply) {
+      this.dom.btnOptBeamsApply.disabled = !hasWs;
+    }
+    if (this.dom.btnSymAutoPlane) {
+      this.dom.btnSymAutoPlane.disabled = !hasWs;
+    }
+    if (this.dom.btnSymAudit) {
+      this.dom.btnSymAudit.disabled = !hasWs;
+    }
+    if (this.dom.btnSymSync) {
+      this.dom.btnSymSync.disabled = !hasWs;
+    }
     if (this.dom.btnEditPreviewDiff) {
       this.dom.btnEditPreviewDiff.disabled = !hasWs;
     }
@@ -4337,5 +4530,398 @@ export class UIController {
       }
       if (resetBtn) resetBtn.classList.add("hidden");
     }
+  }
+
+  setPrefabLibraryStatus(message, level = "info") {
+    const node = this.dom.prefabLibraryStatus;
+    if (!node) return;
+    const text = typeof message === "string" ? message.trim() : "";
+    node.className = "prefab-library-status";
+    if (!text) {
+      node.textContent = "";
+      node.classList.add("hidden");
+      return;
+    }
+    node.textContent = text;
+    if (level === "ok" || level === "warn" || level === "error") {
+      node.classList.add(level);
+    }
+  }
+
+  setPrefabSaveFeedback(message, level = "info") {
+    const node = this.dom.prefabSaveFeedback;
+    if (!node) return;
+    const text = typeof message === "string" ? message.trim() : "";
+    node.className = "edit-region-feedback";
+    if (!text) {
+      node.textContent = "";
+      node.classList.add("hidden");
+      return;
+    }
+    node.textContent = text;
+    if (level === "ok" || level === "warn" || level === "error") {
+      node.classList.add(level);
+    }
+  }
+
+  renderPrefabLibrary({
+    entries = [],
+    tab = "all",
+    query = "",
+    loading = false,
+    canStamp = false,
+    onStamp = null,
+    onOpen = null,
+    onDownload = null,
+    onDelete = null,
+  } = {}) {
+    const tabsWrap = this.dom.prefabLibraryTabs;
+    if (tabsWrap) {
+      for (const btn of tabsWrap.querySelectorAll("[data-prefab-tab]")) {
+        const isActive = btn.dataset.prefabTab === tab;
+        btn.classList.toggle("active", isActive);
+        btn.setAttribute("aria-selected", String(isActive));
+      }
+    }
+
+    const filtered = filterPrefabEntries(entries, tab, query);
+
+    if (this.dom.prefabLibraryCount) {
+      if (loading && filtered.length === 0) {
+        this.dom.prefabLibraryCount.textContent = "Loading…";
+      } else {
+        this.dom.prefabLibraryCount.textContent = `${fmtInt(filtered.length)} prefab${filtered.length === 1 ? "" : "s"}`;
+      }
+    }
+
+    const container = this.dom.prefabLibraryList;
+    if (!container) return;
+    clear(container);
+
+    if (loading && entries.length === 0) {
+      container.appendChild(
+        el("div", {
+          className: "prefab-library-empty",
+          text: "Loading prefabs and subobjects…",
+        })
+      );
+      return;
+    }
+
+    if (filtered.length === 0) {
+      container.appendChild(
+        el("div", {
+          className: "prefab-library-empty",
+          text:
+            entries.length === 0
+              ? "No prefabs found. Upload a .blueprint file or save a selection box as a prefab."
+              : "No prefabs match this category and search filter.",
+        })
+      );
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const entry of filtered) {
+      const kindLabel = PREFAB_KIND_LABELS[entry.kind] || entry.kind || "Prefab";
+      const metaParts = [];
+      if (Number.isFinite(entry.total_block_count)) {
+        metaParts.push(`${fmtInt(entry.total_block_count)} blocks`);
+      } else if (Number.isFinite(entry.root_block_count)) {
+        metaParts.push(`${fmtInt(entry.root_block_count)} blocks`);
+      }
+      if (Number.isFinite(entry.subconstruct_count) && entry.subconstruct_count > 0) {
+        metaParts.push(`${fmtInt(entry.subconstruct_count)} SC`);
+      }
+      if (entry.mod) {
+        metaParts.push(`Mod: ${entry.mod}`);
+      } else if (entry.profile) {
+        metaParts.push(entry.profile);
+      } else if (entry.folder && entry.kind !== "session") {
+        metaParts.push(entry.folder);
+      }
+      if (entry.size_bytes > 0) {
+        metaParts.push(fmtBytes(entry.size_bytes));
+      }
+
+      const actions = [];
+      if (canStamp && typeof onStamp === "function") {
+        actions.push(
+          el("button", {
+            type: "button",
+            className: "button button-primary prefab-action-btn",
+            text: "Stamp",
+            title: "Load preview ghost and enter Stamp Prefab tool",
+            onClick: () => onStamp(entry),
+          })
+        );
+      }
+      if (typeof onOpen === "function") {
+        actions.push(
+          el("button", {
+            type: "button",
+            className: "button button-secondary prefab-action-btn",
+            text: "Open",
+            title: "Open standalone in Inspect mode",
+            onClick: () => onOpen(entry),
+          })
+        );
+      }
+      if (entry.prefab_id && typeof onDownload === "function") {
+        actions.push(
+          el("button", {
+            type: "button",
+            className: "button button-secondary prefab-action-btn",
+            text: "Download",
+            title: "Download session prefab .blueprint",
+            onClick: () => onDownload(entry),
+          })
+        );
+      }
+      if (entry.prefab_id && typeof onDelete === "function") {
+        actions.push(
+          el("button", {
+            type: "button",
+            className: "button button-danger prefab-action-btn",
+            text: "Delete",
+            title: "Remove from session library",
+            onClick: () => onDelete(entry),
+          })
+        );
+      }
+
+      const row = el(
+        "div",
+        { className: "prefab-row" },
+        el(
+          "div",
+          { className: "prefab-row-main" },
+          el(
+            "div",
+            { className: "prefab-row-head" },
+            el("strong", {
+              className: "prefab-row-name",
+              text: entry.name,
+              title: entry.path || entry.name,
+            }),
+            el("span", {
+              className: `badge prefab-kind-badge prefab-kind-${entry.kind}`,
+              text: kindLabel,
+            }),
+            entry.read_only
+              ? el("span", {
+                  className: "badge prefab-ro-badge",
+                  text: "Read-only",
+                })
+              : null
+          ),
+          metaParts.length > 0
+            ? el("div", {
+                className: "prefab-row-meta",
+                text: metaParts.join(" · "),
+              })
+            : null
+        ),
+        el("div", { className: "prefab-row-actions" }, ...actions)
+      );
+      frag.appendChild(row);
+    }
+    container.appendChild(frag);
+  }
+
+  renderBeamOptimizeSummary(plan, { applied = false } = {}) {
+    const node = this.dom.optBeamsSummary;
+    if (!node) return;
+    clear(node);
+    if (!plan || typeof plan !== "object") {
+      node.classList.add("hidden");
+      return;
+    }
+    node.classList.remove("hidden");
+
+    const removedUnits = Number(plan.removed_unit_count ?? 0);
+    const placedBeams = Number(plan.placed_beam_count ?? 0);
+    const netSaved = Math.max(0, removedUnits - placedBeams);
+    const blocksBefore = Number(plan.blocks_before ?? 0);
+    const blocksAfter = Number.isFinite(Number(plan.blocks_after_delta))
+      ? blocksBefore + Number(plan.blocks_after_delta)
+      : Math.max(0, blocksBefore - netSaved);
+    const byLen = plan.by_length || {};
+    const c4 = Number(byLen["4"] ?? byLen[4] ?? 0);
+    const c3 = Number(byLen["3"] ?? byLen[3] ?? 0);
+    const c2 = Number(byLen["2"] ?? byLen[2] ?? 0);
+    const skipBd = Number(plan.skipped_block_data_count ?? 0);
+    const skipMount = Number(plan.skipped_mount_count ?? 0);
+    const skipUnmapped = Number(plan.skipped_unmapped_count ?? 0);
+
+    const headline =
+      netSaved > 0
+        ? `${applied ? "Applied" : "Preview"}: ${fmtInt(blocksBefore)} -> ${fmtInt(blocksAfter)} blocks (-${fmtInt(netSaved)})`
+        : `${applied ? "Applied" : "Preview"}: No 1m runs to consolidate (${fmtInt(blocksBefore)} blocks)`;
+
+    node.appendChild(
+      el("div", {
+        className:
+          netSaved > 0
+            ? "tool-summary-headline tool-summary-ok"
+            : "tool-summary-headline",
+        text: headline,
+      })
+    );
+
+    if (placedBeams > 0 || removedUnits > 0) {
+      node.appendChild(
+        el("div", {
+          className: "tool-summary-line",
+          text: `${fmtInt(removedUnits)} 1m -> ${fmtInt(placedBeams)} beams (4m: ${fmtInt(c4)} · 3m: ${fmtInt(c3)} · 2m: ${fmtInt(c2)})`,
+        })
+      );
+    }
+
+    const skips = [];
+    if (skipBd > 0) skips.push(`BlockData: ${fmtInt(skipBd)}`);
+    if (skipMount > 0) skips.push(`Mounts: ${fmtInt(skipMount)}`);
+    if (skipUnmapped > 0) skips.push(`Unmapped: ${fmtInt(skipUnmapped)}`);
+    if (skips.length > 0) {
+      node.appendChild(
+        el("div", {
+          className: "tool-summary-line tool-summary-muted",
+          text: `Skipped: ${skips.join(" · ")}`,
+        })
+      );
+    }
+  }
+
+  renderSymmetryAuditResults(audit, { onSelectFinding = null } = {}) {
+    const summaryEl = this.dom.symAuditSummary;
+    const listEl = this.dom.symFindingsList;
+    if (!summaryEl || !listEl) return;
+    clear(summaryEl);
+    clear(listEl);
+
+    if (!audit || typeof audit !== "object") {
+      summaryEl.classList.add("hidden");
+      listEl.classList.add("hidden");
+      return;
+    }
+
+    summaryEl.classList.remove("hidden");
+    const pct = Number(audit.symmetry_pct ?? 0);
+    const symBlocks = Number(audit.symmetric_blocks ?? 0);
+    const auditedBlocks = Number(audit.audited_blocks ?? 0);
+    const counts = audit.counts_by_status || {};
+    const findings = Array.isArray(audit.findings) ? audit.findings : [];
+    const totalFindings = Number(audit.total_findings ?? findings.length);
+
+    const pctTone =
+      pct >= 99.99 ? "badge-ok" : pct >= 80 ? "badge-warn" : "badge-danger";
+
+    summaryEl.appendChild(
+      el(
+        "div",
+        { className: "sym-summary-head" },
+        el("span", {
+          className: `badge ${pctTone}`,
+          text: `${fmtFloat(pct, 1)}% Symmetric`,
+        }),
+        el("span", {
+          className: "tool-summary-muted",
+          text: `${fmtInt(symBlocks)} / ${fmtInt(auditedBlocks)} blocks`,
+        })
+      )
+    );
+
+    const statusOrder = [
+      "missing_counterpart",
+      "mismatched_item",
+      "mismatched_rotation",
+      "mismatched_color",
+      "straddling_asymmetric",
+    ];
+    const parts = [];
+    for (const key of statusOrder) {
+      const val = Number(counts[key] ?? 0);
+      if (val > 0) {
+        const meta = SYMMETRY_STATUS_META[key] || { label: key };
+        parts.push(`${meta.label}: ${fmtInt(val)}`);
+      }
+    }
+    if (parts.length > 0) {
+      summaryEl.appendChild(
+        el("div", {
+          className: "tool-summary-line",
+          text: parts.join(" · "),
+        })
+      );
+    } else {
+      summaryEl.appendChild(
+        el("div", {
+          className: "tool-summary-line tool-summary-ok",
+          text: "No asymmetric blocks found on this plane.",
+        })
+      );
+    }
+
+    const syncPlan = audit.sync_plan || null;
+    const bdWarnCount = Number(
+      syncPlan?.block_data_warning_count ?? audit.block_data_warning_count ?? 0
+    );
+    if (bdWarnCount > 0) {
+      summaryEl.appendChild(
+        el("div", {
+          className: "tool-summary-line tool-summary-warn",
+          text: `BlockData warning: ${fmtInt(bdWarnCount)} affected block${bdWarnCount === 1 ? "" : "s"} carry binary BlockData.`,
+        })
+      );
+    }
+
+    if (findings.length === 0) {
+      listEl.classList.add("hidden");
+      return;
+    }
+
+    listEl.classList.remove("hidden");
+    const cap = 60;
+    const shown = findings.slice(0, cap);
+    const frag = document.createDocumentFragment();
+    for (const f of shown) {
+      const meta = SYMMETRY_STATUS_META[f.status] || {
+        short: String(f.status || "?").slice(0, 6).toUpperCase(),
+        tone: "warn",
+      };
+      const row = el(
+        "button",
+        {
+          type: "button",
+          className: "sym-finding-row",
+          title: `${f.display_name || f.guid || "Block"} @ ${fmtIntVec3(f.position)} (${meta.label || f.status})`,
+          onClick: () => {
+            if (typeof onSelectFinding === "function") onSelectFinding(f);
+          },
+        },
+        el("span", {
+          className: `sym-finding-pill sym-tone-${meta.tone}`,
+          text: meta.short,
+        }),
+        el("span", {
+          className: "sym-finding-name",
+          text: f.display_name || f.guid || "Block",
+        }),
+        el("span", {
+          className: "sym-finding-pos",
+          text: fmtIntVec3(f.position),
+        })
+      );
+      frag.appendChild(row);
+    }
+    if (totalFindings > shown.length) {
+      frag.appendChild(
+        el("div", {
+          className: "sym-findings-more",
+          text: `+${fmtInt(totalFindings - shown.length)} more asymmetric blocks (highlighted in 3D)`,
+        })
+      );
+    }
+    listEl.appendChild(frag);
   }
 }

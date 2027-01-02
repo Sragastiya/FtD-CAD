@@ -1,8 +1,8 @@
 """Local MCP (Model Context Protocol) JSON-RPC 2.0 stdio server for FtD CAD Tier 5.
 
-Exposes all 18 typed Tier 5/5.5 inspection, geometry solver, spatial query, headless PNG rendering,
-and structural CAD editing tools directly over newline-delimited stdio against
-an in-process :class:`ftd_cad.api.AppState`.
+Exposes all 22 typed Tier 5/5.5 inspection, geometry solver, spatial query, headless PNG rendering,
+prefab placement, beam consolidation, symmetry audit/sync, and structural CAD editing tools
+directly over newline-delimited stdio against an in-process :class:`ftd_cad.api.AppState`.
 
 All diagnostic output goes strictly to ``sys.stderr``; ``sys.stdout`` emits
 only newline-delimited JSON-RPC 2.0 frames.
@@ -27,20 +27,29 @@ from .api import (
     _extract_prefab_core,
     _load_blueprint_from_path,
     _load_prefab_from_session,
+    _load_prefab_raw_for_placement,
     _resolve_diff_blueprint,
     _write_save_copy,
     strip_diff_instances,
     strip_lint_instances,
 )
+from .beam_optimizer import BeamOptimizeError, plan_beam_consolidation
 from .blueprint import LoadedBlueprint
 from .catalog import Catalog
 from .config import Settings, discover_blueprint_files, discover_prefab_files
 from .diff import LoadedDiff, diff_blueprints
-from .editor import BlueprintWorkspace, strip_scene_instances
+from .editor import (
+    MAX_OPS_BLOCKS_PER_CALL,
+    BlueprintWorkspace,
+    WorkspaceRevisionConflictError,
+    strip_scene_instances,
+)
 from .linter import LintOptions, LoadedLint, lint_blueprint
 from .geometry import analyze_item_geometry, project_geometry_at_blr, solve_block_rotation
+from .prefab_stamp import PrefabStampError
 from .prefabs import PREFAB_KINDS
 from .serializer import parse_block_data_tlv
+from .symmetry import SymmetryError, audit_construct_symmetry, plan_mirror_sync
 
 logger = logging.getLogger("ftd_cad.mcp")
 
@@ -66,31 +75,33 @@ MCP_SERVER_INSTRUCTIONS = (
     "\n"
     "Coordinates (Unity left-handed): +X Starboard (Right), +Y Up, +Z Bow (Forward). "
     "construct_index=0 is the main hull; >=1 are sub-constructs (turrets/spinblocks/pistons) "
-    "in local coordinates. Note: query_slice(axis='z') puts +X right, while render_views_png "
-    "Front looks from +Z toward -Z (-X Port right, +X Stbd left).\n"
+    "in local coordinates. query_slice(axis='z') puts +X right; render_views_png Front looks "
+    "from +Z toward -Z (-X Port right, +X Stbd left).\n"
     "\n"
     "Workflow:\n"
     "1. list_blueprints / list_prefabs -> load_blueprint(path|prefab_id) (check "
     "constructs[].subsystems first instead of guessing by block count).\n"
-    "2. Before placing slopes/corners/transitions, call find_block_rotation; inspect details "
-    "with inspect_block_geometry. Verify with render_views_png(render_mode='mesh', views='iso_all', "
-    "min_pos=[...], max_pos=[...]) or render_slice_png, plus query tools.\n"
-    "3. open_workspace(path|blueprint_id|prefab_id|blank) -> apply_cad_ops (op or ops, max 50).\n"
+    "2. Before placing slopes/corners/transitions, call find_block_rotation or "
+    "inspect_block_geometry. Verify with render_views_png(render_mode='mesh', views='iso_all', "
+    "min_pos=[...], max_pos=[...]), render_slice_png, and query tools.\n"
+    "3. open_workspace(path|blueprint_id|prefab_id|blank) -> apply_cad_ops (op/ops, max 50), "
+    "place_prefab (stamp/attach prefabs), optimize_beams (merge 1m runs to 2m-4m beams), "
+    "audit_symmetry, or mirror_sync (atomic X-plane sync).\n"
     "4. Check export_blueprint(mode='diff'|'lint') and re-render.\n"
     "5. Persist with export_blueprint(mode='save_copy') or extract via create_prefab.\n"
     "\n"
     "Critical rules:\n"
-    "- Use move_region (NEVER copy_paste_region + delete_region) to relocate blocks, "
-    "especially across overlapping regions; preserves BlockData, BlockStringData, BP1/BP2, states.\n"
-    "- Heed moved_with_block_data / copied_with_block_data warnings: binary BlockData is "
-    "verbatim, so embedded local references may need in-game relinking.\n"
-    "- inspect_block(include_block_data_tlv=true) returns lossless ftd_tlv_v1 framing "
-    "(tag_id, field_id, raw hex, finite numeric previews) or raw_hex_fallback.\n"
-    "- save_copy and create_prefab(save_target='prefabs'|'subobjects') are non-overwriting "
-    "(409 on collision) and confined to blueprint_dirs (403 outside; 64 MB cap / 413).\n"
+    "- Use move_region (NEVER copy_paste_region + delete_region) to relocate blocks; "
+    "preserves BlockData, BlockStringData, BP1/BP2, states.\n"
+    "- Heed moved_with_block_data / copied_with_block_data / BlockData warnings: binary data "
+    "is verbatim or omitted on mirror_sync, so local references may need in-game relinking.\n"
+    "- inspect_block(include_block_data_tlv=true) returns lossless ftd_tlv_v1 framing or "
+    "raw_hex_fallback.\n"
+    "- save_copy and create_prefab(save_target='prefabs'|'subobjects') never overwrite "
+    "(409) and stay inside blueprint_dirs (403; 64 MB / 413).\n"
     "\n"
     "Read MCP resource ftd-cad://guide/agent (resources/list, resources/read) for exact "
-    "JSON examples of all 10 CAD ops, prefab tools, and verified BLR 0..23 indices."
+    "JSON examples of all 10 CAD ops, prefab/beam/symmetry tools, and verified BLR 0..23 indices."
 )
 
 MCP_AGENT_GUIDE_MARKDOWN = """# FtD CAD Agent Guide (`ftd-cad://guide/agent`)
@@ -143,7 +154,14 @@ Construct hierarchy:
 - **`create_prefab(...)`:** Extracts a 3D region (`mode="region"`, `min_pos`, `max_pos`, `boundary_mode="anchor"|"contained"`, `include_child_subconstructs=true|false`) or an existing sub-construct (`mode="subconstruct"`, `construct_index >= 1`) from exactly one source (`workspace_id`, `blueprint_id`, or `path`).
   - `color_mode`: `"preserve_bci"` (default, keeps `BCI` paint slot indices with `COL: null`) or `"reset_slot_0"`.
   - `save_target`: `"session"` (default; stores in-memory and returns `prefab_id` usable with `load_blueprint` and `open_workspace`), `"prefabs"` (writes to `Player Profiles/<profile>/PrefabsVersion2`), or `"subobjects"` (writes to `Player Profiles/<profile>/SubObjectsVersion2`). Disk targets use `O_EXCL` atomic non-overwriting writes (`409` on collision) and reject paths outside configured `blueprint_dirs` (`403`).
-- **`prefab_id` selector:** Pass `prefab_id` (exclusively, without `path`/`blueprint_id`/`blank`) to `load_blueprint` or `open_workspace` to inspect or edit an in-session prefab. Workspace responses (`open_workspace`, `apply_cad_ops`, `undo_redo_workspace`) include `source_kind`.
+- **`prefab_id` selector:** Pass `prefab_id` (exclusively, without `path`/`blueprint_id`/`blank`) to `load_blueprint` or `open_workspace` to inspect or edit an in-session prefab. Workspace responses (`open_workspace`, `apply_cad_ops`, `place_prefab`, `undo_redo_workspace`) include `source_kind`.
+- **`place_prefab(...)`:** Atomically stamps root blocks (`mode="stamp_blocks"`) or attaches a sub-construct subtree (`mode="attach_subconstruct"`, or `mode="auto"` to follow `recommended_place_mode`) into `workspace_id` from an exclusive `prefab_id` or read-allowed `path` (`403` outside blueprint/prefab roots, `413` above 64 MB). Supports `construct_index`, `position` `[x,y,z]`, `yaw` (`0..3`) or `rotation_index` (`0..23`), `mirror_x`, `collision_mode` (`"error"|"skip"|"overwrite"`), and `preserve_block_data` (`true` by default) in one undoable step.
+
+## 2.7 Beam Consolidation & Symmetry Tools (`optimize_beams`, `audit_symmetry`, `mirror_sync`)
+
+- **`optimize_beams(...)`:** Plans greedy longest-run-first consolidation of 1m structural blocks into 2m/3m/4m beams on an exclusive `blueprint_id` or `workspace_id` (optional `construct_index`, `region` `{min_pos, max_pos}`, `preserve_paint=true`). Passing `apply=true` (valid only with `workspace_id`) applies deletions and beam placements atomically in a single undoable step while skipping blocks carrying `BlockData` or sub-construct mounts.
+- **`audit_symmetry(...)`:** Audits bilateral X-plane symmetry across `plane_x` (integer or `.5` half-integer) on an exclusive `blueprint_id` or `workspace_id`, reporting `symmetry_pct`, `counts_by_status`, and capped findings (plus optional `generate_sync_plan=true` summary with `source_side="positive"|"negative"` and `include_color`).
+- **`mirror_sync(...)`:** Applies a deterministic collision-free X-plane mirror sync from `source_side` (`"positive"|"negative"`) onto the opposite side of `workspace_id` in one atomic undoable step (no-op when already symmetric; surfaces `BlockData` warnings when affected blocks carry binary `BlockData`).
 
 ## 2.5 Geometry Orientation & Mesh Rendering Checks
 
@@ -552,8 +570,59 @@ def _compact_workspace_payload(
     return out
 
 
+def _parse_optional_region(raw: Any) -> dict[str, list[int]] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("region must be an object with min_pos and max_pos.")
+    unknown = sorted(k for k in raw if k not in ("min_pos", "max_pos"))
+    if unknown:
+        raise ValueError(f"Unknown key(s) in region: {', '.join(unknown)}")
+    if "min_pos" not in raw or "max_pos" not in raw:
+        raise ValueError("region requires both min_pos and max_pos.")
+    min_pos = _require_int_vec3(raw.get("min_pos"), "region.min_pos")
+    max_pos = _require_int_vec3(raw.get("max_pos"), "region.max_pos")
+    return {"min_pos": list(min_pos), "max_pos": list(max_pos)}
+
+
+def _compact_beam_plan(plan: dict[str, Any]) -> dict[str, Any]:
+    return {
+        k: v
+        for k, v in plan.items()
+        if k not in ("ops", "placements", "delete_slot_indices")
+    }
+
+
+def _compact_sync_plan(plan: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in plan.items() if k != "ops"}
+
+
+def _region_schema_prop() -> dict[str, Any]:
+    return {
+        "type": ["object", "null"],
+        "default": None,
+        "properties": {
+            "min_pos": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "minItems": 3,
+                "maxItems": 3,
+            },
+            "max_pos": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "minItems": 3,
+                "maxItems": 3,
+            },
+        },
+        "required": ["min_pos", "max_pos"],
+        "additionalProperties": False,
+        "description": "Optional construct-local inclusive bounding box {min_pos: [x,y,z], max_pos: [x,y,z]}.",
+    }
+
+
 def _tool_definitions() -> list[dict[str, Any]]:
-    """Return full MCP JSON Schema definitions for all 18 Tier 5 tools."""
+    """Return full MCP JSON Schema definitions for all 22 Tier 5 tools."""
     lint_props = _lint_options_schema_props()
     return [
         {
@@ -1105,6 +1174,219 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "additionalProperties": False,
             },
         },
+        {
+            "name": "place_prefab",
+            "description": (
+                "Atomically stamp a prefab's blocks or attach a subobject subtree into an active workspace "
+                "in a single undoable step. Accepts an in-session prefab_id or a read-allowed prefab/blueprint path."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace_id": {"type": "string", "description": "Active editor workspace ID."},
+                    "prefab_id": {
+                        "type": "string",
+                        "description": "In-session prefab ID (exclusive with path).",
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Read-allowed prefab/blueprint path (exclusive with prefab_id).",
+                    },
+                    "construct_index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 0,
+                        "description": "Target construct index (0 = Main Hull, >= 1 = sub-construct).",
+                    },
+                    "position": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "minItems": 3,
+                        "maxItems": 3,
+                        "default": [0, 0, 0],
+                        "description": "Target construct-local integer anchor [x, y, z].",
+                    },
+                    "yaw": {
+                        "type": ["integer", "null"],
+                        "minimum": 0,
+                        "maximum": 3,
+                        "default": None,
+                        "description": "Optional 90-degree Y-axis yaw steps (0..3).",
+                    },
+                    "rotation_index": {
+                        "type": ["integer", "null"],
+                        "minimum": 0,
+                        "maximum": 23,
+                        "default": None,
+                        "description": "Optional full BLR rotation index (0..23).",
+                    },
+                    "mirror_x": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Mirror the prefab across its local X=0 plane before rotating.",
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["auto", "stamp_blocks", "attach_subconstruct"],
+                        "default": "auto",
+                        "description": "Placement mode: 'auto', 'stamp_blocks', or 'attach_subconstruct'.",
+                    },
+                    "collision_mode": {
+                        "type": "string",
+                        "enum": ["error", "skip", "overwrite"],
+                        "default": "error",
+                        "description": "Collision handling for stamped blocks: 'error', 'skip', or 'overwrite'.",
+                    },
+                    "preserve_block_data": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Preserve binary BlockData payloads on stamped blocks and attached SCs.",
+                    },
+                },
+                "required": ["workspace_id"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "optimize_beams",
+            "description": (
+                "Plan (and optionally apply on a workspace) greedy longest-run-first consolidation of 1m "
+                "structural blocks into 2m/3m/4m beams while preserving paint and skipping BlockData/mount blocks."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "blueprint_id": {
+                        "type": "string",
+                        "description": "Loaded blueprint ID (exclusive with workspace_id; apply must be false).",
+                    },
+                    "workspace_id": {
+                        "type": "string",
+                        "description": "Active editor workspace ID (exclusive with blueprint_id).",
+                    },
+                    "construct_index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 0,
+                        "description": "Target construct index (default 0).",
+                    },
+                    "region": _region_schema_prop(),
+                    "preserve_paint": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Only merge 1m blocks sharing the same paint color slot.",
+                    },
+                    "apply": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Apply the planned consolidation atomically on workspace_id (rejected on blueprint_id).",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "audit_symmetry",
+            "description": (
+                "Audit bilateral X-plane symmetry of a construct on a loaded blueprint or active workspace, "
+                "optionally including a compact mirror-sync plan summary."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "blueprint_id": {
+                        "type": "string",
+                        "description": "Loaded blueprint ID (exclusive with workspace_id).",
+                    },
+                    "workspace_id": {
+                        "type": "string",
+                        "description": "Active editor workspace ID (exclusive with blueprint_id).",
+                    },
+                    "construct_index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 0,
+                        "description": "Target construct index (default 0).",
+                    },
+                    "plane_x": {
+                        "type": "number",
+                        "default": 0.0,
+                        "description": "X mirror plane (integer or .5 half-integer).",
+                    },
+                    "region": _region_schema_prop(),
+                    "check_color": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Flag matching counterpart blocks with different paint color slots.",
+                    },
+                    "include_decorations": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Include decoration blocks in symmetry auditing.",
+                    },
+                    "generate_sync_plan": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "When true, also return a compact mirror-sync plan summary.",
+                    },
+                    "source_side": {
+                        "type": "string",
+                        "enum": ["positive", "negative"],
+                        "default": "positive",
+                        "description": "Source side used when generate_sync_plan=true.",
+                    },
+                    "include_color": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Copy source paint color slots when generate_sync_plan=true.",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "mirror_sync",
+            "description": (
+                "Atomically synchronize one side of a construct across an X mirror plane onto the opposite "
+                "side in a single undoable step on an active workspace."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace_id": {"type": "string", "description": "Active editor workspace ID."},
+                    "construct_index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 0,
+                        "description": "Target construct index (default 0).",
+                    },
+                    "plane_x": {
+                        "type": "number",
+                        "default": 0.0,
+                        "description": "X mirror plane (integer or .5 half-integer).",
+                    },
+                    "source_side": {
+                        "type": "string",
+                        "enum": ["positive", "negative"],
+                        "default": "positive",
+                        "description": "Side of plane_x to mirror onto the opposite side.",
+                    },
+                    "region": _region_schema_prop(),
+                    "include_color": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Copy source paint color slots to mirrored placements.",
+                    },
+                    "include_decorations": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Include decoration blocks in mirror synchronization.",
+                    },
+                },
+                "required": ["workspace_id"],
+                "additionalProperties": False,
+            },
+        },
     ]
 
 
@@ -1140,6 +1422,10 @@ class FtdCadMcpServer:
             "find_block_rotation": self._tool_find_block_rotation,
             "open_workspace": self._tool_open_workspace,
             "create_prefab": self._tool_create_prefab,
+            "place_prefab": self._tool_place_prefab,
+            "optimize_beams": self._tool_optimize_beams,
+            "audit_symmetry": self._tool_audit_symmetry,
+            "mirror_sync": self._tool_mirror_sync,
             "apply_cad_ops": self._tool_apply_cad_ops,
             "undo_redo_workspace": self._tool_undo_redo_workspace,
             "export_blueprint": self._tool_export_blueprint,
@@ -1454,7 +1740,7 @@ class FtdCadMcpServer:
         return loaded_diff, loaded_lint
 
     # ------------------------------------------------------------------
-    # Tool implementations (18 tools; base 14 cataloged in docs/tier5-contract.md §5.3)
+    # Tool implementations (22 tools; base 14 cataloged in docs/tier5-contract.md §5.3)
     # ------------------------------------------------------------------
 
     def _tool_list_blueprints(self, args: dict[str, Any]) -> list[dict[str, Any]]:
@@ -2110,6 +2396,303 @@ class FtdCadMcpServer:
         loaded_lint = workspace.lint_current(options)
         self.state.cache_lint(loaded_lint, generation=gen)
         return self._text_content({"mode": "lint", **strip_lint_instances(loaded_lint.scene)})
+
+    def _tool_place_prefab(self, args: dict[str, Any]) -> list[dict[str, Any]]:
+        ws_id = _require_str(args.get("workspace_id"), "workspace_id", non_empty=True)
+        workspace = self.state.get_workspace(ws_id)
+        if workspace is None:
+            raise HTTPException(status_code=404, detail=f"Editor workspace not found: {ws_id}")
+        prefab_id = _require_optional_str(args, "prefab_id")
+        path = _require_optional_str(args, "path")
+        prefab_raw, prefab_name, prefab_source_kind = _load_prefab_raw_for_placement(
+            self.state,
+            prefab_id=prefab_id,
+            path=path,
+        )
+        construct_index = _require_int(args.get("construct_index", 0), "construct_index", min_value=0)
+        position = _require_int_vec3(args.get("position", [0, 0, 0]), "position")
+        yaw = _require_optional_int(args, "yaw", min_value=0, max_value=3)
+        rotation_index = _require_optional_int(args, "rotation_index", min_value=0, max_value=23)
+        mirror_x = _require_bool(args.get("mirror_x", False), "mirror_x")
+        mode = _require_str(args.get("mode", "auto"), "mode", non_empty=True)
+        collision_mode = _require_str(args.get("collision_mode", "error"), "collision_mode", non_empty=True)
+        preserve_block_data = _require_bool(args.get("preserve_block_data", True), "preserve_block_data")
+
+        try:
+            resp = workspace.place_prefab(
+                prefab_raw,
+                construct_index=construct_index,
+                position=position,
+                yaw=yaw,
+                rotation_index=rotation_index,
+                mirror_x=mirror_x,
+                mode=mode,
+                collision_mode=collision_mode,
+                preserve_block_data=preserve_block_data,
+                prefab_name=prefab_name,
+                source_kind=prefab_source_kind,
+                include_instances=False,
+                response_mode="full",
+            )
+        except PrefabStampError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        source_kind = self.state.get_workspace_source_kind(ws_id)
+        return self._text_content(_compact_workspace_payload({**resp, "source_kind": source_kind}))
+
+    def _tool_optimize_beams(self, args: dict[str, Any]) -> list[dict[str, Any]]:
+        bp_id = _require_optional_str(args, "blueprint_id", non_empty=True)
+        ws_id = _require_optional_str(args, "workspace_id", non_empty=True)
+        if (bp_id is None) == (ws_id is None):
+            raise ValueError("Provide exactly one of blueprint_id or workspace_id.")
+        construct_index = _require_int(args.get("construct_index", 0), "construct_index", min_value=0)
+        region = _parse_optional_region(args.get("region"))
+        r_min = tuple(region["min_pos"]) if region is not None else None
+        r_max = tuple(region["max_pos"]) if region is not None else None
+        preserve_paint = _require_bool(args.get("preserve_paint", True), "preserve_paint")
+        apply_flag = _require_bool(args.get("apply", False), "apply")
+
+        if bp_id is not None:
+            if apply_flag:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Cannot set apply=true with blueprint_id; open an editor workspace and pass workspace_id.",
+                )
+            loaded = self.state.get_blueprint_strict(bp_id)
+            if loaded is None:
+                raise HTTPException(status_code=404, detail=f"Blueprint not loaded: {bp_id}")
+            catalog = self.state.get_catalog()
+            try:
+                plan = plan_beam_consolidation(
+                    loaded,
+                    catalog,
+                    construct_index=construct_index,
+                    region_min=r_min,
+                    region_max=r_max,
+                    preserve_paint=preserve_paint,
+                )
+            except BeamOptimizeError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return self._text_content(
+                {
+                    "applied": False,
+                    "blueprint_id": bp_id,
+                    "plan": _compact_beam_plan(plan),
+                    "workspace": None,
+                }
+            )
+
+        assert ws_id is not None
+        workspace = self.state.get_workspace(ws_id)
+        if workspace is None:
+            raise HTTPException(status_code=404, detail=f"Editor workspace not found: {ws_id}")
+        try:
+            loaded, slot_map, expected_rev = workspace.current_loaded_slot_map_and_revision(construct_index)
+            plan = plan_beam_consolidation(
+                loaded,
+                workspace.catalog,
+                construct_index=construct_index,
+                region_min=r_min,
+                region_max=r_max,
+                preserve_paint=preserve_paint,
+                slot_indices=slot_map,
+            )
+        except BeamOptimizeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if apply_flag and plan["removed_unit_count"] > 0:
+            delete_slot_indices = plan["delete_slot_indices"]
+            place_blocks = [
+                blk
+                for op in plan["ops"]
+                if op.get("type") == "place_blocks"
+                for blk in op.get("blocks", ())
+            ]
+            saved_blocks = plan["removed_unit_count"] - plan["placed_beam_count"]
+            op_cap = max(MAX_OPS_BLOCKS_PER_CALL, len(slot_map) if slot_map is not None else 0)
+            try:
+                ws_resp = workspace.apply_atomic_block_ops(
+                    construct_index,
+                    op_type="optimize_beams",
+                    label=f"Optimize beams (-{saved_blocks} blocks)",
+                    delete_slot_indices=delete_slot_indices,
+                    place_blocks=place_blocks,
+                    include_instances=False,
+                    response_mode="full",
+                    max_blocks=op_cap,
+                    expected_revision=expected_rev,
+                )
+            except WorkspaceRevisionConflictError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            source_kind = self.state.get_workspace_source_kind(ws_id)
+            return self._text_content(
+                {
+                    "applied": True,
+                    "workspace_id": ws_id,
+                    "plan": _compact_beam_plan(plan),
+                    "workspace": _compact_workspace_payload({**ws_resp, "source_kind": source_kind}),
+                }
+            )
+
+        return self._text_content(
+            {
+                "applied": False,
+                "workspace_id": ws_id,
+                "plan": _compact_beam_plan(plan),
+                "workspace": None,
+            }
+        )
+
+    def _tool_audit_symmetry(self, args: dict[str, Any]) -> list[dict[str, Any]]:
+        bp_id = _require_optional_str(args, "blueprint_id", non_empty=True)
+        ws_id = _require_optional_str(args, "workspace_id", non_empty=True)
+        if (bp_id is None) == (ws_id is None):
+            raise ValueError("Provide exactly one of blueprint_id or workspace_id.")
+        construct_index = _require_int(args.get("construct_index", 0), "construct_index", min_value=0)
+        plane_x = _require_finite_float(args.get("plane_x", 0.0), "plane_x")
+        region = _parse_optional_region(args.get("region"))
+        check_color = _require_bool(args.get("check_color", False), "check_color")
+        include_decorations = _require_bool(args.get("include_decorations", False), "include_decorations")
+        generate_sync_plan = _require_bool(args.get("generate_sync_plan", False), "generate_sync_plan")
+        source_side = _require_str(args.get("source_side", "positive"), "source_side", non_empty=True)
+        include_color = _require_bool(args.get("include_color", True), "include_color")
+
+        slot_map: list[int] | None = None
+        if ws_id is not None:
+            workspace = self.state.get_workspace(ws_id)
+            if workspace is None:
+                raise HTTPException(status_code=404, detail=f"Editor workspace not found: {ws_id}")
+            loaded, slot_map = workspace.current_loaded_and_slot_map(construct_index)
+            catalog = workspace.catalog
+        else:
+            assert bp_id is not None
+            loaded = self.state.get_blueprint_strict(bp_id)
+            if loaded is None:
+                raise HTTPException(status_code=404, detail=f"Blueprint not loaded: {bp_id}")
+            catalog = self.state.get_catalog()
+
+        try:
+            audit = audit_construct_symmetry(
+                loaded,
+                catalog,
+                construct_index=construct_index,
+                plane_x=plane_x,
+                region=region,
+                check_color=check_color,
+                include_decorations=include_decorations,
+                slot_indices=slot_map,
+            )
+            if generate_sync_plan:
+                sync_plan = plan_mirror_sync(
+                    loaded,
+                    catalog,
+                    construct_index=construct_index,
+                    plane_x=plane_x,
+                    source_side=source_side,
+                    region=region,
+                    include_color=include_color,
+                    include_decorations=include_decorations,
+                    raw_blueprint=getattr(loaded, "raw_data", None),
+                    slot_indices=slot_map,
+                )
+                audit = {**audit, "sync_plan": _compact_sync_plan(sync_plan)}
+        except SymmetryError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if ws_id is not None:
+            audit = {**audit, "workspace_id": ws_id}
+        else:
+            audit = {**audit, "blueprint_id": bp_id}
+        return self._text_content(audit)
+
+    def _tool_mirror_sync(self, args: dict[str, Any]) -> list[dict[str, Any]]:
+        ws_id = _require_str(args.get("workspace_id"), "workspace_id", non_empty=True)
+        workspace = self.state.get_workspace(ws_id)
+        if workspace is None:
+            raise HTTPException(status_code=404, detail=f"Editor workspace not found: {ws_id}")
+        construct_index = _require_int(args.get("construct_index", 0), "construct_index", min_value=0)
+        plane_x = _require_finite_float(args.get("plane_x", 0.0), "plane_x")
+        source_side = _require_str(args.get("source_side", "positive"), "source_side", non_empty=True)
+        region = _parse_optional_region(args.get("region"))
+        include_color = _require_bool(args.get("include_color", True), "include_color")
+        include_decorations = _require_bool(args.get("include_decorations", False), "include_decorations")
+
+        try:
+            loaded, slot_map, expected_rev = workspace.current_loaded_slot_map_and_revision(construct_index)
+            sync_plan = plan_mirror_sync(
+                loaded,
+                workspace.catalog,
+                construct_index=construct_index,
+                plane_x=plane_x,
+                source_side=source_side,
+                region=region,
+                include_color=include_color,
+                include_decorations=include_decorations,
+                raw_blueprint=getattr(loaded, "raw_data", None),
+                slot_indices=slot_map,
+            )
+        except SymmetryError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        summary = _compact_sync_plan(sync_plan)
+        delete_slot_indices = [
+            idx
+            for op in sync_plan.get("ops", ())
+            if op.get("type") == "delete_blocks"
+            for idx in op.get("block_indices", ())
+        ]
+        place_blocks = [
+            blk
+            for op in sync_plan.get("ops", ())
+            if op.get("type") == "place_blocks"
+            for blk in op.get("blocks", ())
+        ]
+        if not delete_slot_indices and not place_blocks:
+            return self._text_content(
+                {
+                    "applied": False,
+                    "workspace_id": ws_id,
+                    "sync_plan_summary": summary,
+                    "workspace": None,
+                }
+            )
+
+        warning: str | None = None
+        bd_warn = int(sync_plan.get("block_data_warning_count") or 0)
+        if bd_warn > 0:
+            warning = sync_plan.get("block_data_note") or (
+                f"{bd_warn} affected block(s) carry non-empty BlockData; "
+                "mirrored placements do not copy binary BlockData and may need re-linking in-game."
+            )
+        target_side = "negative" if sync_plan["source_side"] == "positive" else "positive"
+        label = (
+            f"Mirror sync ({sync_plan['source_side']} -> {target_side} at X={sync_plan['plane_x']:g}: "
+            f"-{len(delete_slot_indices)}/+{len(place_blocks)})"
+        )
+        op_cap = max(MAX_OPS_BLOCKS_PER_CALL, len(slot_map) if slot_map is not None else 0)
+        try:
+            ws_resp = workspace.apply_atomic_block_ops(
+                construct_index,
+                op_type="mirror_sync",
+                label=label,
+                delete_slot_indices=delete_slot_indices,
+                place_blocks=place_blocks,
+                warning=warning,
+                include_instances=False,
+                response_mode="full",
+                max_blocks=op_cap,
+                expected_revision=expected_rev,
+            )
+        except WorkspaceRevisionConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        source_kind = self.state.get_workspace_source_kind(ws_id)
+        return self._text_content(
+            {
+                "applied": True,
+                "workspace_id": ws_id,
+                "sync_plan_summary": summary,
+                "workspace": _compact_workspace_payload({**ws_resp, "source_kind": source_kind}),
+            }
+        )
 
 
 def main() -> None:

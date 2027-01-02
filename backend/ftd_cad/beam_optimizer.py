@@ -12,6 +12,7 @@ Plans replacement of contiguous runs of 1m structural blocks with single
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from typing import Any
 
 from .rotations import blr_matrix, parse_vec3
@@ -513,6 +514,40 @@ def _record_color(record: Any) -> int:
     return 0
 
 
+def _validate_slot_indices(
+    slot_indices: Sequence[int] | None,
+    expected_len: int,
+) -> tuple[int, ...] | None:
+    if slot_indices is None:
+        return None
+    if isinstance(slot_indices, (str, bytes, bytearray)) or not isinstance(
+        slot_indices, Sequence
+    ):
+        raise BeamOptimizeError("slot_indices must be a sequence of non-negative integers")
+    if len(slot_indices) != expected_len:
+        raise BeamOptimizeError(
+            f"slot_indices length ({len(slot_indices)}) must match construct block count ({expected_len})"
+        )
+    normalized: list[int] = []
+    for idx, raw in enumerate(slot_indices):
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise BeamOptimizeError(
+                f"slot_indices[{idx}] must be a non-negative integer, got {raw!r}"
+            )
+        if raw < 0:
+            raise BeamOptimizeError(
+                f"slot_indices[{idx}] must be non-negative, got {raw!r}"
+            )
+        normalized.append(raw)
+    return tuple(normalized)
+
+
+def _resolve_slot_index(block_index: int, slot_indices: Sequence[int] | None) -> int:
+    if slot_indices is not None and 0 <= block_index < len(slot_indices):
+        return int(slot_indices[block_index])
+    return int(block_index)
+
+
 def plan_beam_consolidation(
     loaded: Any,
     catalog: Any,
@@ -522,6 +557,7 @@ def plan_beam_consolidation(
     region_max: tuple[int, int, int] | None = None,
     preserve_paint: bool = True,
     beam_families: dict[str, dict[int, str]] | None = None,
+    slot_indices: Sequence[int] | None = None,
 ) -> dict[str, Any]:
     """Plan greedy longest-run-first beam consolidation for one construct.
 
@@ -557,14 +593,14 @@ def plan_beam_consolidation(
     if catalog is None:
         raise BeamOptimizeError("catalog is required")
 
+    blocks = construct_blocks[ci]
+    blocks_before = len(blocks)
+    resolved_slots = _validate_slot_indices(slot_indices, blocks_before)
     families = (
         _normalize_beam_families(beam_families)
         if beam_families is not None
         else discover_beam_families(catalog)
     )
-
-    blocks = construct_blocks[ci]
-    blocks_before = len(blocks)
     block_data_ids = _block_data_indices(loaded, ci)
     mounts = _mount_positions(loaded, ci)
 
@@ -679,7 +715,11 @@ def plan_beam_consolidation(
             continue
         used_cells.update(cand["cells"])
         pos_map = groups[group_key]
-        block_indices = [pos_map[cell][0] for cell in cand["cells"]]
+        raw_block_indices = [pos_map[cell][0] for cell in cand["cells"]]
+        block_indices = [
+            _resolve_slot_index(raw_idx, resolved_slots)
+            for raw_idx in raw_block_indices
+        ]
         removed_indices.extend(block_indices)
         start: tuple[int, int, int] = cand["start"]
         delta: tuple[int, int, int] = cand["delta"]
@@ -700,15 +740,19 @@ def plan_beam_consolidation(
             "block_indices": block_indices,
         })
 
+    delete_slot_indices = sorted(set(removed_indices))
     ops: list[dict[str, Any]] = []
     if placements:
-        ops.append(
-            {
-                "type": "delete_blocks",
-                "construct_index": ci,
-                "block_indices": sorted(removed_indices),
-            }
-        )
+        for start_idx in range(0, len(delete_slot_indices), MAX_PLACE_BLOCKS_PER_OP):
+            ops.append(
+                {
+                    "type": "delete_blocks",
+                    "construct_index": ci,
+                    "block_indices": delete_slot_indices[
+                        start_idx : start_idx + MAX_PLACE_BLOCKS_PER_OP
+                    ],
+                }
+            )
         block_payloads = [
             {
                 "guid": p["guid"],
@@ -739,6 +783,7 @@ def plan_beam_consolidation(
         "skipped_mount_count": skipped_mount,
         "skipped_unmapped_count": skipped_unmapped,
         "preserve_paint": preserve_paint,
+        "delete_slot_indices": delete_slot_indices,
         "ops": ops,
         "placements": placements,
     }

@@ -22,7 +22,13 @@ from .blueprint import LoadedBlueprint, parse_blueprint_data, parse_blueprint_fi
 from .catalog import Catalog, load_or_build_catalog
 from .config import Settings, discover_blueprint_files, discover_prefab_files
 from .diff import LoadedDiff, diff_blueprints
-from .editor import BlueprintWorkspace, empty_instances_payload, strip_scene_instances
+from .editor import (
+    MAX_OPS_BLOCKS_PER_CALL,
+    BlueprintWorkspace,
+    WorkspaceRevisionConflictError,
+    empty_instances_payload,
+    strip_scene_instances,
+)
 from .linter import LintOptions, LoadedLint, lint_blueprint
 from .prefab_extract import (
     VALID_BOUNDARY_MODES,
@@ -39,7 +45,12 @@ from .prefabs import (
 )
 from .geometry import analyze_item_geometry, project_geometry_at_blr, solve_block_rotation
 from .meshes import MeshTooLargeError, clear_mesh_cache, load_mesh_geometry
-from .serializer import parse_block_data_tlv
+from .armor_raytrace import ArmorRaytraceError, raytrace_armor, sweep_broadside_armor
+from .beam_optimizer import BeamOptimizeError, plan_beam_consolidation
+from .prefab_stamp import MAX_PREFAB_CONSTRUCTS, MAX_PREFAB_DEPTH, PrefabStampError
+from .serializer import normalize_sc_local_rotation, parse_block_data_tlv
+from .symmetry import SymmetryError, audit_construct_symmetry, plan_mirror_sync
+from .turret_sweep import TurretSweepError, check_turret_sweep
 
 
 def strip_diff_instances(scene: dict[str, Any]) -> dict[str, Any]:
@@ -69,6 +80,7 @@ MAX_BLUEPRINT_BYTES = 64 * 1024 * 1024  # 64 MB safety cap
 MAX_BLUEPRINT_SOURCE_KINDS = 64  # bounded source_kind tags for cached blueprints
 MAX_WORKSPACE_SOURCE_KINDS = 32  # bounded source_kind tags for cached workspaces
 MAX_MESH_BATCH_GUIDS = 512
+MAX_PREFAB_PREVIEW_BLOCKS = 20_000
 ALLOWED_BLUEPRINT_EXTENSIONS = {".blueprint", ".json"}
 
 
@@ -637,6 +649,78 @@ class EditorLintRequest(BaseModel):
     include_instances: bool = True
 
 
+class SymmetryAuditRequest(BaseModel):
+    construct_index: Any = 0
+    plane_x: Any = 0.0
+    region: Any = None
+    check_color: Any = False
+    include_decorations: Any = False
+    generate_sync_plan: Any = False
+    source_side: Any = "positive"
+    include_color: Any = True
+
+
+class SymmetrySyncRequest(BaseModel):
+    construct_index: Any = 0
+    plane_x: Any = 0.0
+    source_side: Any = "positive"
+    region: Any = None
+    include_color: Any = True
+    include_decorations: Any = False
+    include_instances: bool = True
+    response_mode: Literal["full", "delta"] = "delta"
+
+
+class OptimizeBeamsRequest(BaseModel):
+    construct_index: Any = 0
+    region: Any = None
+    preserve_paint: Any = True
+    apply: Any = False
+    include_instances: bool = True
+    response_mode: Literal["full", "delta"] = "delta"
+
+
+class PlacePrefabRequest(BaseModel):
+    prefab_id: str | None = None
+    path: str | None = None
+    construct_index: Any = 0
+    position: Any = Field(default_factory=lambda: [0, 0, 0])
+    yaw: Any = None
+    rotation_index: Any = None
+    mirror_x: Any = False
+    mode: Any = "auto"
+    collision_mode: Any = "error"
+    preserve_block_data: Any = True
+    include_instances: bool = True
+    response_mode: Literal["full", "delta"] = "delta"
+
+
+class TurretSweepRequest(BaseModel):
+    construct_index: int | bool
+    min_angle_deg: float = 0.0
+    max_angle_deg: float = 360.0
+    step_deg: float = 5.0
+    axis: list[float] = Field(default_factory=lambda: [0.0, 1.0, 0.0])
+    include_descendants: bool = True
+    include_siblings: bool = True
+    mount_clearance_radius_m: float = 1.0
+    include_decorations: bool = False
+
+
+class ArmorRaytraceRequest(BaseModel):
+    mode: str = "single"
+    origin: Any = None
+    direction: Any = None
+    max_distance: Any = 500.0
+    azimuth_deg: Any = 90.0
+    elevation_deg: Any = 0.0
+    target_roles: Any = Field(default_factory=lambda: ["heart", "volatile"])
+    grid_step: Any = 1
+    max_rays: Any = 128
+    include_subconstructs: bool = True
+    include_decorations: bool = False
+
+
 class EditorSaveCopyRequest(BaseModel):
     filename: str
     target_dir: str | None = None
@@ -651,6 +735,7 @@ class EditorSaveCopyResponse(BaseModel):
 class PrefabInspectRequest(BaseModel):
     path: str | None = None
     prefab_id: str | None = None
+    include_preview: bool = False
 
 
 class PrefabCreateRequest(BaseModel):
@@ -675,12 +760,21 @@ class PrefabCreateRequest(BaseModel):
 class EditorLastOp(BaseModel):
     type: str
     label: str
+    mode: str | None = None
+    prefab_name: str | None = None
     placed: int = 0
     deleted: int = 0
     changed: int = 0
     skipped: int = 0
     moved_with_block_data: int | None = None
     copied_with_block_data: int | None = None
+    stamped_blocks: int | None = None
+    attached_subconstructs: int | None = None
+    attached_subconstruct_blocks: int | None = None
+    attached_construct_indices: list[int] | None = None
+    block_data_preserved: int | None = None
+    block_data_preserved_count: int | None = None
+    block_data_warning_count: int | None = None
     warning: str | None = None
 
 
@@ -1353,6 +1447,322 @@ def _load_prefab_from_session(state: AppState, prefab_id: str) -> tuple[LoadedBl
     return loaded, source_kind
 
 
+def _reject_non_finite_json(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
+def _parse_preview_int_pos(raw: Any) -> list[int]:
+    if isinstance(raw, str):
+        parts = raw.split(",")
+        if len(parts) == 3:
+            try:
+                return [int(parts[0]), int(parts[1]), int(parts[2])]
+            except ValueError:
+                try:
+                    vals = [float(p) for p in parts]
+                    if all(math.isfinite(v) for v in vals):
+                        return [int(round(v)) for v in vals]
+                except (ValueError, OverflowError):
+                    pass
+    elif isinstance(raw, (list, tuple)) and len(raw) >= 3:
+        if not any(isinstance(v, bool) for v in raw[:3]):
+            try:
+                vals = [float(v) for v in raw[:3]]
+                if all(math.isfinite(v) for v in vals):
+                    return [int(round(v)) for v in vals]
+            except (TypeError, ValueError, OverflowError):
+                pass
+    elif isinstance(raw, dict):
+        raw_vals = [raw.get(k, 0) for k in ("x", "y", "z")]
+        if not any(isinstance(v, bool) for v in raw_vals):
+            try:
+                vals = [float(v) for v in raw_vals]
+                if all(math.isfinite(v) for v in vals):
+                    return [int(round(v)) for v in vals]
+            except (TypeError, ValueError, OverflowError):
+                pass
+    return [0, 0, 0]
+
+
+def _parse_preview_float_vec3(raw: Any) -> list[float]:
+    if isinstance(raw, str):
+        parts = raw.split(",")
+        if len(parts) == 3:
+            try:
+                vals = [float(p) for p in parts]
+                if all(math.isfinite(v) for v in vals):
+                    return vals
+            except ValueError:
+                pass
+    elif isinstance(raw, (list, tuple)) and len(raw) >= 3:
+        if not any(isinstance(v, bool) for v in raw[:3]):
+            try:
+                vals = [float(v) for v in raw[:3]]
+                if all(math.isfinite(v) for v in vals):
+                    return vals
+            except (TypeError, ValueError, OverflowError):
+                pass
+    elif isinstance(raw, dict):
+        raw_vals = [raw.get(k, 0.0) for k in ("x", "y", "z")]
+        if not any(isinstance(v, bool) for v in raw_vals):
+            try:
+                vals = [float(v) for v in raw_vals]
+                if all(math.isfinite(v) for v in vals):
+                    return vals
+            except (TypeError, ValueError, OverflowError):
+                pass
+    return [0.0, 0.0, 0.0]
+
+
+def _build_prefab_preview(
+    data: dict[str, Any],
+    catalog: Catalog,
+    *,
+    summary: dict[str, Any],
+    max_blocks: int | None = None,
+) -> dict[str, Any]:
+    """Build a bounded 3D ghost-preview payload from parsed prefab JSON and catalog."""
+    cap = MAX_PREFAB_PREVIEW_BLOCKS if max_blocks is None else max_blocks
+    raw_item_dict = data.get("ItemDictionary")
+    id_to_guid: dict[str, str] = {}
+    if isinstance(raw_item_dict, dict):
+        for k, v in raw_item_dict.items():
+            if isinstance(v, str) and v.strip():
+                id_to_guid[str(k)] = v.strip()
+
+    emitted_count = 0
+    construct_count = 0
+    truncated = False
+    mesh_guids: list[str] = []
+    mesh_guids_seen: set[str] = set()
+
+    def walk_node(node: dict[str, Any], depth: int = 0) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        nonlocal emitted_count, construct_count, truncated
+        if depth > MAX_PREFAB_DEPTH:
+            raise PrefabStampError(
+                f"Prefab sub-construct nesting depth exceeds maximum of {MAX_PREFAB_DEPTH}."
+            )
+        construct_count += 1
+        if construct_count > MAX_PREFAB_CONSTRUCTS:
+            raise PrefabStampError(
+                f"Prefab construct count exceeds maximum of {MAX_PREFAB_CONSTRUCTS}."
+            )
+        blocks_out: list[dict[str, Any]] = []
+        block_ids = node.get("BlockIds") if isinstance(node.get("BlockIds"), list) else []
+        blp_list = node.get("BLP") if isinstance(node.get("BLP"), list) else []
+        blr_list = node.get("BLR") if isinstance(node.get("BLR"), list) else []
+
+        for idx, raw_bid in enumerate(block_ids):
+            if emitted_count >= cap:
+                truncated = True
+                break
+            guid: str | None = None
+            if raw_bid is not None and not isinstance(raw_bid, bool):
+                guid = id_to_guid.get(str(raw_bid))
+            pos = _parse_preview_int_pos(blp_list[idx] if idx < len(blp_list) else None)
+            raw_blr = blr_list[idx] if idx < len(blr_list) else 0
+            if isinstance(raw_blr, int) and not isinstance(raw_blr, bool) and 0 <= raw_blr < 24:
+                rot = raw_blr
+            else:
+                rot = 0
+
+            item = catalog.get(guid) if guid else None
+            resolved_mesh_guid: str | None = None
+            if item is not None:
+                size_info = [
+                    int(item.size_neg[0]) + int(item.size_pos[0]) + 1,
+                    int(item.size_neg[1]) + int(item.size_pos[1]) + 1,
+                    int(item.size_neg[2]) + int(item.size_pos[2]) + 1,
+                ]
+                local_center = [
+                    float(item.local_center[0]),
+                    float(item.local_center[1]),
+                    float(item.local_center[2]),
+                ]
+                if item.mesh_guid:
+                    mesh_rec = catalog.get_mesh(item.mesh_guid)
+                    if mesh_rec is not None and mesh_rec.obj_path:
+                        resolved_mesh_guid = item.mesh_guid
+                        if resolved_mesh_guid not in mesh_guids_seen:
+                            mesh_guids_seen.add(resolved_mesh_guid)
+                            mesh_guids.append(resolved_mesh_guid)
+            else:
+                size_info = [1, 1, 1]
+                local_center = [0.0, 0.0, 0.0]
+
+            blocks_out.append(
+                {
+                    "guid": guid,
+                    "mesh_guid": resolved_mesh_guid,
+                    "position": pos,
+                    "rotation_index": rot,
+                    "size_info": size_info,
+                    "local_center": local_center,
+                }
+            )
+            emitted_count += 1
+
+        scs_out: list[dict[str, Any]] = []
+        raw_scs = node.get("SCs") if isinstance(node.get("SCs"), list) else []
+        for sc in raw_scs:
+            if not isinstance(sc, dict):
+                continue
+            sc_blocks, sc_children = walk_node(sc, depth + 1)
+            sc_pos = _parse_preview_float_vec3(sc.get("LocalPosition"))
+            sc_rot = list(normalize_sc_local_rotation(sc.get("LocalRotation")))
+            scs_out.append(
+                {
+                    "local_position": sc_pos,
+                    "local_rotation": sc_rot,
+                    "blocks": sc_blocks,
+                    "subconstructs": sc_children,
+                }
+            )
+        return blocks_out, scs_out
+
+    bp = data.get("Blueprint")
+    root_blocks, root_scs = walk_node(bp, 0) if isinstance(bp, dict) else ([], [])
+    root_local_rotation = (
+        list(normalize_sc_local_rotation(bp.get("LocalRotation")))
+        if isinstance(bp, dict)
+        else [0.0, 0.0, 0.0, 1.0]
+    )
+    return {
+        "name": summary.get("name") or "Untitled Prefab",
+        "bounds_min": list(summary.get("bounds_min") or [0, 0, 0]),
+        "bounds_max": list(summary.get("bounds_max") or [0, 0, 0]),
+        "root_local_rotation": root_local_rotation,
+        "blocks": root_blocks,
+        "subconstructs": root_scs,
+        "mesh_guids": mesh_guids,
+        "truncated": truncated,
+    }
+
+
+def _load_prefab_raw_for_placement(
+    state: AppState,
+    *,
+    prefab_id: str | None,
+    path: str | None,
+) -> tuple[dict[str, Any], str | None, str]:
+    """Validate and load raw prefab JSON for placement from `prefab_id` XOR `path`.
+
+    Returns ``(prefab_raw, prefab_name, source_kind)``.
+    """
+    has_path = path is not None
+    has_prefab_id = prefab_id is not None
+    if has_path == has_prefab_id:
+        raise HTTPException(status_code=400, detail="Provide exactly one of prefab_id or path.")
+
+    if has_path:
+        assert path is not None
+        if not isinstance(path, str) or not path.strip() or "\x00" in path:
+            raise HTTPException(status_code=400, detail="Prefab path must not be empty or contain NUL bytes.")
+        target = Path(path)
+        if not state.is_allowed_prefab_read_path(target):
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Prefab path must be a .blueprint/.json file "
+                    "inside configured blueprint or prefab directories."
+                ),
+            )
+        real_path = Path(os.path.realpath(str(target)))
+        if not real_path.exists() or not real_path.is_file():
+            raise HTTPException(status_code=404, detail=f"Prefab file not found: {path}")
+        try:
+            file_size = real_path.stat().st_size
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to stat prefab: {exc}") from exc
+        if file_size > MAX_BLUEPRINT_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Prefab file exceeds maximum allowed size ({MAX_BLUEPRINT_BYTES // (1024 * 1024)} MB).",
+            )
+        try:
+            with open(real_path, "rb") as fh:
+                raw_bytes = fh.read(MAX_BLUEPRINT_BYTES + 1)
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to read prefab: {exc}") from exc
+        if len(raw_bytes) > MAX_BLUEPRINT_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Prefab file exceeds maximum allowed size ({MAX_BLUEPRINT_BYTES // (1024 * 1024)} MB).",
+            )
+        try:
+            data = json.loads(raw_bytes.decode("utf-8-sig"), parse_constant=_reject_non_finite_json)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid prefab JSON: {exc}") from exc
+        if not isinstance(data, dict):
+            raise HTTPException(status_code=400, detail="Prefab JSON root must be an object.")
+        source_kind = _infer_source_kind(state, real_path)
+        raw_name = data.get("Name")
+        prefab_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else real_path.stem
+        return data, prefab_name, source_kind
+
+    assert prefab_id is not None
+    if not isinstance(prefab_id, str) or not prefab_id.strip() or "\x00" in prefab_id:
+        raise HTTPException(status_code=400, detail="prefab_id must be a non-empty string without NUL bytes.")
+    entry = state.prefab_store.get_entry(prefab_id)
+    raw_bytes = state.prefab_store.get_bytes(prefab_id)
+    if entry is None or raw_bytes is None:
+        raise HTTPException(status_code=404, detail=f"Session prefab not found: {prefab_id}")
+    if len(raw_bytes) > MAX_BLUEPRINT_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Session prefab exceeds maximum allowed size ({MAX_BLUEPRINT_BYTES // (1024 * 1024)} MB).",
+        )
+    try:
+        data = json.loads(raw_bytes.decode("utf-8-sig"), parse_constant=_reject_non_finite_json)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid session prefab JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Prefab JSON root must be an object.")
+    source_kind = str(entry.get("source_kind") or "session")
+    entry_name = entry.get("name")
+    raw_name = data.get("Name")
+    if isinstance(entry_name, str) and entry_name.strip():
+        prefab_name = entry_name.strip()
+    elif isinstance(raw_name, str) and raw_name.strip():
+        prefab_name = raw_name.strip()
+    else:
+        prefab_name = None
+    return data, prefab_name, source_kind
+
+
+def _normalize_symmetry_construct_index(raw: Any) -> int:
+    if isinstance(raw, bool):
+        raise HTTPException(status_code=400, detail="construct_index must be an integer, not boolean.")
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, float) and math.isfinite(raw) and raw.is_integer():
+        return int(raw)
+    raise HTTPException(status_code=400, detail="construct_index must be an integer.")
+
+
+def _parse_optimize_beams_request(
+    payload: OptimizeBeamsRequest,
+) -> tuple[int, tuple[int, int, int] | None, tuple[int, int, int] | None, bool, bool]:
+    if isinstance(payload.construct_index, bool) or not isinstance(payload.construct_index, int):
+        raise HTTPException(status_code=400, detail="construct_index must be an integer, not boolean.")
+    if not isinstance(payload.preserve_paint, bool):
+        raise HTTPException(status_code=400, detail="preserve_paint must be a boolean.")
+    if not isinstance(payload.apply, bool):
+        raise HTTPException(status_code=400, detail="apply must be a boolean.")
+    region_min: tuple[int, int, int] | None = None
+    region_max: tuple[int, int, int] | None = None
+    if payload.region is not None:
+        if not isinstance(payload.region, dict):
+            raise HTTPException(status_code=400, detail="region must be an object with min_pos and max_pos.")
+        raw_min = payload.region.get("min_pos")
+        raw_max = payload.region.get("max_pos")
+        if raw_min is None or raw_max is None:
+            raise HTTPException(status_code=400, detail="region requires both min_pos and max_pos.")
+        region_min = raw_min
+        region_max = raw_max
+    return payload.construct_index, region_min, region_max, payload.preserve_paint, payload.apply
+
+
 def _load_blueprint_from_path(
     state: AppState,
     raw_path: str,
@@ -1807,7 +2217,7 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             raise HTTPException(status_code=500, detail=f"Catalog error: {exc}") from exc
         try:
-            return inspect_prefab_bytes(
+            summary = inspect_prefab_bytes(
                 raw_bytes,
                 catalog=cat,
                 max_bytes=MAX_BLUEPRINT_BYTES,
@@ -1815,8 +2225,81 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
             )
         except PrefabTooLargeError as exc:
             raise HTTPException(status_code=413, detail=str(exc)) from exc
+        except (PrefabValidationError, PrefabStampError, RecursionError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if payload.include_preview:
+            try:
+                parsed_data = json.loads(raw_bytes.decode("utf-8-sig"), parse_constant=_reject_non_finite_json)
+                if not isinstance(parsed_data, dict):
+                    raise PrefabStampError("Prefab JSON root must be an object.")
+                preview = _build_prefab_preview(parsed_data, cat, summary=summary)
+            except (UnicodeDecodeError, json.JSONDecodeError, PrefabStampError, ValueError, OverflowError, RecursionError) as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid prefab preview: {exc}") from exc
+            return {**summary, "preview": preview}
+        return summary
+
+    @app.post("/api/prefabs/upload")
+    async def upload_prefab(file: UploadFile = File(...)) -> dict[str, Any]:
+        """Upload a prefab/subobject blueprint JSON into the bounded in-session prefab store."""
+        chunks: list[bytes] = []
+        total_read = 0
+        chunk_size = 1024 * 1024
+        while True:
+            chunk = await file.read(chunk_size)
+            if not chunk:
+                break
+            total_read += len(chunk)
+            if total_read > MAX_BLUEPRINT_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Uploaded prefab exceeds maximum allowed size ({MAX_BLUEPRINT_BYTES // (1024 * 1024)} MB).",
+                )
+            chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Uploaded prefab file is empty.")
+        try:
+            parsed = json.loads(raw_bytes.decode("utf-8-sig"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid uploaded prefab JSON: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise HTTPException(status_code=400, detail="Uploaded prefab JSON root must be an object.")
+        raw_name = parsed.get("Name")
+        if isinstance(raw_name, str) and raw_name.strip():
+            resolved_name: str | None = raw_name.strip()
+        elif file.filename:
+            resolved_name = Path(file.filename).stem
+        else:
+            resolved_name = None
+        try:
+            cat = state.get_catalog()
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=500, detail=f"Catalog error: {exc}") from exc
+        try:
+            summary = inspect_prefab_bytes(
+                raw_bytes,
+                catalog=cat,
+                name=resolved_name,
+                source_kind="session",
+                max_bytes=MAX_BLUEPRINT_BYTES,
+            )
+            entry = state.prefab_store.put(
+                raw_bytes,
+                summary=summary,
+                name=summary["name"],
+                source_kind="session",
+            )
+        except PrefabTooLargeError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
         except PrefabValidationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "prefab_id": entry["id"],
+            "summary": summary,
+            "size_bytes": entry["size_bytes"],
+        }
 
     @app.post("/api/prefabs/create", response_model=None)
     def create_prefab(payload: PrefabCreateRequest) -> dict[str, Any] | Response:
@@ -2257,6 +2740,128 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {**response, "source_kind": state.get_workspace_source_kind(workspace_id)}
 
+    @app.post("/api/editor/{workspace_id}/place-prefab", response_model=EditorWorkspaceResponse)
+    def editor_place_prefab(workspace_id: str, payload: PlacePrefabRequest) -> dict[str, Any]:
+        workspace = state.get_workspace(workspace_id)
+        if workspace is None:
+            raise HTTPException(status_code=404, detail=f"Editor workspace not found: {workspace_id}")
+        prefab_raw, prefab_name, prefab_source_kind = _load_prefab_raw_for_placement(
+            state,
+            prefab_id=payload.prefab_id,
+            path=payload.path,
+        )
+        try:
+            response = workspace.place_prefab(
+                prefab_raw,
+                construct_index=payload.construct_index,
+                position=payload.position,
+                yaw=payload.yaw,
+                rotation_index=payload.rotation_index,
+                mirror_x=payload.mirror_x,
+                mode=payload.mode,
+                collision_mode=payload.collision_mode,
+                preserve_block_data=payload.preserve_block_data,
+                prefab_name=prefab_name,
+                source_kind=prefab_source_kind,
+                include_instances=payload.include_instances,
+                response_mode=payload.response_mode,
+            )
+        except (PrefabStampError, ValueError, IndexError, TypeError, OverflowError, RecursionError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {**response, "source_kind": state.get_workspace_source_kind(workspace_id)}
+
+    @app.post("/api/blueprints/{blueprint_id}/optimize-beams")
+    def blueprint_optimize_beams(
+        blueprint_id: str,
+        payload: OptimizeBeamsRequest = Body(default_factory=OptimizeBeamsRequest),
+    ) -> dict[str, Any]:
+        loaded = state.get_blueprint_strict(blueprint_id)
+        if loaded is None:
+            raise HTTPException(status_code=404, detail=f"Blueprint not loaded: {blueprint_id}")
+        ci, region_min, region_max, preserve_paint, apply_flag = _parse_optimize_beams_request(payload)
+        if apply_flag:
+            raise HTTPException(
+                status_code=400,
+                detail="Cannot apply beam optimization to a read-only blueprint; open an editor workspace first.",
+            )
+        try:
+            catalog = state.get_catalog()
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=500, detail=f"Catalog error: {exc}") from exc
+        try:
+            plan = plan_beam_consolidation(
+                loaded,
+                catalog,
+                construct_index=ci,
+                region_min=region_min,
+                region_max=region_max,
+                preserve_paint=preserve_paint,
+            )
+        except (BeamOptimizeError, ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"applied": False, "plan": plan, "workspace": None}
+
+    @app.post("/api/editor/{workspace_id}/optimize-beams")
+    def editor_optimize_beams(
+        workspace_id: str,
+        payload: OptimizeBeamsRequest = Body(default_factory=OptimizeBeamsRequest),
+    ) -> dict[str, Any]:
+        workspace = state.get_workspace(workspace_id)
+        if workspace is None:
+            raise HTTPException(status_code=404, detail=f"Editor workspace not found: {workspace_id}")
+        ci, region_min, region_max, preserve_paint, apply_flag = _parse_optimize_beams_request(payload)
+        try:
+            loaded, slot_map, expected_rev = workspace.current_loaded_slot_map_and_revision(ci)
+            plan = plan_beam_consolidation(
+                loaded,
+                workspace.catalog,
+                construct_index=ci,
+                region_min=region_min,
+                region_max=region_max,
+                preserve_paint=preserve_paint,
+                slot_indices=slot_map,
+            )
+        except (BeamOptimizeError, ValueError, TypeError, IndexError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if apply_flag and plan["removed_unit_count"] > 0:
+            delete_slot_indices = plan["delete_slot_indices"]
+            place_blocks = [
+                blk
+                for op in plan["ops"]
+                if op.get("type") == "place_blocks"
+                for blk in op.get("blocks", ())
+            ]
+            saved_blocks = plan["removed_unit_count"] - plan["placed_beam_count"]
+            op_cap = max(MAX_OPS_BLOCKS_PER_CALL, len(slot_map) if slot_map is not None else 0)
+            try:
+                ws_resp = workspace.apply_atomic_block_ops(
+                    ci,
+                    op_type="optimize_beams",
+                    label=f"Optimize beams (-{saved_blocks} blocks)",
+                    delete_slot_indices=delete_slot_indices,
+                    place_blocks=place_blocks,
+                    include_instances=payload.include_instances,
+                    response_mode=payload.response_mode,
+                    max_blocks=op_cap,
+                    expected_revision=expected_rev,
+                )
+            except WorkspaceRevisionConflictError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except (ValueError, IndexError, TypeError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return {
+                "applied": True,
+                "plan": plan,
+                "workspace": {
+                    **ws_resp,
+                    "source_kind": state.get_workspace_source_kind(workspace_id),
+                },
+            }
+        return {"applied": False, "plan": plan, "workspace": None}
+
     @app.post("/api/editor/{workspace_id}/undo", response_model=EditorWorkspaceResponse)
     def editor_undo(
         workspace_id: str,
@@ -2345,6 +2950,239 @@ def create_app(settings: Settings | None = None, catalog: Catalog | None = None)
         if payload.include_instances:
             return loaded_lint.scene
         return strip_lint_instances(loaded_lint.scene)
+
+    def _run_symmetry_audit(
+        loaded: LoadedBlueprint,
+        catalog: Catalog,
+        payload: SymmetryAuditRequest,
+        *,
+        slot_indices: list[int] | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(payload.generate_sync_plan, bool):
+            raise HTTPException(status_code=400, detail="generate_sync_plan must be a boolean.")
+        if not isinstance(payload.source_side, str) or payload.source_side.strip().lower() not in (
+            "positive",
+            "negative",
+        ):
+            raise HTTPException(status_code=400, detail="source_side must be 'positive' or 'negative'.")
+        try:
+            audit = audit_construct_symmetry(
+                loaded,
+                catalog,
+                construct_index=payload.construct_index,
+                plane_x=payload.plane_x,
+                region=payload.region,
+                check_color=payload.check_color,
+                include_decorations=payload.include_decorations,
+                slot_indices=slot_indices,
+            )
+            if payload.generate_sync_plan:
+                plan = plan_mirror_sync(
+                    loaded,
+                    catalog,
+                    construct_index=payload.construct_index,
+                    plane_x=payload.plane_x,
+                    source_side=payload.source_side,
+                    region=payload.region,
+                    include_color=payload.include_color,
+                    include_decorations=payload.include_decorations,
+                    raw_blueprint=getattr(loaded, "raw_data", None),
+                    slot_indices=slot_indices,
+                )
+                audit = {**audit, "sync_plan": plan}
+        except (SymmetryError, ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return audit
+
+    @app.post("/api/blueprints/{blueprint_id}/symmetry/audit")
+    def blueprint_symmetry_audit(
+        blueprint_id: str,
+        payload: SymmetryAuditRequest = Body(default_factory=SymmetryAuditRequest),
+    ) -> dict[str, Any]:
+        loaded = state.get_blueprint_strict(blueprint_id)
+        if loaded is None:
+            raise HTTPException(status_code=404, detail=f"Blueprint not loaded: {blueprint_id}")
+        try:
+            catalog = state.get_catalog()
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=500, detail=f"Catalog error: {exc}") from exc
+        return _run_symmetry_audit(loaded, catalog, payload)
+
+    @app.post("/api/editor/{workspace_id}/symmetry/audit")
+    def editor_symmetry_audit(
+        workspace_id: str,
+        payload: SymmetryAuditRequest = Body(default_factory=SymmetryAuditRequest),
+    ) -> dict[str, Any]:
+        workspace = state.get_workspace(workspace_id)
+        if workspace is None:
+            raise HTTPException(status_code=404, detail=f"Editor workspace not found: {workspace_id}")
+        ci = _normalize_symmetry_construct_index(payload.construct_index)
+        try:
+            loaded, slot_map = workspace.current_loaded_and_slot_map(ci)
+        except (ValueError, TypeError, IndexError) as exc:
+            raise HTTPException(status_code=400, detail=f"Workspace load failed: {exc}") from exc
+        return _run_symmetry_audit(loaded, workspace.catalog, payload, slot_indices=slot_map)
+
+    @app.post("/api/editor/{workspace_id}/symmetry/sync")
+    def editor_symmetry_sync(
+        workspace_id: str,
+        payload: SymmetrySyncRequest = Body(default_factory=SymmetrySyncRequest),
+    ) -> dict[str, Any]:
+        workspace = state.get_workspace(workspace_id)
+        if workspace is None:
+            raise HTTPException(status_code=404, detail=f"Editor workspace not found: {workspace_id}")
+        ci = _normalize_symmetry_construct_index(payload.construct_index)
+        try:
+            loaded, slot_map, expected_rev = workspace.current_loaded_slot_map_and_revision(ci)
+            sync_plan = plan_mirror_sync(
+                loaded,
+                workspace.catalog,
+                construct_index=ci,
+                plane_x=payload.plane_x,
+                source_side=payload.source_side,
+                region=payload.region,
+                include_color=payload.include_color,
+                include_decorations=payload.include_decorations,
+                raw_blueprint=getattr(loaded, "raw_data", None),
+                slot_indices=slot_map,
+            )
+        except (SymmetryError, ValueError, TypeError, IndexError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        delete_slot_indices = [
+            idx
+            for op in sync_plan.get("ops", ())
+            if op.get("type") == "delete_blocks"
+            for idx in op.get("block_indices", ())
+        ]
+        place_blocks = [
+            blk
+            for op in sync_plan.get("ops", ())
+            if op.get("type") == "place_blocks"
+            for blk in op.get("blocks", ())
+        ]
+        if not delete_slot_indices and not place_blocks:
+            return {"applied": False, "sync_plan": sync_plan, "workspace": None}
+
+        warning: str | None = None
+        bd_warn = int(sync_plan.get("block_data_warning_count") or 0)
+        if bd_warn > 0:
+            warning = sync_plan.get("block_data_note") or (
+                f"{bd_warn} affected block(s) carry non-empty BlockData; "
+                "mirrored placements do not copy binary BlockData and may need re-linking in-game."
+            )
+        target_side = "negative" if sync_plan["source_side"] == "positive" else "positive"
+        label = (
+            f"Mirror sync ({sync_plan['source_side']} -> {target_side} at X={sync_plan['plane_x']:g}: "
+            f"-{len(delete_slot_indices)}/+{len(place_blocks)})"
+        )
+        op_cap = max(MAX_OPS_BLOCKS_PER_CALL, len(slot_map) if slot_map is not None else 0)
+        try:
+            ws_resp = workspace.apply_atomic_block_ops(
+                ci,
+                op_type="mirror_sync",
+                label=label,
+                delete_slot_indices=delete_slot_indices,
+                place_blocks=place_blocks,
+                warning=warning,
+                include_instances=payload.include_instances,
+                response_mode=payload.response_mode,
+                max_blocks=op_cap,
+                expected_revision=expected_rev,
+            )
+        except WorkspaceRevisionConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (ValueError, IndexError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "applied": True,
+            "sync_plan": sync_plan,
+            "workspace": {
+                **ws_resp,
+                "source_kind": state.get_workspace_source_kind(workspace_id),
+            },
+        }
+
+    def _run_turret_sweep(loaded: LoadedBlueprint, payload: TurretSweepRequest) -> dict[str, Any]:
+        try:
+            return check_turret_sweep(
+                loaded,
+                construct_index=payload.construct_index,  # type: ignore[arg-type]
+                min_angle_deg=payload.min_angle_deg,
+                max_angle_deg=payload.max_angle_deg,
+                step_deg=payload.step_deg,
+                axis=tuple(payload.axis),  # type: ignore[arg-type]
+                include_descendants=payload.include_descendants,
+                include_siblings=payload.include_siblings,
+                mount_clearance_radius_m=payload.mount_clearance_radius_m,
+                include_decorations=payload.include_decorations,
+            )
+        except TurretSweepError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/blueprints/{blueprint_id}/turret-sweep")
+    def blueprint_turret_sweep(blueprint_id: str, payload: TurretSweepRequest) -> dict[str, Any]:
+        loaded = state.get_blueprint_strict(blueprint_id)
+        if loaded is None:
+            raise HTTPException(status_code=404, detail=f"Blueprint not loaded: {blueprint_id}")
+        return _run_turret_sweep(loaded, payload)
+
+    @app.post("/api/editor/{workspace_id}/turret-sweep")
+    def editor_turret_sweep(workspace_id: str, payload: TurretSweepRequest) -> dict[str, Any]:
+        workspace = state.get_workspace(workspace_id)
+        if workspace is None:
+            raise HTTPException(status_code=404, detail=f"Editor workspace not found: {workspace_id}")
+        return _run_turret_sweep(workspace.current_loaded, payload)
+
+    def _run_armor_raytrace(loaded: LoadedBlueprint, payload: ArmorRaytraceRequest) -> dict[str, Any]:
+        try:
+            if payload.mode not in ("single", "broadside"):
+                raise ArmorRaytraceError("mode must be 'single' or 'broadside'")
+            if payload.mode == "single":
+                if payload.origin is None or payload.direction is None:
+                    raise ArmorRaytraceError("single mode requires origin and direction")
+                return raytrace_armor(
+                    loaded,
+                    origin=payload.origin,
+                    direction=payload.direction,
+                    max_distance=payload.max_distance,
+                    include_subconstructs=payload.include_subconstructs,
+                    include_decorations=payload.include_decorations,
+                )
+            return sweep_broadside_armor(
+                loaded,
+                azimuth_deg=payload.azimuth_deg,
+                elevation_deg=payload.elevation_deg,
+                target_roles=payload.target_roles,
+                grid_step=payload.grid_step,
+                max_rays=payload.max_rays,
+                include_subconstructs=payload.include_subconstructs,
+                include_decorations=payload.include_decorations,
+            )
+        except ArmorRaytraceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/blueprints/{blueprint_id}/armor-raytrace")
+    def blueprint_armor_raytrace(
+        blueprint_id: str,
+        payload: ArmorRaytraceRequest = Body(default_factory=ArmorRaytraceRequest),
+    ) -> dict[str, Any]:
+        loaded = state.get_blueprint_strict(blueprint_id)
+        if loaded is None:
+            raise HTTPException(status_code=404, detail=f"Blueprint not loaded: {blueprint_id}")
+        return _run_armor_raytrace(loaded, payload)
+
+    @app.post("/api/editor/{workspace_id}/armor-raytrace")
+    def editor_armor_raytrace(
+        workspace_id: str,
+        payload: ArmorRaytraceRequest = Body(default_factory=ArmorRaytraceRequest),
+    ) -> dict[str, Any]:
+        workspace = state.get_workspace(workspace_id)
+        if workspace is None:
+            raise HTTPException(status_code=404, detail=f"Editor workspace not found: {workspace_id}")
+        return _run_armor_raytrace(workspace.current_loaded, payload)
 
     @app.get("/api/editor/{workspace_id}/export")
     def editor_export(workspace_id: str, filename: str | None = None) -> Response:

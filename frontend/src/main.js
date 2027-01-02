@@ -1,7 +1,10 @@
 import "./styles.css";
 import {
   applyEditorOp,
+  auditSymmetryWorkspace,
   clearMeshCache,
+  createPrefab,
+  deletePrefab,
   diffEditorWorkspace,
   fetchMeshBatch,
   getBlockDetail,
@@ -11,18 +14,27 @@ import {
   getEditorExportUrl,
   getEditorWorkspace,
   getLintBlockDetail,
+  getPrefabDownloadUrl,
+  inspectPrefab,
   lintEditorWorkspace,
   listBlueprints,
+  listPrefabs,
   loadBlueprintByPath,
+  loadBlueprintByPrefabId,
   openEditorWorkspace,
+  optimizeBeamsWorkspace,
+  placePrefab,
   rebuildCatalog,
   redoEditorWorkspace,
   runBlueprintDiff,
   runBlueprintLint,
   saveEditorCopy,
+  syncSymmetryWorkspace,
   undoEditorWorkspace,
   uploadBlueprintFile,
+  uploadPrefab,
 } from "./api.js";
+import { DEFAULT_CUTAWAY_STATE, normalizeCutawayConfig } from "./cutaway.js";
 import {
   ACTION_META_BY_ID,
   ControlSchemeManager,
@@ -42,8 +54,8 @@ import {
   buildWorkspaceDiffCacheKey,
   buildWorkspaceLintCacheKey,
 } from "./session.js";
-import { Slicer } from "./slicer.js";
-import { UIController } from "./ui.js";
+import { Slicer, computeCutawayAxisRange } from "./slicer.js";
+import { UIController, normalizePrefabCatalogResponse } from "./ui.js";
 import { Viewport, rotateBlr90 } from "./viewport.js";
 
 function $(id) {
@@ -117,6 +129,8 @@ const dom = {
   btnSelBoxHollow: $("btn-sel-box-hollow"),
   btnSelBoxDelete: $("btn-sel-box-delete"),
   btnSelBoxPaint: $("btn-sel-box-paint"),
+  btnSelBoxSavePrefab: $("btn-sel-box-save-prefab"),
+  btnSelBoxOptimize: $("btn-sel-box-optimize"),
   btnSelBoxDiscard: $("btn-sel-box-discard"),
   btnFpsLook: $("btn-fps-look"),
   btnControls: $("btn-controls"),
@@ -184,10 +198,23 @@ const dom = {
   btnEditOpen: $("btn-edit-open"),
   btnEditBlank: $("btn-edit-blank"),
   editConstructSelect: $("edit-construct-select"),
+  btnExportSubobject: $("btn-export-subobject"),
+  btnOpenPrefabLibrary: $("btn-open-prefab-library"),
+  btnInspectPrefabLibrary: $("btn-inspect-prefab-library"),
   editStatusPill: $("edit-status-pill"),
   btnEditUndo: $("btn-edit-undo"),
   btnEditRedo: $("btn-edit-redo"),
   editToolSelect: $("edit-tool-select"),
+  prefabStampControls: $("prefab-stamp-controls"),
+  stampPrefabName: $("stamp-prefab-name"),
+  stampYawSelect: $("stamp-yaw-select"),
+  btnStampYawCcw: $("btn-stamp-yaw-ccw"),
+  btnStampYawCw: $("btn-stamp-yaw-cw"),
+  stampMirrorX: $("stamp-mirror-x"),
+  stampModeSelect: $("stamp-mode-select"),
+  stampCollisionSelect: $("stamp-collision-select"),
+  btnStampChangePrefab: $("btn-stamp-change-prefab"),
+  btnStampExit: $("btn-stamp-exit"),
   editOverwrite: $("edit-overwrite"),
   editRotationLabel: $("edit-rotation-label"),
   btnRotYawCcw: $("btn-rot-yaw-ccw"),
@@ -235,6 +262,24 @@ const dom = {
   editRefitTo: $("edit-refit-to"),
   editRefitUseBox: $("edit-refit-use-box"),
   btnEditRefit: $("btn-edit-refit"),
+  optBeamsSection: $("opt-beams-section"),
+  optBeamsPreservePaint: $("opt-beams-preserve-paint"),
+  optBeamsUseBox: $("opt-beams-use-box"),
+  optBeamsUseBoxLabel: $("opt-beams-use-box-label"),
+  btnOptBeamsPreview: $("btn-opt-beams-preview"),
+  btnOptBeamsApply: $("btn-opt-beams-apply"),
+  optBeamsSummary: $("opt-beams-summary"),
+  symAuditSection: $("sym-audit-section"),
+  symPlaneX: $("sym-plane-x"),
+  btnSymAutoPlane: $("btn-sym-auto-plane"),
+  symSourceSide: $("sym-source-side"),
+  symCheckColor: $("sym-check-color"),
+  symUseBox: $("sym-use-box"),
+  btnSymAudit: $("btn-sym-audit"),
+  btnSymSync: $("btn-sym-sync"),
+  btnSymClearOverlay: $("btn-sym-clear-overlay"),
+  symAuditSummary: $("sym-audit-summary"),
+  symFindingsList: $("sym-findings-list"),
   btnEditPreviewDiff: $("btn-edit-preview-diff"),
   btnEditPreviewLint: $("btn-edit-preview-lint"),
   editExportFilename: $("edit-export-filename"),
@@ -251,6 +296,30 @@ const dom = {
   sessionConfirmMessage: $("session-confirm-message"),
   btnSessionConfirmCancel: $("btn-session-confirm-cancel"),
   btnSessionConfirmDiscard: $("btn-session-confirm-discard"),
+  prefabLibraryModal: $("prefab-library-modal"),
+  prefabLibraryBackdrop: $("prefab-library-backdrop"),
+  btnPrefabLibraryClose: $("btn-prefab-library-close"),
+  prefabLibrarySearch: $("prefab-library-search"),
+  btnPrefabUpload: $("btn-prefab-upload"),
+  prefabUploadInput: $("prefab-upload-input"),
+  prefabLibraryCount: $("prefab-library-count"),
+  prefabLibraryTabs: $("prefab-library-tabs"),
+  prefabLibraryStatus: $("prefab-library-status"),
+  prefabLibraryList: $("prefab-library-list"),
+  prefabSaveModal: $("prefab-save-modal"),
+  prefabSaveBackdrop: $("prefab-save-backdrop"),
+  prefabSaveKicker: $("prefab-save-kicker"),
+  prefabSaveTitle: $("prefab-save-title"),
+  btnPrefabSaveClose: $("btn-prefab-save-close"),
+  prefabSaveContext: $("prefab-save-context"),
+  prefabSaveName: $("prefab-save-name"),
+  prefabSaveTarget: $("prefab-save-target"),
+  prefabSaveColorMode: $("prefab-save-color-mode"),
+  prefabSaveChildrenRow: $("prefab-save-children-row"),
+  prefabSaveIncludeChildren: $("prefab-save-include-children"),
+  prefabSaveFeedback: $("prefab-save-feedback"),
+  btnPrefabSaveCancel: $("btn-prefab-save-cancel"),
+  btnPrefabSaveConfirm: $("btn-prefab-save-confirm"),
   dropZone: $("drop-zone"),
   fileInput: $("file-input"),
   blueprintSearch: $("blueprint-search"),
@@ -267,6 +336,13 @@ const dom = {
   sliceValue: $("slice-value"),
   btnSlicePrev: $("btn-slice-prev"),
   btnSliceNext: $("btn-slice-next"),
+  cutawayRow: document.querySelector(".cutaway-row"),
+  cutawayEnabled: $("cutaway-enabled"),
+  cutawayAxisSelect: $("cutaway-axis-select"),
+  btnCutawayFlip: $("btn-cutaway-flip"),
+  cutawaySlider: $("cutaway-slider"),
+  cutawayValueInput: $("cutaway-value-input"),
+  btnCutawayReset: $("btn-cutaway-reset"),
   inspectorEmpty: $("inspector-empty"),
   inspectorContent: $("inspector-content"),
   sidebarLeft: document.querySelector(".sidebar-left"),
@@ -385,6 +461,37 @@ const state = {
   sessionConfirmOpen: false,
   sessionConfirmResolve: null,
   lightingPopoverOpen: false,
+  // D21: 3D Live Section Cutaway
+  cutaway: { ...DEFAULT_CUTAWAY_STATE },
+  cutawayBoundsMin: null,
+  cutawayBoundsMax: null,
+  cutawayRange: { min: -50, max: 50, center: 0 },
+  // D20 Part 4: Prefab Library, Stamp Mode & Save Modal
+  prefabLibraryOpen: false,
+  prefabLibraryEntries: [],
+  prefabLibraryDirty: true,
+  prefabLibraryLoading: false,
+  prefabLibraryTab: "all",
+  prefabLibraryQuery: "",
+  prefabLibrarySeq: 0,
+  stampSelectSeq: 0,
+  activeStampPrefab: null, // { entry, preview, summary }
+  stampYaw: 0,
+  stampMirrorX: false,
+  stampMode: dom.stampModeSelect?.value || "auto",
+  stampCollisionMode: dom.stampCollisionSelect?.value || "error",
+  prefabSaveOpen: false,
+  prefabSaveContext: null,
+  prefabSaveBusy: false,
+  // D21: Beam Consolidator
+  beamOptPlan: null,
+  beamOptBusy: false,
+  beamOptSeq: 0,
+  // D21: Symmetry Audit & Mirror Sync
+  symAuditResult: null,
+  symOverlayActive: false,
+  symBusy: false,
+  symSeq: 0,
 };
 
 const controlsManager = new ControlSchemeManager();
@@ -815,7 +922,11 @@ function syncSelectionBoxPanel() {
       dom.btnMobileBoxActions.textContent = `Box ${box.size[0]}×${box.size[1]}×${box.size[2]} · Actions`;
     }
   }
-  if (!visible) return;
+  if (!visible) {
+    syncBoxDependentEditToggles();
+    return;
+  }
+  syncBoxDependentEditToggles();
 
   if (dom.selBoxDims) {
     dom.selBoxDims.textContent = `${box.size[0]}×${box.size[1]}×${box.size[2]}`;
@@ -854,6 +965,31 @@ function syncSelectionBoxPanel() {
   if (dom.btnSelBoxHollow) dom.btnSelBoxHollow.disabled = !hasBlock;
   if (dom.btnSelBoxDelete) dom.btnSelBoxDelete.disabled = blockCount === 0;
   if (dom.btnSelBoxPaint) dom.btnSelBoxPaint.disabled = blockCount === 0;
+  if (dom.btnSelBoxSavePrefab) dom.btnSelBoxSavePrefab.disabled = blockCount === 0;
+  if (dom.btnSelBoxOptimize) dom.btnSelBoxOptimize.disabled = blockCount === 0;
+
+  if (dom.optBeamsUseBoxLabel) {
+    dom.optBeamsUseBoxLabel.textContent = `Selection box only (${box.size[0]}×${box.size[1]}×${box.size[2]})`;
+  }
+}
+
+function syncBoxDependentEditToggles() {
+  const box = getActiveNormalizedSelectionBox();
+  if (dom.optBeamsUseBox) {
+    dom.optBeamsUseBox.disabled = !box;
+    if (!box) {
+      dom.optBeamsUseBox.checked = false;
+    }
+  }
+  if (dom.optBeamsUseBoxLabel && !box) {
+    dom.optBeamsUseBoxLabel.textContent = "Selection box only";
+  }
+  if (dom.symUseBox) {
+    dom.symUseBox.disabled = !box;
+    if (!box) {
+      dom.symUseBox.checked = false;
+    }
+  }
 }
 
 function discardSelectionBox({ silent = false } = {}) {
@@ -1159,6 +1295,12 @@ function syncModeChrome() {
     viewport.exitBuildPointerLock();
     buildModeManager.setBuildLockActive(false);
     viewport.applyBuildModeConfig({ buildLockActive: false });
+    if (state.symOverlayActive) {
+      clearSymmetryOverlayAndState();
+    }
+    if (state.prefabSaveOpen) {
+      closePrefabSaveModal();
+    }
   }
   syncBuildLockUi();
   syncSelectionBoxPanel();
@@ -1235,6 +1377,7 @@ function setActiveEditTool(tool) {
     "box_hollow",
     "box_delete",
     "paint",
+    "stamp",
   ]);
   if (!validTools.has(tool)) return;
   const prevTool = state.editTool;
@@ -1251,8 +1394,12 @@ function setActiveEditTool(tool) {
     ui.setEditRegionFeedback("");
     syncEditChrome(false);
   }
+  syncStampUi();
   syncViewportEditConfig();
   refreshControlsUi();
+  if (tool === "stamp" && !state.activeStampPrefab && !state.prefabLibraryOpen) {
+    openPrefabLibraryModal();
+  }
 }
 
 function setEditMirrorState({ enabled = null, axis = null, plane = null } = {}) {
@@ -1278,6 +1425,13 @@ function setEditMirrorState({ enabled = null, axis = null, plane = null } = {}) 
 }
 
 function resetEditRotation() {
+  if (state.editTool === "stamp") {
+    state.stampYaw = 0;
+    syncStampUi();
+    syncViewportEditConfig();
+    ui.setStatus("Stamp yaw reset to 0°.", "info");
+    return;
+  }
   state.editRotationIndex = 0;
   syncEditChrome(false);
   syncViewportEditConfig();
@@ -1620,7 +1774,48 @@ function syncViewportEditConfig() {
     mirror: getEditMirrorPayload(),
     boxCornerA: state.editBoxCornerA,
     boxCornerB: state.editBoxCornerB,
+    activePrefab: state.activeStampPrefab?.preview || null,
+    stampYaw: state.stampYaw,
+    stampMirrorX: state.stampMirrorX,
   });
+}
+
+function syncExportSubobjectButton() {
+  if (!dom.btnExportSubobject) return;
+  const canExport =
+    Boolean(state.activeWorkspace?.workspace_id) &&
+    Number(state.editActiveConstructIndex) > 0;
+  dom.btnExportSubobject.disabled = !canExport;
+  dom.btnExportSubobject.title = canExport
+    ? "Export the selected sub-construct as a reusable subobject"
+    : "Select a sub-construct (construct index > 0) to export it as a subobject";
+}
+
+function syncStampUi() {
+  const isStamp = state.editTool === "stamp";
+  if (dom.prefabStampControls) {
+    dom.prefabStampControls.classList.toggle("hidden", !isStamp);
+  }
+  if (dom.stampPrefabName) {
+    const label =
+      state.activeStampPrefab?.preview?.name ||
+      state.activeStampPrefab?.entry?.name ||
+      "None selected";
+    dom.stampPrefabName.textContent = label;
+    dom.stampPrefabName.title = label;
+  }
+  if (dom.stampYawSelect) {
+    dom.stampYawSelect.value = String(state.stampYaw);
+  }
+  if (dom.stampMirrorX) {
+    dom.stampMirrorX.checked = Boolean(state.stampMirrorX);
+  }
+  if (dom.stampModeSelect) {
+    dom.stampModeSelect.value = state.stampMode;
+  }
+  if (dom.stampCollisionSelect) {
+    dom.stampCollisionSelect.value = state.stampCollisionMode;
+  }
 }
 
 function syncEditChrome(forceFilename = false) {
@@ -1630,6 +1825,8 @@ function syncEditChrome(forceFilename = false) {
     boxCornerB: state.editBoxCornerB,
     forceFilename,
   });
+  syncExportSubobjectButton();
+  syncStampUi();
   syncSelectionBoxPanel();
 }
 
@@ -2027,6 +2224,15 @@ function closeBlockPickerModal() {
 }
 
 function rotateEditSelection(axis, steps) {
+  if (state.editTool === "stamp") {
+    if (axis === "y") {
+      state.stampYaw = (((state.stampYaw + steps) % 4) + 4) % 4;
+      syncStampUi();
+      syncViewportEditConfig();
+      ui.setStatus(`Stamp yaw rotated to ${state.stampYaw * 90}°.`, "info");
+    }
+    return;
+  }
   state.editRotationIndex = rotateBlr90(state.editRotationIndex, axis, steps);
   syncEditChrome(false);
   syncViewportEditConfig();
@@ -2145,6 +2351,9 @@ function refreshVisibilityAndMetrics() {
 }
 
 function handleSliceChange() {
+  if (slicer.isOrtho2D() && state.cutaway.enabled) {
+    setCutawayState({ enabled: false }, { silentStatus: true });
+  }
   refreshVisibilityAndMetrics();
   if (viewport.getCameraMode() === "ortho2d") {
     viewport.exitBuildPointerLock();
@@ -2153,6 +2362,990 @@ function handleSliceChange() {
   }
   syncLightingUi();
   syncBuildLockUi();
+}
+
+// --- D21: 3D Live Section Cutaway ---
+
+function syncCutawayUi() {
+  const cfg = state.cutaway;
+  const range = state.cutawayRange;
+  if (dom.cutawayEnabled) {
+    dom.cutawayEnabled.checked = Boolean(cfg.enabled);
+  }
+  if (dom.cutawayAxisSelect) {
+    dom.cutawayAxisSelect.value = cfg.axis;
+  }
+  if (dom.btnCutawayFlip) {
+    dom.btnCutawayFlip.textContent = cfg.flip ? ">=" : "<=";
+    dom.btnCutawayFlip.classList.toggle("active", Boolean(cfg.flip));
+    dom.btnCutawayFlip.setAttribute("aria-pressed", cfg.flip ? "true" : "false");
+    dom.btnCutawayFlip.title = cfg.flip
+      ? `Keeping ${cfg.axis.toUpperCase()} >= ${cfg.value}m (click to flip)`
+      : `Keeping ${cfg.axis.toUpperCase()} <= ${cfg.value}m (click to flip)`;
+  }
+  if (dom.cutawaySlider) {
+    dom.cutawaySlider.min = String(range.min);
+    dom.cutawaySlider.max = String(range.max);
+    dom.cutawaySlider.step = "0.5";
+    dom.cutawaySlider.value = String(cfg.value);
+  }
+  if (dom.cutawayValueInput && document.activeElement !== dom.cutawayValueInput) {
+    dom.cutawayValueInput.value = String(cfg.value);
+  }
+  const cutawayRow =
+    dom.cutawayRow || dom.cutawayEnabled?.closest?.(".cutaway-row") || null;
+  if (cutawayRow) {
+    cutawayRow.classList.toggle("cutaway-inactive", !cfg.enabled);
+  }
+  syncViewportOverlayOffsets();
+}
+
+function updateCutawayBounds(boundsMin, boundsMax, { recenter = false } = {}) {
+  state.cutawayBoundsMin = Array.isArray(boundsMin) ? boundsMin.slice(0, 3) : null;
+  state.cutawayBoundsMax = Array.isArray(boundsMax) ? boundsMax.slice(0, 3) : null;
+  const range = computeCutawayAxisRange(
+    state.cutawayBoundsMin,
+    state.cutawayBoundsMax,
+    state.cutaway.axis
+  );
+  state.cutawayRange = range;
+  let nextVal = state.cutaway.value;
+  if (recenter || !Number.isFinite(nextVal)) {
+    nextVal = range.center;
+  } else {
+    nextVal = Math.max(range.min, Math.min(range.max, nextVal));
+  }
+  state.cutaway = normalizeCutawayConfig({
+    ...state.cutaway,
+    value: nextVal === 0 ? 0 : nextVal,
+  });
+  syncCutawayUi();
+  viewport.setCutawayConfig(state.cutaway);
+}
+
+function setCutawayState(patch = {}, { recenter = false, silentStatus = false } = {}) {
+  const prevAxis = state.cutaway.axis;
+  const merged = normalizeCutawayConfig({ ...state.cutaway, ...patch });
+  const axisChanged = merged.axis !== prevAxis;
+  if (axisChanged) {
+    state.cutawayRange = computeCutawayAxisRange(
+      state.cutawayBoundsMin,
+      state.cutawayBoundsMax,
+      merged.axis
+    );
+  }
+  const range = state.cutawayRange;
+  let clampedVal = merged.value;
+  if (recenter || axisChanged) {
+    clampedVal = range.center;
+  } else if (Number.isFinite(clampedVal)) {
+    clampedVal = Math.max(range.min, Math.min(range.max, clampedVal));
+  } else {
+    clampedVal = range.center;
+  }
+  merged.value = clampedVal === 0 ? 0 : clampedVal;
+
+  if (merged.enabled && slicer.isOrtho2D()) {
+    slicer.setEnabled(false);
+  }
+
+  state.cutaway = merged;
+  syncCutawayUi();
+  viewport.setCutawayConfig(merged);
+  if (!silentStatus) {
+    if (merged.enabled) {
+      ui.setStatus(
+        `3D Cutaway: keep ${merged.axis.toUpperCase()} ${merged.flip ? ">=" : "<="} ${merged.value} m`,
+        "info"
+      );
+    } else {
+      ui.setStatus("3D Cutaway disabled.", "info");
+    }
+  }
+}
+
+function resetCutaway() {
+  state.cutawayRange = computeCutawayAxisRange(
+    state.cutawayBoundsMin,
+    state.cutawayBoundsMax,
+    DEFAULT_CUTAWAY_STATE.axis
+  );
+  state.cutaway = normalizeCutawayConfig({
+    ...DEFAULT_CUTAWAY_STATE,
+    value: state.cutawayRange.center,
+  });
+  syncCutawayUi();
+  viewport.setCutawayConfig(state.cutaway);
+  ui.setStatus("3D Cutaway reset.", "info");
+}
+
+// --- D20 Part 4: Prefab Library, Stamp Mode & Save Modal ---
+
+function exitStampMode({ silent = false } = {}) {
+  const wasStamp = state.editTool === "stamp" || Boolean(state.activeStampPrefab);
+  state.activeStampPrefab = null;
+  viewport.setPrefabGhostData(null);
+  if (state.editTool === "stamp") {
+    state.editTool = "place";
+    if (dom.editToolSelect) dom.editToolSelect.value = "place";
+  }
+  syncStampUi();
+  syncViewportEditConfig();
+  refreshControlsUi();
+  if (wasStamp && !silent) {
+    ui.setStatus("Exited Stamp Prefab mode.", "info");
+  }
+}
+
+function renderOpenPrefabLibrary() {
+  if (!state.prefabLibraryOpen) return;
+  const canStamp =
+    state.appMode === "edit" && Boolean(state.activeWorkspace?.workspace_id);
+  ui.renderPrefabLibrary({
+    entries: state.prefabLibraryEntries,
+    tab: state.prefabLibraryTab,
+    query: state.prefabLibraryQuery,
+    loading: state.prefabLibraryLoading,
+    canStamp,
+    onStamp: handleStampSelectFromLibrary,
+    onOpen: handleOpenPrefabFromLibrary,
+    onDownload: handleDownloadSessionPrefab,
+    onDelete: handleDeleteSessionPrefab,
+  });
+}
+
+async function loadPrefabLibrary({ force = false } = {}) {
+  if (!force && !state.prefabLibraryDirty && state.prefabLibraryEntries.length > 0) {
+    renderOpenPrefabLibrary();
+    return;
+  }
+  state.prefabLibrarySeq += 1;
+  const seq = state.prefabLibrarySeq;
+  state.prefabLibraryLoading = true;
+  renderOpenPrefabLibrary();
+  try {
+    const raw = await listPrefabs();
+    if (seq !== state.prefabLibrarySeq) return;
+    state.prefabLibraryEntries = normalizePrefabCatalogResponse(raw);
+    state.prefabLibraryDirty = false;
+    state.prefabLibraryLoading = false;
+    renderOpenPrefabLibrary();
+  } catch (err) {
+    if (seq !== state.prefabLibrarySeq) return;
+    state.prefabLibraryLoading = false;
+    renderOpenPrefabLibrary();
+    ui.setPrefabLibraryStatus(
+      `Failed to load prefab library: ${err?.message || err}`,
+      "error"
+    );
+  }
+}
+
+function openPrefabLibraryModal({ tab = null } = {}) {
+  if (state.controlsModalOpen) closeControlsModal();
+  if (state.blockPickerOpen) closeBlockPickerModal();
+  if (state.prefabSaveOpen) closePrefabSaveModal();
+  if (typeof tab === "string" && tab) {
+    state.prefabLibraryTab = tab;
+  }
+  state.prefabLibraryOpen = true;
+  viewport.clearFlyKeys();
+  viewport.cancelEditStroke();
+  viewport.exitBuildPointerLock();
+  dom.prefabLibraryModal?.classList.remove("hidden");
+  ui.setPrefabLibraryStatus("");
+  if (dom.prefabLibrarySearch) {
+    dom.prefabLibrarySearch.value = state.prefabLibraryQuery;
+  }
+  loadPrefabLibrary({ force: state.prefabLibraryDirty });
+  setTimeout(() => {
+    if (state.prefabLibraryOpen) {
+      dom.prefabLibrarySearch?.focus();
+    }
+  }, 0);
+}
+
+function closePrefabLibraryModal() {
+  state.prefabLibraryOpen = false;
+  dom.prefabLibraryModal?.classList.add("hidden");
+}
+
+async function handleStampSelectFromLibrary(entry) {
+  if (!entry) return;
+  if (state.appMode !== "edit" || !state.activeWorkspace?.workspace_id) {
+    ui.setPrefabLibraryStatus(
+      "Open an editable workspace in Edit (CAD) mode before stamping a prefab.",
+      "warn"
+    );
+    return;
+  }
+  state.stampSelectSeq += 1;
+  const seq = state.stampSelectSeq;
+  const epoch = state.catalogEpoch;
+  const wsId = state.activeWorkspace.workspace_id;
+  ui.setPrefabLibraryStatus(`Loading preview for "${entry.name}"...`, "info");
+  try {
+    const inspected = await inspectPrefab({
+      path: entry.prefab_id ? null : entry.path,
+      prefab_id: entry.prefab_id || null,
+      include_preview: true,
+    });
+    if (
+      seq !== state.stampSelectSeq ||
+      epoch !== state.catalogEpoch ||
+      state.appMode !== "edit" ||
+      state.activeWorkspace?.workspace_id !== wsId
+    ) {
+      return;
+    }
+    const preview = inspected?.preview || null;
+    if (!preview || !Array.isArray(preview.blocks)) {
+      throw new Error("Backend did not return prefab preview geometry.");
+    }
+    const meshGuids = Array.isArray(preview.mesh_guids)
+      ? preview.mesh_guids.filter((g) => typeof g === "string" && g.length > 0)
+      : [];
+    if (meshGuids.length > 0) {
+      try {
+        const meshRes = await fetchMeshBatch(meshGuids);
+        if (
+          seq !== state.stampSelectSeq ||
+          epoch !== state.catalogEpoch ||
+          state.appMode !== "edit" ||
+          state.activeWorkspace?.workspace_id !== wsId
+        ) {
+          return;
+        }
+        if (meshRes?.meshes && Object.keys(meshRes.meshes).length > 0) {
+          viewport.addMeshGeometries(meshRes.meshes);
+        }
+      } catch {
+        // Non-fatal: prefab ghost falls back to boxes for uncached meshes.
+      }
+    }
+
+    if (
+      seq !== state.stampSelectSeq ||
+      epoch !== state.catalogEpoch ||
+      state.appMode !== "edit" ||
+      state.activeWorkspace?.workspace_id !== wsId
+    ) {
+      return;
+    }
+
+    state.activeStampPrefab = {
+      entry,
+      preview,
+      summary: inspected,
+    };
+    state.stampYaw = 0;
+    state.stampMirrorX = false;
+    state.stampMode = "auto";
+    viewport.setPrefabGhostData(preview);
+    setActiveEditTool("stamp");
+    closePrefabLibraryModal();
+    ui.setStatus(
+      `Stamp Prefab ready: "${preview.name || entry.name}" (click to place, P/Shift+P rotates, Esc exits).`,
+      "ok"
+    );
+  } catch (err) {
+    if (seq !== state.stampSelectSeq || epoch !== state.catalogEpoch) return;
+    ui.setPrefabLibraryStatus(
+      `Failed to load prefab preview: ${err?.message || err}`,
+      "error"
+    );
+  }
+}
+
+async function handleOpenPrefabFromLibrary(entry) {
+  if (!entry) return;
+  const nextKey = entry.prefab_id
+    ? `prefab:${entry.prefab_id}`
+    : `path:${entry.path}`;
+  const confirmed = await confirmDiscardDirtyIfNeeded(
+    nextKey,
+    `prefab "${entry.name}"`
+  );
+  if (!confirmed) return;
+
+  closePrefabLibraryModal();
+  if (state.appMode !== "inspect") {
+    setAppMode("inspect", { skipEnter: true });
+  }
+
+  state.sceneLoadSeq += 1;
+  const seq = state.sceneLoadSeq;
+  const epoch = state.catalogEpoch;
+  ui.setStatus(`Opening prefab "${entry.name}"...`, "info");
+  try {
+    const sceneData = entry.prefab_id
+      ? await loadBlueprintByPrefabId(entry.prefab_id)
+      : await loadBlueprintByPath(entry.path);
+    if (seq !== state.sceneLoadSeq || epoch !== state.catalogEpoch) return;
+    if (entry.prefab_id) {
+      recordUploadedBlueprint(sceneData, entry.name);
+    }
+    state.lastLoadPath = entry.prefab_id ? null : entry.path;
+    state.lastUploadFile = null;
+    applyLoadedScene(sceneData, {
+      sourceKind: entry.prefab_id ? "upload" : "path",
+      sourceKey: entry.prefab_id ? `id:${sceneData.blueprint_id}` : `path:${entry.path}`,
+      discardWorkspace: true,
+    });
+  } catch (err) {
+    if (seq !== state.sceneLoadSeq || epoch !== state.catalogEpoch) return;
+    ui.setStatus(`Failed to open prefab "${entry.name}": ${err?.message || err}`, "error");
+  }
+}
+
+function handleDownloadSessionPrefab(entry) {
+  if (!entry?.prefab_id) return;
+  const url = getPrefabDownloadUrl(entry.prefab_id);
+  const rawName = String(entry.name || entry.prefab_id).trim();
+  const filename = rawName.toLowerCase().endsWith(".blueprint")
+    ? rawName
+    : `${rawName}.blueprint`;
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.rel = "noopener";
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  ui.setStatus(`Downloading session prefab "${filename}"...`, "ok");
+}
+
+async function handleDeleteSessionPrefab(entry) {
+  if (!entry?.prefab_id) return;
+  ui.setPrefabLibraryStatus(`Deleting "${entry.name}"...`, "info");
+  try {
+    await deletePrefab(entry.prefab_id);
+    if (state.activeStampPrefab?.entry?.prefab_id === entry.prefab_id) {
+      exitStampMode({ silent: true });
+    }
+    state.prefabLibraryDirty = true;
+    await loadPrefabLibrary({ force: true });
+    ui.setPrefabLibraryStatus(`Deleted session prefab "${entry.name}".`, "ok");
+  } catch (err) {
+    ui.setPrefabLibraryStatus(
+      `Delete failed: ${err?.message || err}`,
+      "error"
+    );
+  }
+}
+
+async function handleUploadPrefabFile(file) {
+  if (!file) return;
+  ui.setPrefabLibraryStatus(`Uploading "${file.name}"...`, "info");
+  try {
+    const res = await uploadPrefab(file);
+    const uploadedName = res?.summary?.name || res?.name || file.name;
+    state.prefabLibraryTab = "session";
+    state.prefabLibraryDirty = true;
+    await loadPrefabLibrary({ force: true });
+    ui.setPrefabLibraryStatus(
+      `Uploaded "${uploadedName}" to Session library.`,
+      "ok"
+    );
+  } catch (err) {
+    ui.setPrefabLibraryStatus(
+      `Prefab upload failed: ${err?.message || err}`,
+      "error"
+    );
+  }
+}
+
+async function handleStampPrefabClick(info) {
+  if (state.editOpInFlight) return;
+  const ws = state.activeWorkspace;
+  if (!ws?.workspace_id) {
+    ui.setStatus("Open a blueprint copy or New Blank craft first.", "warn");
+    return;
+  }
+  const active = state.activeStampPrefab;
+  if (!active?.entry) {
+    openPrefabLibraryModal();
+    return;
+  }
+  const pos = Array.isArray(info?.placePosition)
+    ? info.placePosition
+    : info?.hitPosition;
+  if (!Array.isArray(pos) || pos.length < 3) return;
+
+  state.editOpSeq += 1;
+  const seq = state.editOpSeq;
+  const epoch = state.catalogEpoch;
+  state.editOpInFlight = true;
+  try {
+    const wsData = await placePrefab(ws.workspace_id, {
+      prefab_id: active.entry.prefab_id || null,
+      path: active.entry.prefab_id ? null : active.entry.path,
+      construct_index: state.editActiveConstructIndex,
+      position: pos,
+      yaw: state.stampYaw,
+      mirror_x: state.stampMirrorX,
+      mode: state.stampMode,
+      collision_mode: state.stampCollisionMode,
+      preserve_block_data: true,
+      include_instances: true,
+      response_mode: "delta",
+    });
+    if (seq !== state.editOpSeq || epoch !== state.catalogEpoch) return;
+    clearBeamOptimizePreview();
+    if (state.symOverlayActive) {
+      clearSymmetryOverlayAndState();
+    }
+    if (wsData?.response_mode === "delta" && wsData.patch) {
+      await applyWorkspaceDeltaResponse(wsData, seq, epoch);
+    } else {
+      applyWorkspaceResponse(wsData, {
+        preserveCamera: true,
+        resetHidden: false,
+        forceFilename: false,
+      });
+    }
+  } catch (err) {
+    if (seq !== state.editOpSeq || epoch !== state.catalogEpoch) return;
+    ui.setStatus(`Stamp prefab failed: ${err?.message || err}`, "error");
+  } finally {
+    if (seq === state.editOpSeq) {
+      state.editOpInFlight = false;
+    }
+  }
+}
+
+function openPrefabSaveModal(mode) {
+  const ws = state.activeWorkspace;
+  if (!ws?.workspace_id) {
+    ui.setStatus("Open a CAD workspace first.", "warn");
+    return;
+  }
+  const isSubobject = mode === "subconstruct";
+  let ctx = null;
+
+  if (isSubobject) {
+    const ci = Number(state.editActiveConstructIndex);
+    if (!Number.isInteger(ci) || ci <= 0) {
+      ui.setStatus("Select a sub-construct (index > 0) to export as a subobject.", "warn");
+      return;
+    }
+    const constructs = ws.scene?.constructs || [];
+    const entry = constructs.find((c) => Number(c.index) === ci);
+    const cName = entry?.name || `Subconstruct_${ci}`;
+    ctx = { mode: "subconstruct", constructIndex: ci, minPos: null, maxPos: null, defaultName: cName };
+    if (dom.prefabSaveKicker) dom.prefabSaveKicker.textContent = "EXPORT SUBOBJECT";
+    if (dom.prefabSaveTitle) dom.prefabSaveTitle.textContent = "Export Subobject";
+    if (dom.prefabSaveContext) {
+      dom.prefabSaveContext.textContent = `Construct #${ci}: ${cName} (${Number(entry?.block_count ?? 0).toLocaleString()} blocks)`;
+    }
+    if (dom.prefabSaveTarget) dom.prefabSaveTarget.value = "subobjects";
+    if (dom.prefabSaveChildrenRow) dom.prefabSaveChildrenRow.classList.add("hidden");
+  } else {
+    const box = getActiveNormalizedSelectionBox();
+    if (!box) {
+      ui.setStatus("Select a 3D box region first to save as a prefab.", "warn");
+      return;
+    }
+    const defaultName = `${ws.name || "Craft"}_prefab`;
+    ctx = {
+      mode: "region",
+      constructIndex: state.editActiveConstructIndex,
+      minPos: box.min.slice(),
+      maxPos: box.max.slice(),
+      defaultName,
+    };
+    if (dom.prefabSaveKicker) dom.prefabSaveKicker.textContent = "EXTRACT PREFAB";
+    if (dom.prefabSaveTitle) dom.prefabSaveTitle.textContent = "Save as Prefab";
+    if (dom.prefabSaveContext) {
+      dom.prefabSaveContext.textContent = `Region (${box.min.join(", ")})..(${box.max.join(", ")}) · ${box.size[0]}×${box.size[1]}×${box.size[2]}m on Construct #${ctx.constructIndex}`;
+    }
+    if (dom.prefabSaveTarget) dom.prefabSaveTarget.value = "session";
+    if (dom.prefabSaveChildrenRow) dom.prefabSaveChildrenRow.classList.remove("hidden");
+  }
+
+  state.prefabSaveContext = ctx;
+  state.prefabSaveOpen = true;
+  if (dom.prefabSaveName) dom.prefabSaveName.value = ctx.defaultName;
+  if (dom.prefabSaveColorMode) dom.prefabSaveColorMode.value = "preserve_bci";
+  if (dom.prefabSaveIncludeChildren) dom.prefabSaveIncludeChildren.checked = true;
+  ui.setPrefabSaveFeedback("");
+  viewport.clearFlyKeys();
+  viewport.cancelEditStroke();
+  viewport.exitBuildPointerLock();
+  dom.prefabSaveModal?.classList.remove("hidden");
+  setTimeout(() => {
+    if (state.prefabSaveOpen) {
+      dom.prefabSaveName?.focus();
+      dom.prefabSaveName?.select();
+    }
+  }, 0);
+}
+
+function closePrefabSaveModal() {
+  state.prefabSaveOpen = false;
+  state.prefabSaveContext = null;
+  dom.prefabSaveModal?.classList.add("hidden");
+  ui.setPrefabSaveFeedback("");
+}
+
+async function handleConfirmPrefabSave() {
+  if (state.prefabSaveBusy) return;
+  const ws = state.activeWorkspace;
+  const ctx = state.prefabSaveContext;
+  if (!ws?.workspace_id || !ctx) return;
+
+  const name = (dom.prefabSaveName?.value || "").trim();
+  if (!name) {
+    ui.setPrefabSaveFeedback("Enter a non-empty prefab name.", "warn");
+    dom.prefabSaveName?.focus();
+    return;
+  }
+  const saveTarget = dom.prefabSaveTarget?.value || "session";
+  const colorMode = dom.prefabSaveColorMode?.value || "preserve_bci";
+  const includeChildren =
+    ctx.mode === "region"
+      ? Boolean(dom.prefabSaveIncludeChildren?.checked)
+      : true;
+
+  state.prefabSaveBusy = true;
+  if (dom.btnPrefabSaveConfirm) dom.btnPrefabSaveConfirm.disabled = true;
+  ui.setPrefabSaveFeedback("Extracting prefab...", "info");
+  try {
+    const res = await createPrefab({
+      workspace_id: ws.workspace_id,
+      name,
+      mode: ctx.mode,
+      construct_index: ctx.constructIndex,
+      min_pos: ctx.mode === "region" ? ctx.minPos : null,
+      max_pos: ctx.mode === "region" ? ctx.maxPos : null,
+      include_child_subconstructs: includeChildren,
+      color_mode: colorMode,
+      save_target: saveTarget,
+    });
+
+    if (saveTarget === "download") {
+      if (res?.blob instanceof Blob) {
+        const url = URL.createObjectURL(res.blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = res.filename || `${name}.blueprint`;
+        link.rel = "noopener";
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        ui.setStatus(`Downloaded "${link.download}".`, "ok");
+      } else if (res?.prefab_id) {
+        handleDownloadSessionPrefab({ prefab_id: res.prefab_id, name });
+      }
+      closePrefabSaveModal();
+      return;
+    }
+
+    state.prefabLibraryDirty = true;
+    const savedLabel =
+      saveTarget === "session"
+        ? `Saved "${name}" to Session Prefab Library.`
+        : `Saved "${name}" -> ${res?.saved_path || saveTarget}.`;
+    ui.setStatus(savedLabel, "ok");
+    closePrefabSaveModal();
+  } catch (err) {
+    ui.setPrefabSaveFeedback(
+      `Save failed: ${err?.message || err}`,
+      err?.status === 409 ? "warn" : "error"
+    );
+  } finally {
+    state.prefabSaveBusy = false;
+    if (dom.btnPrefabSaveConfirm) dom.btnPrefabSaveConfirm.disabled = false;
+  }
+}
+
+// --- D21: Automatic Beam Consolidator ---
+
+function clearBeamOptimizePreview() {
+  state.beamOptPlan = null;
+  ui.renderBeamOptimizeSummary(null);
+}
+
+function getSelectedRegionPayload(useBoxCheckbox) {
+  if (!useBoxCheckbox?.checked) return null;
+  const box = getActiveNormalizedSelectionBox();
+  if (!box) return null;
+  return {
+    min_pos: box.min.slice(),
+    max_pos: box.max.slice(),
+  };
+}
+
+async function handleOptimizeBeams(apply) {
+  if (state.beamOptBusy || (apply && state.editOpInFlight)) return;
+  const ws = state.activeWorkspace;
+  if (!ws?.workspace_id) {
+    ui.setStatus("Open a blueprint copy or New Blank craft first.", "warn");
+    return;
+  }
+  const useBox = Boolean(dom.optBeamsUseBox?.checked);
+  const region = getSelectedRegionPayload(dom.optBeamsUseBox);
+  if (useBox && !region) {
+    ui.setStatus(
+      "Select a 3D box first or uncheck 'Selection box only'.",
+      "warn"
+    );
+    return;
+  }
+  const preservePaint = dom.optBeamsPreservePaint
+    ? Boolean(dom.optBeamsPreservePaint.checked)
+    : true;
+
+  state.beamOptSeq += 1;
+  const seq = state.beamOptSeq;
+  const epoch = state.catalogEpoch;
+  state.beamOptBusy = true;
+  if (apply) {
+    state.editOpSeq += 1;
+    state.editOpInFlight = true;
+  }
+  const opSeq = state.editOpSeq;
+  if (dom.btnOptBeamsPreview) dom.btnOptBeamsPreview.disabled = true;
+  if (dom.btnOptBeamsApply) dom.btnOptBeamsApply.disabled = true;
+
+  ui.setStatus(
+    apply ? "Consolidating 1m blocks into beams..." : "Previewing beam consolidation...",
+    "info"
+  );
+  try {
+    const resp = await optimizeBeamsWorkspace(ws.workspace_id, {
+      construct_index: state.editActiveConstructIndex,
+      region,
+      preserve_paint: preservePaint,
+      apply: Boolean(apply),
+      include_instances: true,
+      response_mode: "delta",
+    });
+    if (seq !== state.beamOptSeq || epoch !== state.catalogEpoch) return;
+
+    const plan = resp?.plan || null;
+    if (apply && resp?.workspace) {
+      state.beamOptPlan = null;
+      if (state.symOverlayActive) {
+        clearSymmetryOverlayAndState();
+      }
+      if (resp.workspace.response_mode === "delta" && resp.workspace.patch) {
+        await applyWorkspaceDeltaResponse(resp.workspace, opSeq, epoch);
+      } else {
+        applyWorkspaceResponse(resp.workspace, {
+          preserveCamera: true,
+          resetHidden: false,
+          forceFilename: false,
+        });
+      }
+      ui.renderBeamOptimizeSummary(plan, { applied: true });
+      const saved = Math.max(
+        0,
+        Number(plan?.removed_unit_count ?? 0) - Number(plan?.placed_beam_count ?? 0)
+      );
+      ui.setStatus(
+        saved > 0
+          ? `Beam consolidation applied: saved ${saved.toLocaleString()} blocks (Ctrl+Z to undo).`
+          : "Beam consolidation: no runs to merge.",
+        saved > 0 ? "ok" : "info"
+      );
+    } else if (apply) {
+      state.beamOptPlan = null;
+      ui.renderBeamOptimizeSummary(plan, { applied: false });
+      ui.setStatus("Beam consolidation: no runs to merge.", "info");
+    } else {
+      state.beamOptPlan = plan;
+      ui.renderBeamOptimizeSummary(plan, { applied: false });
+      const saved = Math.max(
+        0,
+        Number(plan?.removed_unit_count ?? 0) - Number(plan?.placed_beam_count ?? 0)
+      );
+      ui.setStatus(
+        saved > 0
+          ? `Beam preview: can save ${saved.toLocaleString()} blocks.`
+          : "Beam preview: no 1m runs eligible for consolidation.",
+        "info"
+      );
+    }
+  } catch (err) {
+    if (seq !== state.beamOptSeq || epoch !== state.catalogEpoch) return;
+    ui.setStatus(`Beam consolidator failed: ${err?.message || err}`, "error");
+  } finally {
+    if (seq === state.beamOptSeq) {
+      state.beamOptBusy = false;
+    }
+    if (apply && opSeq === state.editOpSeq) {
+      state.editOpInFlight = false;
+    }
+    syncEditChrome(false);
+  }
+}
+
+// --- D21: Symmetry Audit & One-Click Mirror Sync ---
+
+function clearSymmetryOverlayAndState() {
+  state.symAuditResult = null;
+  state.symOverlayActive = false;
+  viewport.setSymmetryOverlay(null);
+  if (dom.btnSymClearOverlay) {
+    dom.btnSymClearOverlay.classList.add("hidden");
+  }
+  ui.renderSymmetryAuditResults(null);
+}
+
+function parseSymmetryPlaneX() {
+  const raw = String(dom.symPlaneX?.value ?? "").trim();
+  if (!raw) return null;
+  const val = Number(raw);
+  if (!Number.isFinite(val)) return null;
+  if (Math.abs(val * 2 - Math.round(val * 2)) > 1e-6) return null;
+  const snapped = Math.round(val * 2) * 0.5;
+  return snapped === 0 ? 0 : snapped;
+}
+
+function computeAutoSymmetryPlaneX() {
+  const box = dom.symUseBox?.checked ? getActiveNormalizedSelectionBox() : null;
+  if (box) {
+    const mid = (box.min[0] + box.max[0]) * 0.5;
+    const snapped = Math.round(mid * 2) * 0.5;
+    return snapped === 0 ? 0 : snapped;
+  }
+
+  const ci = Number(state.editActiveConstructIndex) || 0;
+  const localXBounds =
+    typeof viewport.getConstructLocalXBounds === "function"
+      ? viewport.getConstructLocalXBounds(ci)
+      : null;
+  if (
+    localXBounds &&
+    Number.isFinite(localXBounds.minX) &&
+    Number.isFinite(localXBounds.maxX)
+  ) {
+    const snapped =
+      Math.round(((localXBounds.minX + localXBounds.maxX) * 0.5) * 2) * 0.5;
+    return snapped === 0 ? 0 : snapped;
+  }
+
+  const summary = state.activeWorkspace?.scene?.summary;
+  if (
+    ci === 0 &&
+    Array.isArray(summary?.bounds_min) &&
+    Array.isArray(summary?.bounds_max) &&
+    Number.isFinite(summary.bounds_min[0]) &&
+    Number.isFinite(summary.bounds_max[0])
+  ) {
+    const snapped =
+      Math.round(((summary.bounds_min[0] + summary.bounds_max[0]) * 0.5) * 2) * 0.5;
+    return snapped === 0 ? 0 : snapped;
+  }
+  return 0;
+}
+
+function focusSymmetryFinding(finding) {
+  if (!finding || !viewport.aliveFlags || !viewport.constructIndices || !viewport.blockIndices) {
+    return;
+  }
+  const targetCi = Number(state.editActiveConstructIndex) || 0;
+  const targetBi = Number(finding.block_index);
+  if (!Number.isInteger(targetBi) || targetBi < 0) return;
+  const cap = viewport.slotCapacity || 0;
+  for (let s = 0; s < cap; s += 1) {
+    if (!viewport.aliveFlags[s]) continue;
+    if (viewport.constructIndices[s] === targetCi && viewport.blockIndices[s] === targetBi) {
+      viewport.focusOnInstance(s);
+      return;
+    }
+  }
+}
+
+async function handleSymmetryAudit({ silentStatus = false } = {}) {
+  if (state.symBusy) return;
+  const ws = state.activeWorkspace;
+  if (!ws?.workspace_id) {
+    ui.setStatus("Open a blueprint copy or New Blank craft first.", "warn");
+    return;
+  }
+  const planeX = parseSymmetryPlaneX();
+  if (planeX === null) {
+    ui.setStatus(
+      "Mirror plane X must be a finite integer or .5 value (e.g. 0, 0.5, -2).",
+      "warn"
+    );
+    return;
+  }
+  const useBox = Boolean(dom.symUseBox?.checked);
+  const region = getSelectedRegionPayload(dom.symUseBox);
+  if (useBox && !region) {
+    ui.setStatus(
+      "Select a 3D box first or uncheck 'Selection box only'.",
+      "warn"
+    );
+    return;
+  }
+
+  state.symSeq += 1;
+  const seq = state.symSeq;
+  const epoch = state.catalogEpoch;
+  state.symBusy = true;
+  if (dom.btnSymAudit) dom.btnSymAudit.disabled = true;
+  if (dom.btnSymSync) dom.btnSymSync.disabled = true;
+
+  if (!silentStatus) {
+    ui.setStatus(`Auditing symmetry across X = ${planeX}...`, "info");
+  }
+  try {
+    const audit = await auditSymmetryWorkspace(ws.workspace_id, {
+      construct_index: state.editActiveConstructIndex,
+      plane_x: planeX,
+      region,
+      check_color: Boolean(dom.symCheckColor?.checked),
+      include_decorations: false,
+      generate_sync_plan: true,
+      source_side: dom.symSourceSide?.value === "negative" ? "negative" : "positive",
+      include_color: true,
+    });
+    if (seq !== state.symSeq || epoch !== state.catalogEpoch || state.appMode !== "edit") {
+      return;
+    }
+    state.symAuditResult = audit;
+    state.symOverlayActive = true;
+    viewport.setSymmetryOverlay({
+      enabled: true,
+      planeX,
+      constructIndex: state.editActiveConstructIndex,
+      findings: audit?.findings || [],
+    });
+    if (dom.btnSymClearOverlay) {
+      dom.btnSymClearOverlay.classList.remove("hidden");
+    }
+    ui.renderSymmetryAuditResults(audit, {
+      onSelectFinding: focusSymmetryFinding,
+    });
+    if (!silentStatus) {
+      const pct = Number(audit?.symmetry_pct ?? 0).toFixed(1);
+      const asym = Number(audit?.asymmetric_blocks ?? 0);
+      ui.setStatus(
+        `Symmetry audit (X = ${planeX}): ${pct}% symmetric (${asym.toLocaleString()} asymmetric block${asym === 1 ? "" : "s"}).`,
+        asym === 0 ? "ok" : "warn"
+      );
+    }
+  } catch (err) {
+    if (seq !== state.symSeq || epoch !== state.catalogEpoch) return;
+    ui.setStatus(`Symmetry audit failed: ${err?.message || err}`, "error");
+  } finally {
+    if (seq === state.symSeq) {
+      state.symBusy = false;
+    }
+    syncEditChrome(false);
+  }
+}
+
+async function handleSymmetrySync() {
+  if (state.symBusy || state.editOpInFlight) return;
+  const ws = state.activeWorkspace;
+  if (!ws?.workspace_id) {
+    ui.setStatus("Open a blueprint copy or New Blank craft first.", "warn");
+    return;
+  }
+  const planeX = parseSymmetryPlaneX();
+  if (planeX === null) {
+    ui.setStatus(
+      "Mirror plane X must be a finite integer or .5 value (e.g. 0, 0.5, -2).",
+      "warn"
+    );
+    return;
+  }
+  const useBox = Boolean(dom.symUseBox?.checked);
+  const region = getSelectedRegionPayload(dom.symUseBox);
+  if (useBox && !region) {
+    ui.setStatus(
+      "Select a 3D box first or uncheck 'Selection box only'.",
+      "warn"
+    );
+    return;
+  }
+  const sourceSide =
+    dom.symSourceSide?.value === "negative" ? "negative" : "positive";
+
+  state.symSeq += 1;
+  const seq = state.symSeq;
+  const epoch = state.catalogEpoch;
+  state.symBusy = true;
+  state.editOpSeq += 1;
+  const opSeq = state.editOpSeq;
+  state.editOpInFlight = true;
+  if (dom.btnSymAudit) dom.btnSymAudit.disabled = true;
+  if (dom.btnSymSync) dom.btnSymSync.disabled = true;
+
+  ui.setStatus(
+    `Mirror syncing ${sourceSide === "positive" ? "+X -> -X" : "-X -> +X"} across X = ${planeX}...`,
+    "info"
+  );
+  let synced = false;
+  let syncNoop = false;
+  let syncWarning = null;
+  let syncStatsText = "";
+  try {
+    const resp = await syncSymmetryWorkspace(ws.workspace_id, {
+      construct_index: state.editActiveConstructIndex,
+      plane_x: planeX,
+      source_side: sourceSide,
+      region,
+      include_color: true,
+      include_decorations: false,
+      include_instances: true,
+      response_mode: "delta",
+    });
+    if (seq !== state.symSeq || epoch !== state.catalogEpoch) return;
+
+    const plan = resp?.sync_plan || null;
+    if (typeof plan?.block_data_note === "string" && plan.block_data_note.trim()) {
+      syncWarning = plan.block_data_note.trim();
+    }
+    if (plan) {
+      syncStatsText = ` (-${Number(plan.blocks_to_delete ?? 0)} / +${Number(plan.blocks_to_place ?? 0)} blocks)`;
+    }
+
+    if (resp?.applied === false || !resp?.workspace) {
+      syncNoop = true;
+    } else {
+      clearBeamOptimizePreview();
+      if (resp.workspace.response_mode === "delta" && resp.workspace.patch) {
+        await applyWorkspaceDeltaResponse(resp.workspace, opSeq, epoch);
+      } else {
+        applyWorkspaceResponse(resp.workspace, {
+          preserveCamera: true,
+          resetHidden: false,
+          forceFilename: false,
+        });
+      }
+      synced = true;
+    }
+  } catch (err) {
+    if (seq !== state.symSeq || epoch !== state.catalogEpoch) return;
+    ui.setStatus(`Mirror sync failed: ${err?.message || err}`, "error");
+  } finally {
+    if (seq === state.symSeq) {
+      state.symBusy = false;
+    }
+    if (opSeq === state.editOpSeq) {
+      state.editOpInFlight = false;
+    }
+    syncEditChrome(false);
+  }
+
+  if (synced && state.appMode === "edit") {
+    await handleSymmetryAudit({ silentStatus: true });
+    const pct = Number(state.symAuditResult?.symmetry_pct ?? 100).toFixed(1);
+    const warnPart = syncWarning ? ` · ${syncWarning}` : "";
+    ui.setStatus(
+      `Mirror sync complete${syncStatsText} · Now ${pct}% symmetric (Ctrl+Z to undo)${warnPart}`,
+      syncWarning ? "warn" : "ok"
+    );
+  } else if (syncNoop && state.appMode === "edit") {
+    ui.setStatus("Mirror sync: already symmetric (no changes needed).", "info");
+  }
 }
 
 function getLintInstanceWorldCenter(instanceIndex) {
@@ -2517,6 +3710,7 @@ function displayInspectScene(
     state.activeMeshGuids = [];
     session.markRenderedCraft(null);
     slicer.setSceneData(null, null, null);
+    updateCutawayBounds(null, null, { recenter: true });
     viewport.setSliceCameraMode({ enabled: false });
     viewport.clearScene();
     syncLegends();
@@ -2552,6 +3746,11 @@ function displayInspectScene(
     sceneData.summary?.bounds_min,
     sceneData.summary?.bounds_max,
     sceneData.instances
+  );
+  updateCutawayBounds(
+    sceneData.summary?.bounds_min,
+    sceneData.summary?.bounds_max,
+    { recenter: !preserveCamera }
   );
   if (preserveCamera && prevSlice.enabled) {
     slicer.sliceToCoordinate(prevSlice.axis, prevSlice.value, prevSlice.mode, {
@@ -2617,6 +3816,7 @@ function displayDiffScene(
     state.activeMeshGuids = [];
     session.markRenderedCraft(null);
     slicer.setSceneData(null, null, null);
+    updateCutawayBounds(null, null, { recenter: true });
     viewport.setSliceCameraMode({ enabled: false });
     viewport.clearScene();
     syncLegends();
@@ -2651,6 +3851,11 @@ function displayDiffScene(
     diffData.summary?.bounds_min,
     diffData.summary?.bounds_max,
     diffData.instances
+  );
+  updateCutawayBounds(
+    diffData.summary?.bounds_min,
+    diffData.summary?.bounds_max,
+    { recenter: !preserveCamera }
   );
   if (preserveCamera && prevSlice.enabled) {
     slicer.sliceToCoordinate(prevSlice.axis, prevSlice.value, prevSlice.mode, {
@@ -2723,6 +3928,7 @@ function displayLintScene(
     state.activeMeshGuids = [];
     session.markRenderedCraft(null);
     slicer.setSceneData(null, null, null);
+    updateCutawayBounds(null, null, { recenter: true });
     viewport.setSliceCameraMode({ enabled: false });
     viewport.clearScene();
     syncLegends();
@@ -2754,6 +3960,11 @@ function displayLintScene(
     lintData.summary?.bounds_min,
     lintData.summary?.bounds_max,
     lintData.instances
+  );
+  updateCutawayBounds(
+    lintData.summary?.bounds_min,
+    lintData.summary?.bounds_max,
+    { recenter: !preserveCamera }
   );
   if (preserveCamera && prevSlice.enabled) {
     slicer.sliceToCoordinate(prevSlice.axis, prevSlice.value, prevSlice.mode, {
@@ -2830,6 +4041,7 @@ function displayEditScene(
     state.activeMeshGuids = [];
     session.markRenderedCraft(null);
     slicer.setSceneData(null, null, null);
+    updateCutawayBounds(null, null, { recenter: true });
     viewport.setSliceCameraMode({ enabled: false });
     viewport.setEditConfig({ active: false });
     viewport.clearScene();
@@ -2855,6 +4067,11 @@ function displayEditScene(
     sceneData.summary?.bounds_min,
     sceneData.summary?.bounds_max,
     sceneData.instances
+  );
+  updateCutawayBounds(
+    sceneData.summary?.bounds_min,
+    sceneData.summary?.bounds_max,
+    { recenter: !preserveCamera }
   );
   if (preserveCamera && prevSlice.enabled) {
     slicer.sliceToCoordinate(prevSlice.axis, prevSlice.value, prevSlice.mode, {
@@ -3035,6 +4252,9 @@ async function applyWorkspaceDeltaResponse(wsData, opSeq, epoch) {
     sliceValueClamped = Boolean(
       slicer.updateBoundsOnly(summary.bounds_min, summary.bounds_max)
     );
+    updateCutawayBounds(summary.bounds_min, summary.bounds_max, {
+      recenter: false,
+    });
   }
 
   const prevSelectedSlot = viewport.selectedInstanceIndex;
@@ -3146,6 +4366,11 @@ function applyLoadedScene(
     state.editBoxCornerA = null;
     state.editBoxCornerB = null;
     ui.setEditRegionFeedback("");
+    clearSymmetryOverlayAndState();
+    clearBeamOptimizePreview();
+    if (state.editTool === "stamp") {
+      exitStampMode({ silent: true });
+    }
     state.diffSelectorsTouched = false;
     state.lintTargetTouched = false;
     state.editSourceTouched = false;
@@ -4076,6 +5301,8 @@ async function handleOpenEditCopy() {
     state.editBoxCornerA = null;
     state.editBoxCornerB = null;
     ui.setEditRegionFeedback("");
+    clearSymmetryOverlayAndState();
+    clearBeamOptimizePreview();
     if (sel.path) {
       state.lastLoadPath = sel.path;
       state.lastUploadFile = null;
@@ -4142,6 +5369,8 @@ async function handleNewBlankWorkspace() {
     state.lastLoadPath = null;
     state.lastUploadFile = null;
     ui.setEditRegionFeedback("");
+    clearSymmetryOverlayAndState();
+    clearBeamOptimizePreview();
     applyWorkspaceResponse(wsData, {
       preserveCamera: false,
       resetHidden: true,
@@ -4178,6 +5407,10 @@ async function executeEditorOp(op, { onError = null } = {}) {
   try {
     const wsData = await applyEditorOp(ws.workspace_id, op, true, "delta");
     if (seq !== state.editOpSeq || epoch !== state.catalogEpoch) return null;
+    clearBeamOptimizePreview();
+    if (state.symOverlayActive) {
+      clearSymmetryOverlayAndState();
+    }
     if (wsData?.response_mode === "delta" && wsData.patch) {
       await applyWorkspaceDeltaResponse(wsData, seq, epoch);
     } else {
@@ -4216,6 +5449,10 @@ async function handleEditUndo() {
     const wsData = await undoEditorWorkspace(ws.workspace_id, true, "delta");
     if (seq !== state.editOpSeq || epoch !== state.catalogEpoch) return;
     ui.setEditRegionFeedback("");
+    clearBeamOptimizePreview();
+    if (state.symOverlayActive) {
+      clearSymmetryOverlayAndState();
+    }
     if (wsData?.response_mode === "delta" && wsData.patch) {
       await applyWorkspaceDeltaResponse(wsData, seq, epoch);
     } else {
@@ -4251,6 +5488,10 @@ async function handleEditRedo() {
     const wsData = await redoEditorWorkspace(ws.workspace_id, true, "delta");
     if (seq !== state.editOpSeq || epoch !== state.catalogEpoch) return;
     ui.setEditRegionFeedback("");
+    clearBeamOptimizePreview();
+    if (state.symOverlayActive) {
+      clearSymmetryOverlayAndState();
+    }
     if (wsData?.response_mode === "delta" && wsData.patch) {
       await applyWorkspaceDeltaResponse(wsData, seq, epoch);
     } else {
@@ -4281,6 +5522,11 @@ async function handleEditClick(info) {
 
   const { tool, constructIndex, blockIndex, hitPosition, placePosition } = info;
   const mirror = getEditMirrorPayload();
+
+  if (tool === "stamp") {
+    await handleStampPrefabClick(info);
+    return;
+  }
 
   if (tool === "place") {
     if (!state.editSelectedBlock?.guid) {
@@ -4337,10 +5583,17 @@ async function handleEditClick(info) {
       const detail = await getBlockDetail(bpId, constructIndex, blockIndex);
       if (seq !== state.detailLoadSeq || state.appMode !== "edit") return;
       if (Number.isInteger(detail.construct_index)) {
+        const prevConstructIndex = state.editActiveConstructIndex;
         state.editActiveConstructIndex = ui.populateEditConstructSelector(
           ws.scene?.constructs || [],
           detail.construct_index
         );
+        if (state.editActiveConstructIndex !== prevConstructIndex) {
+          if (state.symOverlayActive) {
+            clearSymmetryOverlayAndState();
+          }
+          clearBeamOptimizePreview();
+        }
       }
       if (Number.isInteger(detail.rotation_index)) {
         state.editRotationIndex = detail.rotation_index;
@@ -4907,6 +6160,16 @@ async function handleRebuildCatalog() {
     if (state.blockPickerOpen) {
       closeBlockPickerModal();
     }
+    if (state.prefabLibraryOpen) {
+      closePrefabLibraryModal();
+    }
+    if (state.prefabSaveOpen) {
+      closePrefabSaveModal();
+    }
+    state.prefabLibraryDirty = true;
+    exitStampMode({ silent: true });
+    clearSymmetryOverlayAndState();
+    clearBeamOptimizePreview();
     // Invalidate in-flight requests and backend-evicted scene/diff/lint caches.
     if (state.lintAutoRerunTimer !== null) {
       clearTimeout(state.lintAutoRerunTimer);
@@ -5310,6 +6573,17 @@ function wireControls() {
   dom.btnSelBoxPaint?.addEventListener("click", () => {
     runSelectionBoxAction("paint");
   });
+  dom.btnSelBoxSavePrefab?.addEventListener("click", () => {
+    openPrefabSaveModal("region");
+  });
+  dom.btnSelBoxOptimize?.addEventListener("click", () => {
+    if (dom.optBeamsSection) dom.optBeamsSection.open = true;
+    if (dom.optBeamsUseBox) {
+      dom.optBeamsUseBox.disabled = false;
+      dom.optBeamsUseBox.checked = true;
+    }
+    handleOptimizeBeams(false);
+  });
   dom.btnSelBoxDiscard?.addEventListener("click", () => {
     discardSelectionBox();
   });
@@ -5620,8 +6894,172 @@ function wireControls() {
     state.editBoxCornerA = null;
     state.editBoxCornerB = null;
     ui.setEditRegionFeedback("");
+    clearSymmetryOverlayAndState();
+    clearBeamOptimizePreview();
     syncEditChrome(false);
     syncViewportEditConfig();
+  });
+
+  dom.btnExportSubobject?.addEventListener("click", () => {
+    openPrefabSaveModal("subconstruct");
+  });
+  dom.btnOpenPrefabLibrary?.addEventListener("click", () => {
+    openPrefabLibraryModal();
+  });
+  dom.btnInspectPrefabLibrary?.addEventListener("click", () => {
+    openPrefabLibraryModal();
+  });
+
+  // D20 Part 4: Stamp Prefab controls
+  dom.stampYawSelect?.addEventListener("change", () => {
+    const parsed = Number.parseInt(dom.stampYawSelect.value, 10);
+    state.stampYaw = Number.isInteger(parsed) ? ((parsed % 4) + 4) % 4 : 0;
+    syncStampUi();
+    syncViewportEditConfig();
+  });
+  dom.btnStampYawCcw?.addEventListener("click", () => rotateEditSelection("y", -1));
+  dom.btnStampYawCw?.addEventListener("click", () => rotateEditSelection("y", 1));
+  dom.stampMirrorX?.addEventListener("change", () => {
+    state.stampMirrorX = Boolean(dom.stampMirrorX.checked);
+    syncStampUi();
+    syncViewportEditConfig();
+  });
+  dom.stampModeSelect?.addEventListener("change", () => {
+    state.stampMode = dom.stampModeSelect.value || "auto";
+  });
+  dom.stampCollisionSelect?.addEventListener("change", () => {
+    state.stampCollisionMode = dom.stampCollisionSelect.value || "error";
+  });
+  dom.btnStampChangePrefab?.addEventListener("click", () => {
+    openPrefabLibraryModal();
+  });
+  dom.btnStampExit?.addEventListener("click", () => {
+    exitStampMode();
+  });
+
+  // D20 Part 4: Prefab Library modal events
+  dom.btnPrefabLibraryClose?.addEventListener("click", closePrefabLibraryModal);
+  dom.prefabLibraryBackdrop?.addEventListener("click", closePrefabLibraryModal);
+  dom.prefabLibrarySearch?.addEventListener("input", () => {
+    state.prefabLibraryQuery = dom.prefabLibrarySearch.value || "";
+    renderOpenPrefabLibrary();
+  });
+  dom.prefabLibraryTabs?.addEventListener("click", (event) => {
+    const btn = event.target?.closest?.("[data-prefab-tab]");
+    if (!btn) return;
+    state.prefabLibraryTab = btn.dataset.prefabTab || "all";
+    renderOpenPrefabLibrary();
+  });
+  dom.btnPrefabUpload?.addEventListener("click", () => {
+    dom.prefabUploadInput?.click();
+  });
+  dom.prefabUploadInput?.addEventListener("change", () => {
+    const file = dom.prefabUploadInput.files?.[0];
+    dom.prefabUploadInput.value = "";
+    if (file) handleUploadPrefabFile(file);
+  });
+
+  // D20 Part 4: Save Prefab / Export Subobject modal events
+  dom.btnPrefabSaveClose?.addEventListener("click", closePrefabSaveModal);
+  dom.btnPrefabSaveCancel?.addEventListener("click", closePrefabSaveModal);
+  dom.prefabSaveBackdrop?.addEventListener("click", closePrefabSaveModal);
+  dom.btnPrefabSaveConfirm?.addEventListener("click", handleConfirmPrefabSave);
+  dom.prefabSaveName?.addEventListener("keydown", (event) => {
+    if (event.code === "Enter") {
+      event.preventDefault();
+      handleConfirmPrefabSave();
+    }
+  });
+
+  // D21: 3D Live Section Cutaway controls
+  dom.cutawayEnabled?.addEventListener("change", () => {
+    setCutawayState({ enabled: Boolean(dom.cutawayEnabled.checked) });
+  });
+  dom.cutawayAxisSelect?.addEventListener("change", () => {
+    const nextAxis = dom.cutawayAxisSelect.value || "x";
+    setCutawayState({ axis: nextAxis }, { recenter: true });
+  });
+  dom.btnCutawayFlip?.addEventListener("click", () => {
+    setCutawayState({ flip: !state.cutaway.flip });
+  });
+  dom.cutawaySlider?.addEventListener("input", () => {
+    const nextVal = Number(dom.cutawaySlider.value);
+    if (!Number.isFinite(nextVal)) return;
+    setCutawayState({ enabled: true, value: nextVal }, { silentStatus: true });
+  });
+  if (dom.cutawayValueInput) {
+    let cutawayPreEditValue = String(state.cutaway.value);
+    let cutawayEscapedEdit = false;
+
+    dom.cutawayValueInput.addEventListener("focus", () => {
+      cutawayPreEditValue = String(state.cutaway.value);
+      cutawayEscapedEdit = false;
+      dom.cutawayValueInput.select();
+    });
+
+    const commitCutawayNumericInput = ({ isBlur = false, forceEnable = false } = {}) => {
+      if (cutawayEscapedEdit) {
+        if (isBlur) cutawayEscapedEdit = false;
+        dom.cutawayValueInput.value = cutawayPreEditValue;
+        return;
+      }
+      const raw = String(dom.cutawayValueInput.value ?? "").trim();
+      const num = Number(raw);
+      if (raw !== "" && Number.isFinite(num)) {
+        const valueChanged = Math.abs(num - Number(state.cutaway.value)) > 1e-9;
+        if (valueChanged || (!state.cutaway.enabled && forceEnable)) {
+          setCutawayState(
+            {
+              enabled: state.cutaway.enabled || valueChanged || forceEnable,
+              value: num,
+            },
+            { silentStatus: true }
+          );
+          cutawayPreEditValue = String(state.cutaway.value);
+        }
+        dom.cutawayValueInput.value = String(state.cutaway.value);
+      } else {
+        dom.cutawayValueInput.value = String(state.cutaway.value);
+      }
+    };
+
+    dom.cutawayValueInput.addEventListener("change", () =>
+      commitCutawayNumericInput({ isBlur: false, forceEnable: false })
+    );
+    dom.cutawayValueInput.addEventListener("blur", () =>
+      commitCutawayNumericInput({ isBlur: true, forceEnable: false })
+    );
+    dom.cutawayValueInput.addEventListener("keydown", (event) => {
+      if (event.code === "Enter") {
+        event.preventDefault();
+        commitCutawayNumericInput({ isBlur: false, forceEnable: true });
+        dom.cutawayValueInput.blur();
+      } else if (event.code === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        cutawayEscapedEdit = true;
+        dom.cutawayValueInput.value = cutawayPreEditValue;
+        dom.cutawayValueInput.blur();
+      }
+    });
+  }
+  dom.btnCutawayReset?.addEventListener("click", resetCutaway);
+
+  // D21: Beam Consolidator controls
+  dom.btnOptBeamsPreview?.addEventListener("click", () => handleOptimizeBeams(false));
+  dom.btnOptBeamsApply?.addEventListener("click", () => handleOptimizeBeams(true));
+
+  // D21: Symmetry Audit & Mirror Sync controls
+  dom.btnSymAutoPlane?.addEventListener("click", () => {
+    const autoVal = computeAutoSymmetryPlaneX();
+    if (dom.symPlaneX) dom.symPlaneX.value = String(autoVal);
+    ui.setStatus(`Auto mirror plane set to X = ${autoVal}.`, "info");
+  });
+  dom.btnSymAudit?.addEventListener("click", () => handleSymmetryAudit());
+  dom.btnSymSync?.addEventListener("click", handleSymmetrySync);
+  dom.btnSymClearOverlay?.addEventListener("click", () => {
+    clearSymmetryOverlayAndState();
+    ui.setStatus("Symmetry overlay hidden.", "info");
   });
 
   dom.btnEditUndo?.addEventListener("click", handleEditUndo);
@@ -5813,6 +7251,22 @@ function wireControls() {
       return;
     }
 
+    if (state.prefabSaveOpen) {
+      if (event.code === "Escape") {
+        event.preventDefault();
+        closePrefabSaveModal();
+      }
+      return;
+    }
+
+    if (state.prefabLibraryOpen) {
+      if (event.code === "Escape") {
+        event.preventDefault();
+        closePrefabLibraryModal();
+      }
+      return;
+    }
+
     if (state.controlsModalOpen) {
       if (event.code === "Escape") {
         event.preventDefault();
@@ -5927,6 +7381,11 @@ function wireControls() {
       if (state.lightingPopoverOpen) {
         event.preventDefault();
         setLightingPopoverOpen(false);
+        return;
+      }
+      if (state.appMode === "edit" && state.editTool === "stamp") {
+        event.preventDefault();
+        exitStampMode();
         return;
       }
       if (state.appMode === "edit" && (state.editBoxCornerA || state.editBoxCornerB)) {
@@ -6185,6 +7644,8 @@ async function init() {
   syncLightingUi();
   syncBuildLockUi();
   syncSelectionBoxPanel();
+  syncCutawayUi();
+  viewport.setCutawayConfig(state.cutaway);
   syncViewportOverlayOffsets();
   ui.setStatusMetrics(
     0,

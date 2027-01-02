@@ -419,7 +419,7 @@ def test_rest_api_and_mcp_d19_endpoints_and_tools(tmp_path: Path) -> None:
     tool_names = [t["name"] for t in tools_resp["result"]["tools"]]
     assert "inspect_block_geometry" in tool_names
     assert "find_block_rotation" in tool_names
-    assert len(tool_names) == 18
+    assert len(tool_names) == 22
 
     # Initialize instructions length stays within 500..2000 contract
     init_resp = server.handle_message({"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {}})

@@ -59,6 +59,10 @@ EXPECTED_TOOLS: frozenset[str] = frozenset({
     "render_views_png",
     "open_workspace",
     "create_prefab",
+    "place_prefab",
+    "optimize_beams",
+    "audit_symmetry",
+    "mirror_sync",
     "apply_cad_ops",
     "undo_redo_workspace",
     "export_blueprint",
@@ -298,13 +302,13 @@ def test_jsonrpc_protocol_lifecycle_and_errors(mcp_env: dict[str, Any]) -> None:
     ping_resp = server.handle_message({"jsonrpc": "2.0", "id": 2, "method": "ping"})
     assert ping_resp == {"jsonrpc": "2.0", "id": 2, "result": {}}
 
-    # tools/list returns all 18 typed tools with JSON schemas
+    # tools/list returns all 22 typed tools with JSON schemas
     list_resp = server.handle_message({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
     assert list_resp is not None
     tools = list_resp["result"]["tools"]
     names = {t["name"] for t in tools}
     assert names == EXPECTED_TOOLS
-    assert len(tools) == 18
+    assert len(tools) == 22
     for tool in tools:
         assert isinstance(tool["description"], str) and tool["description"]
         assert tool["inputSchema"]["type"] == "object"
@@ -808,7 +812,7 @@ def test_stdio_roundtrip_and_loop_resilience(mcp_env: dict[str, Any]) -> None:
     assert parsed[2]["error"]["code"] == JSONRPC_PARSE_ERROR
 
     assert parsed[3]["id"] == 3
-    assert len(parsed[3]["result"]["tools"]) == 18
+    assert len(parsed[3]["result"]["tools"]) == 22
 
     assert parsed[4]["id"] == 4
     assert parsed[4]["result"]["isError"] is False
@@ -1000,6 +1004,10 @@ def test_initialize_instructions_and_agent_guide_resource(mcp_env: dict[str, Any
     assert "list_prefabs" in instructions
     assert "create_prefab" in instructions
     assert "prefab_id" in instructions
+    assert "place_prefab" in instructions
+    assert "optimize_beams" in instructions
+    assert "audit_symmetry" in instructions
+    assert "mirror_sync" in instructions
 
     # 2. resources/list exposes ftd-cad://guide/agent as text/markdown
     list_resp = server.handle_message({"jsonrpc": "2.0", "id": 2, "method": "resources/list"})

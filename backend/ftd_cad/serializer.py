@@ -9,10 +9,11 @@ import json
 import math
 import re
 import struct
+from collections.abc import Sequence
 from typing import Any
 
 from .catalog import Catalog
-from .rotations import blr_matrix
+from .rotations import blr_matrix, quat_normalize
 
 _MAX_BLOCK_INDEX = (1 << 24) - 1
 
@@ -544,18 +545,86 @@ def _remap_bei_stream(old_bei: list[Any], old_to_new_index: dict[int, int], new_
     return remapped
 
 
-def apply_construct_mutations_to_raw(
-    raw: dict[str, Any],
-    construct_index: int,
-    *,
-    catalog: Catalog,
-    new_blocks: list[dict[str, Any]],
-    old_to_new_index: dict[int, int],
-) -> dict[str, Any]:
-    """Apply block mutations to one construct without mutating `raw`, preserving untouched data."""
-    updated, node, cloned_node_ids = _clone_raw_for_construct_mutation(raw, construct_index)
-    item_dict: dict[str, Any] = updated["ItemDictionary"]
+def _fmt_float_compact(value: float) -> str:
+    if isinstance(value, bool):
+        raise ValueError("Coordinate/quaternion component must be a finite number, not bool")
+    num = float(value)
+    if not math.isfinite(num):
+        raise ValueError(f"Coordinate/quaternion component must be finite, got {value!r}")
+    if abs(num) < 1e-12:
+        return "0"
+    rounded = round(num)
+    if abs(num - rounded) <= 1e-9:
+        return str(int(rounded))
+    return f"{num:.9g}"
 
+
+def format_sc_local_position(pos: Sequence[float]) -> str:
+    """Format a 3-element finite position into an FtD `'x,y,z'` string."""
+    if not isinstance(pos, (list, tuple)) or len(pos) != 3:
+        raise ValueError("LocalPosition must be a 3-element sequence")
+    return ",".join(_fmt_float_compact(float(v)) for v in pos)
+
+
+def normalize_sc_local_rotation(raw_rot: Any) -> tuple[float, float, float, float]:
+    """Parse and unit-normalize an SC `LocalRotation`, mapping zero/invalid quats to `(0,0,0,1)`."""
+    vals: list[Any] | None = None
+    if isinstance(raw_rot, str):
+        parts = raw_rot.split(",")
+        if len(parts) == 4:
+            vals = list(parts)
+    elif isinstance(raw_rot, dict):
+        vals = [raw_rot.get("x", 0.0), raw_rot.get("y", 0.0), raw_rot.get("z", 0.0), raw_rot.get("w", 1.0)]
+    elif isinstance(raw_rot, (list, tuple)) and len(raw_rot) >= 4:
+        vals = list(raw_rot[:4])
+
+    if vals is None or any(isinstance(v, bool) for v in vals):
+        return (0.0, 0.0, 0.0, 1.0)
+    try:
+        qx, qy, qz, qw = float(vals[0]), float(vals[1]), float(vals[2]), float(vals[3])
+    except (TypeError, ValueError):
+        return (0.0, 0.0, 0.0, 1.0)
+    if not (math.isfinite(qx) and math.isfinite(qy) and math.isfinite(qz) and math.isfinite(qw)):
+        return (0.0, 0.0, 0.0, 1.0)
+    norm_sq = qx * qx + qy * qy + qz * qz + qw * qw
+    if norm_sq <= 1e-24:
+        return (0.0, 0.0, 0.0, 1.0)
+    return quat_normalize((qx, qy, qz, qw))
+
+
+def format_sc_local_rotation(raw_rot: Any) -> str:
+    """Normalize an SC `LocalRotation` (norm <= 1e-12 -> `'0,0,0,1'`) and format as `'x,y,z,w'`."""
+    qx, qy, qz, qw = normalize_sc_local_rotation(raw_rot)
+    return ",".join(_fmt_float_compact(v) for v in (qx, qy, qz, qw))
+
+
+def set_sc_node_transform(
+    node: dict[str, Any],
+    *,
+    local_position: Sequence[float] | None = None,
+    local_rotation: Any = None,
+    persistent_sub_object_index: int | None = None,
+    inherit_col: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Return a shallow copy of an SC node with normalized transform, persistent index, and COL."""
+    out = dict(node)
+    if local_position is not None:
+        out["LocalPosition"] = format_sc_local_position(local_position)
+    if local_rotation is not None:
+        out["LocalRotation"] = format_sc_local_rotation(local_rotation)
+    else:
+        out["LocalRotation"] = format_sc_local_rotation(out.get("LocalRotation"))
+    if persistent_sub_object_index is not None:
+        out["PersistentSubObjectIndex"] = _as_finite_int(
+            persistent_sub_object_index,
+            "PersistentSubObjectIndex",
+        )
+    if out.get("COL") is None and inherit_col is not None:
+        out["COL"] = list(inherit_col)
+    return out
+
+
+def _init_item_dict_state(item_dict: dict[str, Any]) -> tuple[dict[str, int], int]:
     guid_to_id: dict[str, int] = {}
     max_existing_id = 0
     for key, val in item_dict.items():
@@ -569,8 +638,111 @@ def apply_construct_mutations_to_raw(
         prev = guid_to_id.get(guid_str)
         if prev is None or int_key < prev:
             guid_to_id[guid_str] = int_key
-    next_id = max_existing_id + 1
+    return guid_to_id, max_existing_id + 1
 
+
+def _remap_sc_ids_in_place(
+    node: dict[str, Any],
+    *,
+    source_map: dict[str, str],
+    item_dict: dict[str, Any],
+    guid_to_id: dict[str, int],
+    next_id_ref: list[int],
+    unmapped_remap: dict[str, int],
+    remap_block_ids: bool = True,
+    remap_item_number: bool = True,
+) -> None:
+    def _resolve_raw_id(raw_val: Any) -> int:
+        if raw_val is None or isinstance(raw_val, bool):
+            raise ValueError(f"Invalid numeric block/item ID in SC node: {raw_val!r}")
+        int_val = int(raw_val)
+        key = str(int_val)
+        guid = source_map.get(key)
+        if guid is not None:
+            mapped = guid_to_id.get(guid)
+            if mapped is None:
+                mapped = next_id_ref[0]
+                next_id_ref[0] += 1
+                item_dict[str(mapped)] = guid
+                guid_to_id[guid] = mapped
+            return mapped
+        # Never fall back to a prefab's raw numeric ID if its GUID is missing in source_item_dict.
+        fresh = unmapped_remap.get(key)
+        if fresh is None:
+            fresh = next_id_ref[0]
+            next_id_ref[0] += 1
+            unmapped_remap[key] = fresh
+        return fresh
+
+    if remap_item_number and "ItemNumber" in node:
+        raw_num = node.get("ItemNumber")
+        if raw_num is not None and not isinstance(raw_num, bool):
+            try:
+                int_num = int(raw_num)
+            except (TypeError, ValueError):
+                int_num = -1
+            if int_num >= 0:
+                node["ItemNumber"] = _resolve_raw_id(int_num)
+
+    if remap_block_ids:
+        raw_bids = node.get("BlockIds")
+        if isinstance(raw_bids, list):
+            node["BlockIds"] = [_resolve_raw_id(raw_bid) for raw_bid in raw_bids]
+
+
+def merge_item_dictionary_for_sc(
+    host_item_dict: dict[str, Any],
+    source_item_dict: dict[str, Any] | None,
+    sc_node: dict[str, Any],
+) -> tuple[dict[str, str], dict[str, Any]]:
+    """Merge `source_item_dict` into a copy of `host_item_dict` and remap an SC subtree.
+
+    Allocates sequential IDs cleanly, remaps both `BlockIds` and `ItemNumber` across `sc_node`
+    and all nested `SCs`, and never falls back to a prefab's raw numeric block_id if its GUID
+    is missing from `source_item_dict`. Does not mutate inputs.
+    """
+    merged: dict[str, str] = {str(k): str(v) for k, v in (host_item_dict or {}).items() if v is not None}
+    source_map: dict[str, str] = {str(k): str(v) for k, v in (source_item_dict or {}).items() if v is not None}
+    guid_to_id, next_id = _init_item_dict_state(merged)
+    next_id_ref = [next_id]
+    unmapped_remap: dict[str, int] = {}
+
+    def walk(src: dict[str, Any]) -> dict[str, Any]:
+        cloned = copy.deepcopy(src)
+        cloned["LocalRotation"] = format_sc_local_rotation(cloned.get("LocalRotation"))
+        _remap_sc_ids_in_place(
+            cloned,
+            source_map=source_map,
+            item_dict=merged,
+            guid_to_id=guid_to_id,
+            next_id_ref=next_id_ref,
+            unmapped_remap=unmapped_remap,
+            remap_block_ids=True,
+            remap_item_number=True,
+        )
+        raw_scs = cloned.get("SCs")
+        if isinstance(raw_scs, list):
+            cloned["SCs"] = [walk(child) for child in raw_scs if isinstance(child, dict)]
+        else:
+            cloned["SCs"] = []
+        return cloned
+
+    remapped_sc = walk(sc_node)
+    return merged, remapped_sc
+
+
+def _apply_block_mutations_to_node(
+    node: dict[str, Any],
+    *,
+    item_dict: dict[str, Any],
+    guid_to_id: dict[str, int],
+    next_id_ref: list[int],
+    catalog: Catalog,
+    new_blocks: list[dict[str, Any]],
+    old_to_new_index: dict[int, int],
+    unmapped_remap: dict[int, int] | None = None,
+) -> None:
+    """Mutate a cloned construct `node` in-place from `new_blocks` and `old_to_new_index`."""
     old_block_ids = node.get("BlockIds") or []
     old_count = len(old_block_ids)
     old_records = decode_block_data_records(node.get("BlockData"))
@@ -598,19 +770,41 @@ def apply_construct_mutations_to_raw(
     max_x = max_y = max_z = 0
     has_bounds = False
 
+    local_unmapped_remap: dict[int, int] = unmapped_remap if unmapped_remap is not None else {}
+
+    # Reserve any pre-existing unmapped block_ids so newly allocated GUIDs never collide with them,
+    # regardless of block ordering in new_blocks.
+    for entry in new_blocks:
+        if not entry.get("guid") and entry.get("block_id") is not None and not entry.get("unmapped_block"):
+            existing_bid = _as_finite_int(entry["block_id"], "block_id")
+            if str(existing_bid) not in item_dict and existing_bid + 1 > next_id_ref[0]:
+                next_id_ref[0] = existing_bid + 1
+
     for new_idx, entry in enumerate(new_blocks):
         guid_raw = entry.get("guid")
         if guid_raw:
             guid_str = str(guid_raw)
             block_id = guid_to_id.get(guid_str)
             if block_id is None:
-                block_id = next_id
-                next_id += 1
+                block_id = next_id_ref[0]
+                next_id_ref[0] += 1
                 item_dict[str(block_id)] = guid_str
                 guid_to_id[guid_str] = block_id
         elif entry.get("block_id") is not None:
-            block_id = int(entry["block_id"])
-            guid_str = str(item_dict.get(str(block_id)) or "")
+            raw_bid = _as_finite_int(entry["block_id"], "block_id")
+            if entry.get("unmapped_block"):
+                if raw_bid in local_unmapped_remap:
+                    block_id = local_unmapped_remap[raw_bid]
+                else:
+                    block_id = next_id_ref[0]
+                    next_id_ref[0] += 1
+                    local_unmapped_remap[raw_bid] = block_id
+                guid_str = ""
+            else:
+                block_id = raw_bid
+                if str(block_id) not in item_dict and block_id + 1 > next_id_ref[0]:
+                    next_id_ref[0] = block_id + 1
+                guid_str = str(item_dict.get(str(block_id)) or "")
         else:
             raise ValueError(f"Block entry at index {new_idx} must specify 'guid' or 'block_id'")
 
@@ -716,15 +910,17 @@ def apply_construct_mutations_to_raw(
         node["BlockStringDataIds"] = [k for k, _ in string_pairs]
         node["BlockStringData"] = [v for _, v in string_pairs]
 
-    # Remap legacy BP1 / BP2 parallel per-block parameter arrays if non-empty.
+    # Remap legacy BP1 / BP2 parallel per-block parameter arrays if existing OR newly placed blocks have them.
     for bp_key, entry_key in (("BP1", "bp1"), ("BP2", "bp2")):
         old_bp_arr = node.get(bp_key)
-        if isinstance(old_bp_arr, list) and old_bp_arr:
+        has_old = isinstance(old_bp_arr, list) and bool(old_bp_arr)
+        has_new = any(entry.get(entry_key) is not None for entry in new_blocks)
+        if has_old or has_new:
             remapped_bp: list[Any] = []
             for new_idx, entry in enumerate(new_blocks):
-                if entry_key in entry and entry[entry_key] is not None:
+                if entry.get(entry_key) is not None:
                     remapped_bp.append(entry[entry_key])
-                elif new_idx in new_to_old and 0 <= new_to_old[new_idx] < len(old_bp_arr):
+                elif has_old and new_idx in new_to_old and 0 <= new_to_old[new_idx] < len(old_bp_arr):
                     remapped_bp.append(old_bp_arr[new_to_old[new_idx]])
                 else:
                     remapped_bp.append("0,0,0,0")
@@ -744,11 +940,194 @@ def apply_construct_mutations_to_raw(
         node["MinCords"] = "0,0,0"
         node["MaxCords"] = "0,0,0"
 
+
+def apply_construct_mutations_to_raw(
+    raw: dict[str, Any],
+    construct_index: int,
+    *,
+    catalog: Catalog,
+    new_blocks: list[dict[str, Any]],
+    old_to_new_index: dict[int, int],
+) -> dict[str, Any]:
+    """Apply block mutations to one construct without mutating `raw`, preserving untouched data."""
+    updated, node, cloned_node_ids = _clone_raw_for_construct_mutation(raw, construct_index)
+    item_dict: dict[str, Any] = updated["ItemDictionary"]
+    guid_to_id, next_id = _init_item_dict_state(item_dict)
+    next_id_ref = [next_id]
+    unmapped_remap: dict[int, int] = {}
+
+    _apply_block_mutations_to_node(
+        node,
+        item_dict=item_dict,
+        guid_to_id=guid_to_id,
+        next_id_ref=next_id_ref,
+        catalog=catalog,
+        new_blocks=new_blocks,
+        old_to_new_index=old_to_new_index,
+        unmapped_remap=unmapped_remap,
+    )
+
     total_blocks, total_cost = _recalculate_totals_and_cost(
         updated["Blueprint"],
         item_dict,
         catalog,
         cloned_node_ids=cloned_node_ids,
+    )
+    updated["SavedTotalBlockCount"] = total_blocks
+    updated["SavedMaterialCost"] = total_cost
+    return updated
+
+
+def materialize_construct_tree_to_raw(
+    base_raw: dict[str, Any],
+    construct_specs: Sequence[dict[str, Any]],
+    *,
+    catalog: Catalog,
+    name: str | None = None,
+) -> dict[str, Any]:
+    """Rebuild a lossless `.blueprint` raw dict from a DFS-ordered live construct tree.
+
+    Each element of `construct_specs` describes one construct in DFS pre-order (`0..N-1`):
+    - `parent_index`: `None` for root (`0`), or parent DFS index `< idx`.
+    - `base_node`: immutable base raw construct dict (original or attached SC).
+    - `source_item_dict`: optional `{str(id): guid}` map for attached SC nodes not yet in `base_raw`.
+    - `mutated`: `True` if live block edits were applied relative to `base_node`.
+    - `new_blocks` / `old_to_new_index`: required when `mutated` is `True`.
+    - Optional `local_position`, `local_rotation`, `persistent_index`, `inherit_col`.
+
+    Never mutates `base_raw` or any spec's `base_node`.
+    """
+    if not isinstance(base_raw, dict) or not isinstance(base_raw.get("Blueprint"), dict):
+        raise ValueError("Invalid blueprint JSON: missing top-level 'Blueprint' object")
+    if not construct_specs:
+        raise ValueError("construct_specs must contain at least the root construct")
+
+    updated = dict(base_raw)
+    orig_item_dict = base_raw.get("ItemDictionary")
+    if orig_item_dict is None:
+        item_dict: dict[str, Any] = {}
+    elif isinstance(orig_item_dict, dict):
+        item_dict = dict(orig_item_dict)
+    else:
+        raise ValueError("Invalid blueprint JSON: 'ItemDictionary' must be an object")
+    updated["ItemDictionary"] = item_dict
+
+    guid_to_id, next_id = _init_item_dict_state(item_dict)
+    next_id_ref = [next_id]
+    # Reserve pre-existing unmapped block IDs across original constructs so newly allocated
+    # GUIDs from any construct never collide with them.
+    for spec in construct_specs:
+        if spec.get("source_item_dict") is not None:
+            continue
+        if spec.get("mutated"):
+            for entry in spec.get("new_blocks") or ():
+                if (
+                    isinstance(entry, dict)
+                    and not entry.get("guid")
+                    and entry.get("block_id") is not None
+                    and not entry.get("unmapped_block")
+                ):
+                    existing_bid = _as_finite_int(entry["block_id"], "block_id")
+                    if str(existing_bid) not in item_dict and existing_bid + 1 > next_id_ref[0]:
+                        next_id_ref[0] = existing_bid + 1
+        else:
+            base_node = spec.get("base_node")
+            if isinstance(base_node, dict):
+                for raw_bid in base_node.get("BlockIds") or ():
+                    if raw_bid is None or isinstance(raw_bid, bool):
+                        continue
+                    try:
+                        existing_bid = int(raw_bid)
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                    if str(existing_bid) not in item_dict and existing_bid + 1 > next_id_ref[0]:
+                        next_id_ref[0] = existing_bid + 1
+    unmapped_int_remap: dict[int, int] = {}
+
+    nodes: list[dict[str, Any]] = []
+    # Reuse per-source_item_dict unmapped remap tables so sibling nodes from the same prefab stay consistent.
+    source_unmapped_tables: dict[int, dict[str, int]] = {}
+
+    for idx, spec in enumerate(construct_specs):
+        base_node = spec["base_node"]
+        if not isinstance(base_node, dict):
+            raise ValueError(f"construct_specs[{idx}].base_node must be a dict")
+        node = dict(base_node)
+        node["SCs"] = []
+
+        parent_idx = spec.get("parent_index")
+        if idx == 0:
+            if parent_idx is not None:
+                raise ValueError("Root construct_specs[0] must have parent_index=None")
+        else:
+            if not isinstance(parent_idx, int) or isinstance(parent_idx, bool) or parent_idx < 0 or parent_idx >= idx:
+                raise ValueError(f"Invalid parent_index {parent_idx!r} for construct_specs[{idx}]")
+            if spec.get("local_position") is not None:
+                node["LocalPosition"] = format_sc_local_position(spec["local_position"])
+            if spec.get("local_rotation") is not None:
+                node["LocalRotation"] = format_sc_local_rotation(spec["local_rotation"])
+            elif spec.get("source_item_dict") is not None:
+                node["LocalRotation"] = format_sc_local_rotation(node.get("LocalRotation"))
+            if spec.get("persistent_index") is not None:
+                node["PersistentSubObjectIndex"] = _as_finite_int(
+                    spec["persistent_index"],
+                    "PersistentSubObjectIndex",
+                )
+            if node.get("COL") is None and spec.get("inherit_col") is not None:
+                node["COL"] = list(spec["inherit_col"])
+
+        source_item_dict = spec.get("source_item_dict")
+        mutated = bool(spec.get("mutated", False))
+
+        if source_item_dict is not None:
+            src_table_key = id(source_item_dict)
+            unmapped_str_remap = source_unmapped_tables.setdefault(src_table_key, {})
+            _remap_sc_ids_in_place(
+                node,
+                source_map=source_item_dict,
+                item_dict=item_dict,
+                guid_to_id=guid_to_id,
+                next_id_ref=next_id_ref,
+                unmapped_remap=unmapped_str_remap,
+                remap_block_ids=not mutated,
+                remap_item_number=True,
+            )
+
+        if mutated:
+            _apply_block_mutations_to_node(
+                node,
+                item_dict=item_dict,
+                guid_to_id=guid_to_id,
+                next_id_ref=next_id_ref,
+                catalog=catalog,
+                new_blocks=list(spec.get("new_blocks") or []),
+                old_to_new_index=dict(spec.get("old_to_new_index") or {}),
+                unmapped_remap=unmapped_int_remap,
+            )
+        elif source_item_dict is not None:
+            # Ensure BlockCount / AliveCount are present and accurate on unmutated attached SC nodes.
+            bids = node.get("BlockIds") or []
+            bcount = len(bids)
+            node["BlockCount"] = bcount
+            if "AliveCount" not in node or node.get("AliveCount") is None:
+                states = decode_block_states(node.get("BlockState"), bcount)
+                node["AliveCount"] = sum(1 for ch in states if ch == "0")
+
+        nodes.append(node)
+        if idx > 0:
+            nodes[parent_idx]["SCs"].append(node)
+
+    root_bp = nodes[0]
+    if name is not None:
+        updated["Name"] = name
+        root_bp["blueprintName"] = name
+    updated["Blueprint"] = root_bp
+
+    total_blocks, total_cost = _recalculate_totals_and_cost(
+        root_bp,
+        item_dict,
+        catalog,
+        cloned_node_ids=None,
     )
     updated["SavedTotalBlockCount"] = total_blocks
     updated["SavedMaterialCost"] = total_cost

@@ -97,6 +97,14 @@ export function loadBlueprintByPath(path) {
   });
 }
 
+export function loadBlueprintByPrefabId(prefabId) {
+  return request("/api/blueprints/load", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ prefab_id: String(prefabId) }),
+  });
+}
+
 export function uploadBlueprintFile(file) {
   const formData = new FormData();
   formData.append("file", file);
@@ -327,6 +335,7 @@ export function openEditorWorkspace(payload = {}) {
     body: JSON.stringify({
       path: payload?.path ?? null,
       blueprint_id: payload?.blueprint_id ?? null,
+      prefab_id: payload?.prefab_id ?? null,
       blank: Boolean(payload?.blank),
       name:
         typeof payload?.name === "string" && payload.name.trim()
@@ -490,6 +499,369 @@ export function saveEditorCopy(workspaceId, { filename, target_dir = null } = {}
         typeof target_dir === "string" && target_dir.trim()
           ? target_dir.trim()
           : null,
+    }),
+  });
+}
+
+// --- D20 Part 4: Prefab Library, Extraction & Stamp Placement ---
+
+export function listPrefabs(kind = null) {
+  const params = new URLSearchParams();
+  if (typeof kind === "string" && kind.trim() && kind.trim().toLowerCase() !== "all") {
+    params.set("kind", kind.trim().toLowerCase());
+  }
+  const qs = params.toString();
+  return request(qs ? `/api/prefabs?${qs}` : "/api/prefabs", { method: "GET" });
+}
+
+export function inspectPrefab({
+  path = null,
+  prefab_id = null,
+  include_preview = true,
+} = {}) {
+  return request("/api/prefabs/inspect", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      path: path ?? null,
+      prefab_id: prefab_id ?? null,
+      include_preview: Boolean(include_preview),
+    }),
+  });
+}
+
+export function uploadPrefab(file) {
+  const formData = new FormData();
+  formData.append("file", file);
+  return request("/api/prefabs/upload", {
+    method: "POST",
+    body: formData,
+  });
+}
+
+function parseContentDispositionFilename(headerValue, fallback) {
+  if (typeof headerValue !== "string" || !headerValue) return fallback;
+  const utf8Match = headerValue.match(/filename\*\s*=\s*UTF-8''([^;]+)/i);
+  if (utf8Match && utf8Match[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1].trim());
+    } catch {
+      // fall through to basic filename
+    }
+  }
+  const basicMatch = headerValue.match(/filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\s]+)/i);
+  const raw = basicMatch ? basicMatch[1] || basicMatch[2] : "";
+  return raw ? raw.trim() : fallback;
+}
+
+function serializeIntVec3(vec, label = "coordinate") {
+  if (!Array.isArray(vec) || vec.length < 3) {
+    throw new Error(`${label} must be a 3-element coordinate array.`);
+  }
+  const out = [];
+  for (let i = 0; i < 3; i += 1) {
+    const raw = vec[i];
+    if (
+      raw === null ||
+      raw === undefined ||
+      typeof raw === "boolean" ||
+      (typeof raw === "string" && raw.trim() === "")
+    ) {
+      throw new Error(`${label}[${i}] must be a finite number.`);
+    }
+    const num = Number(raw);
+    if (!Number.isFinite(num)) {
+      throw new Error(`${label}[${i}] must be a finite number.`);
+    }
+    const rounded = Math.round(num);
+    out.push(rounded === 0 ? 0 : rounded);
+  }
+  return out;
+}
+
+export async function createPrefab(payload = {}) {
+  const mode = payload?.mode === "subconstruct" ? "subconstruct" : "region";
+  const saveTarget =
+    typeof payload?.save_target === "string" && payload.save_target.trim()
+      ? payload.save_target.trim().toLowerCase()
+      : "session";
+  const minPos =
+    mode === "region" && payload?.min_pos !== undefined && payload?.min_pos !== null
+      ? serializeIntVec3(payload.min_pos, "min_pos")
+      : null;
+  const maxPos =
+    mode === "region" && payload?.max_pos !== undefined && payload?.max_pos !== null
+      ? serializeIntVec3(payload.max_pos, "max_pos")
+      : null;
+  const body = {
+    workspace_id: payload?.workspace_id ?? null,
+    blueprint_id: payload?.blueprint_id ?? null,
+    path: payload?.path ?? null,
+    name: typeof payload?.name === "string" ? payload.name.trim() : "",
+    mode,
+    construct_index: Number.isInteger(Number(payload?.construct_index))
+      ? Number(payload.construct_index)
+      : 0,
+    min_pos: minPos,
+    max_pos: maxPos,
+    include_child_subconstructs:
+      payload?.include_child_subconstructs === undefined
+        ? true
+        : Boolean(payload.include_child_subconstructs),
+    color_mode:
+      payload?.color_mode === "reset_slot_0" ? "reset_slot_0" : "preserve_bci",
+    boundary_mode:
+      payload?.boundary_mode === "contained" ? "contained" : "anchor",
+    save_target: saveTarget,
+    filename:
+      typeof payload?.filename === "string" && payload.filename.trim()
+        ? payload.filename.trim()
+        : null,
+    profile:
+      typeof payload?.profile === "string" && payload.profile.trim()
+        ? payload.profile.trim()
+        : null,
+  };
+
+  if (saveTarget !== "download") {
+    return request("/api/prefabs/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  }
+
+  // `save_target === "download"` streams the .blueprint JSON attachment directly.
+  const url = `${API_BASE}/api/prefabs/create`;
+  let response;
+  try {
+    response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  } catch (err) {
+    throw new ApiError(
+      `Network error contacting backend (${err?.message || "connection refused"})`,
+      0,
+      null
+    );
+  }
+
+  if (!response.ok) {
+    const fallback = `Request failed (${response.status} ${response.statusText || "Error"})`;
+    let detail = null;
+    let message = fallback;
+    const contentType = response.headers.get("content-type") || "";
+    try {
+      if (contentType.includes("application/json")) {
+        const errBody = await response.json();
+        detail = errBody?.detail ?? errBody;
+        message = formatDetail(errBody?.detail, fallback);
+      } else {
+        const text = (await response.text()).trim();
+        if (text) {
+          detail = text;
+          message = text.slice(0, 300);
+        }
+      }
+    } catch {
+      // Keep fallback status message.
+    }
+    throw new ApiError(message, response.status, detail);
+  }
+
+  const contentDisp = response.headers.get("content-disposition") || "";
+  const defaultName = body.name
+    ? body.name.toLowerCase().endsWith(".blueprint")
+      ? body.name
+      : `${body.name}.blueprint`
+    : "prefab.blueprint";
+  const blob = await response.blob();
+  const filename = parseContentDispositionFilename(contentDisp, defaultName);
+  return {
+    save_target: "download",
+    blob,
+    filename,
+    size_bytes: blob.size,
+  };
+}
+
+export function deletePrefab(prefabId) {
+  const encodedId = encodeURIComponent(String(prefabId));
+  return request(`/api/prefabs/${encodedId}`, { method: "DELETE" });
+}
+
+export function getPrefabDownloadUrl(prefabId) {
+  return `${API_BASE}/api/prefabs/${encodeURIComponent(String(prefabId))}/download`;
+}
+
+export function placePrefab(workspaceId, payload = {}) {
+  const encodedId = encodeURIComponent(String(workspaceId));
+  const rawYaw = Number(payload?.yaw ?? 0);
+  const yaw = Number.isFinite(rawYaw) ? ((Math.trunc(rawYaw) % 4) + 4) % 4 : 0;
+  const position =
+    payload?.position !== undefined && payload?.position !== null
+      ? serializeIntVec3(payload.position, "position")
+      : [0, 0, 0];
+  return request(`/api/editor/${encodedId}/place-prefab`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      prefab_id: payload?.prefab_id ?? null,
+      path: payload?.path ?? null,
+      construct_index: Number.isInteger(Number(payload?.construct_index))
+        ? Number(payload.construct_index)
+        : 0,
+      position,
+      yaw,
+      mirror_x: Boolean(payload?.mirror_x),
+      mode: typeof payload?.mode === "string" ? payload.mode : "auto",
+      collision_mode:
+        typeof payload?.collision_mode === "string"
+          ? payload.collision_mode
+          : "error",
+      preserve_block_data:
+        payload?.preserve_block_data === undefined
+          ? true
+          : Boolean(payload.preserve_block_data),
+      include_instances:
+        payload?.include_instances === undefined
+          ? true
+          : Boolean(payload.include_instances),
+      response_mode: payload?.response_mode === "full" ? "full" : "delta",
+    }),
+  });
+}
+
+// --- D21: Beam Consolidator ---
+
+function normalizeRegionArg(region) {
+  if (region === null || region === undefined) {
+    return null;
+  }
+  if (typeof region !== "object") {
+    throw new Error("region must be an object with min_pos and max_pos.");
+  }
+  if (region.min_pos === undefined && region.max_pos === undefined) {
+    return null;
+  }
+  return {
+    min_pos: serializeIntVec3(region.min_pos, "region.min_pos"),
+    max_pos: serializeIntVec3(region.max_pos, "region.max_pos"),
+  };
+}
+
+export function optimizeBeamsBlueprint(
+  blueprintId,
+  { construct_index = 0, region = null, preserve_paint = true } = {}
+) {
+  const encodedId = encodeURIComponent(String(blueprintId));
+  return request(`/api/blueprints/${encodedId}/optimize-beams`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      construct_index: Number.isInteger(Number(construct_index))
+        ? Number(construct_index)
+        : 0,
+      region: normalizeRegionArg(region),
+      preserve_paint: Boolean(preserve_paint),
+    }),
+  });
+}
+
+export function optimizeBeamsWorkspace(
+  workspaceId,
+  {
+    construct_index = 0,
+    region = null,
+    preserve_paint = true,
+    apply = false,
+    include_instances = true,
+    response_mode = "delta",
+  } = {}
+) {
+  const encodedId = encodeURIComponent(String(workspaceId));
+  return request(`/api/editor/${encodedId}/optimize-beams`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      construct_index: Number.isInteger(Number(construct_index))
+        ? Number(construct_index)
+        : 0,
+      region: normalizeRegionArg(region),
+      preserve_paint: Boolean(preserve_paint),
+      apply: Boolean(apply),
+      include_instances: Boolean(include_instances),
+      response_mode: response_mode === "full" ? "full" : "delta",
+    }),
+  });
+}
+
+// --- D21: Symmetry Audit & Mirror Sync ---
+
+function buildSymmetryAuditPayload(payload = {}) {
+  const rawPlane = Number(payload?.plane_x ?? 0);
+  return {
+    construct_index: Number.isInteger(Number(payload?.construct_index))
+      ? Number(payload.construct_index)
+      : 0,
+    plane_x: Number.isFinite(rawPlane) ? rawPlane : 0,
+    region: normalizeRegionArg(payload?.region),
+    check_color: Boolean(payload?.check_color),
+    include_decorations: Boolean(payload?.include_decorations),
+    generate_sync_plan: Boolean(payload?.generate_sync_plan),
+    source_side:
+      payload?.source_side === "negative" ? "negative" : "positive",
+    include_color:
+      payload?.include_color === undefined
+        ? true
+        : Boolean(payload.include_color),
+  };
+}
+
+export function auditSymmetryBlueprint(blueprintId, payload = {}) {
+  const encodedId = encodeURIComponent(String(blueprintId));
+  return request(`/api/blueprints/${encodedId}/symmetry/audit`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(buildSymmetryAuditPayload(payload)),
+  });
+}
+
+export function auditSymmetryWorkspace(workspaceId, payload = {}) {
+  const encodedId = encodeURIComponent(String(workspaceId));
+  return request(`/api/editor/${encodedId}/symmetry/audit`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(buildSymmetryAuditPayload(payload)),
+  });
+}
+
+export function syncSymmetryWorkspace(workspaceId, payload = {}) {
+  const encodedId = encodeURIComponent(String(workspaceId));
+  const rawPlane = Number(payload?.plane_x ?? 0);
+  return request(`/api/editor/${encodedId}/symmetry/sync`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      construct_index: Number.isInteger(Number(payload?.construct_index))
+        ? Number(payload.construct_index)
+        : 0,
+      plane_x: Number.isFinite(rawPlane) ? rawPlane : 0,
+      source_side:
+        payload?.source_side === "negative" ? "negative" : "positive",
+      region: normalizeRegionArg(payload?.region),
+      include_color:
+        payload?.include_color === undefined
+          ? true
+          : Boolean(payload.include_color),
+      include_decorations: Boolean(payload?.include_decorations),
+      include_instances:
+        payload?.include_instances === undefined
+          ? true
+          : Boolean(payload.include_instances),
+      response_mode: payload?.response_mode === "full" ? "full" : "delta",
     }),
   });
 }

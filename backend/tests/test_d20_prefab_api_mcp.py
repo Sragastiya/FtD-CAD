@@ -11,28 +11,38 @@ import pytest
 from fastapi.testclient import TestClient
 
 from ftd_cad.api import create_app
-from ftd_cad.catalog import Catalog, CatalogItem, DEFAULT_ATTACH, DEFAULT_FLAGS
+from ftd_cad.catalog import Catalog, CatalogItem, DEFAULT_ATTACH, DEFAULT_FLAGS, MeshRecord
 from ftd_cad.config import Settings
 from ftd_cad.mcp_server import FtdCadMcpServer
 
 METAL = "11111111-1111-1111-1111-111111111111"
 ALLOY = "22222222-2222-2222-2222-222222222222"
+MESH_METAL = "99999999-9999-4999-8999-999999999991"
 
 
-def _item(guid: str, name: str) -> CatalogItem:
+def _item(guid: str, name: str, *, mesh_guid: str | None = None) -> CatalogItem:
     return CatalogItem(
         guid=guid, raw_name=name, display_name=name, category="C", category_label="C",
         material_group="Metal", category_color=[0.5] * 3, lod_color=[0.5] * 3,
         cost=5.0, weight=40.0, health=10.0, armour_class=1.0, size_neg=[0, 0, 0], size_pos=[0, 0, 0],
         local_center=[0.0, 0.0, 0.0], voxel_count=1, flags=dict(DEFAULT_FLAGS),
-        attach_directions=dict(DEFAULT_ATTACH), roles=[], is_full_opaque_box=True,
+        attach_directions=dict(DEFAULT_ATTACH), roles=[], mesh_guid=mesh_guid, is_full_opaque_box=True,
     )
 
 
 def _catalog() -> Catalog:
     return Catalog(
-        {METAL: _item(METAL, "Metal"), ALLOY: _item(ALLOY, "Alloy")}, meshes={},
-        base_item_count=2, dup_item_count=0, mesh_count=0, resolved_mesh_count=0,
+        {METAL: _item(METAL, "Metal", mesh_guid=MESH_METAL), ALLOY: _item(ALLOY, "Alloy")},
+        meshes={
+            MESH_METAL: MeshRecord(
+                guid=MESH_METAL,
+                name="metal_cube",
+                obj_path="/virtual/metal_cube.obj",
+                scale=[1.0, 1.0, 1.0],
+                mod_name="Core_Structural",
+            )
+        },
+        base_item_count=2, dup_item_count=0, mesh_count=1, resolved_mesh_count=1,
         mod_count=0, extra_mod_item_count=0, game_dir="", cache_path="", built_at="",
     )
 
@@ -410,3 +420,345 @@ def test_mcp_load_and_open_reject_mixed_selectors(env: dict[str, Any]) -> None:
     _mcp_error(env, "open_workspace", {"path": src, "prefab_id": "pf_x"}, "exactly one")
     loaded_default = _mcp_json(env, "load_blueprint", {"path": str(env["files"]["default_prefab"])})
     assert loaded_default["source_kind"] == "default_prefab"
+
+
+# ---------------------------------------------------------------------------
+# D20 Part 2: inspect preview, upload, REST place-prefab, MCP place_prefab
+# ---------------------------------------------------------------------------
+
+
+def test_inspect_include_preview_and_truncation(env: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    client = env["client"]
+
+    # Default include_preview=False omits "preview"
+    no_prev = client.post("/api/prefabs/inspect", json={"path": str(env["files"]["prefab"])})
+    assert no_prev.status_code == 200
+    assert "preview" not in no_prev.json()
+
+    # include_preview=True returns blocks, subconstructs, bounds, mesh_guids, truncated=False
+    with_prev = client.post(
+        "/api/prefabs/inspect",
+        json={"path": str(env["files"]["prefab"]), "include_preview": True},
+    )
+    assert with_prev.status_code == 200
+    body = with_prev.json()
+    preview = body["preview"]
+    assert preview["name"] == body["name"]
+    assert len(preview["bounds_min"]) == 3
+    assert len(preview["bounds_max"]) == 3
+    assert preview["truncated"] is False
+    assert preview["root_local_rotation"] == [0.0, 0.0, 0.0, 1.0]
+    assert len(preview["blocks"]) == 2
+    assert preview["blocks"][0] == {
+        "guid": METAL,
+        "mesh_guid": MESH_METAL,
+        "position": [0, 0, 0],
+        "rotation_index": 0,
+        "size_info": [1, 1, 1],
+        "local_center": [0.0, 0.0, 0.0],
+    }
+    assert preview["mesh_guids"] == [MESH_METAL]
+    assert len(preview["subconstructs"]) == 1
+    sc0 = preview["subconstructs"][0]
+    assert sc0["local_position"] == [0.0, 0.0, 0.0]
+    assert sc0["local_rotation"] == [0.0, 0.0, 0.0, 1.0]
+    assert len(sc0["blocks"]) == 1
+    assert sc0["blocks"][0]["guid"] == ALLOY
+    assert sc0["blocks"][0]["mesh_guid"] is None
+    assert sc0["subconstructs"] == []
+
+    # Capping MAX_PREFAB_PREVIEW_BLOCKS triggers truncated=True (2 root + 1 child SC = 3 > 2)
+    monkeypatch.setattr("ftd_cad.api.MAX_PREFAB_PREVIEW_BLOCKS", 2)
+    capped = client.post(
+        "/api/prefabs/inspect",
+        json={"path": str(env["files"]["prefab"]), "include_preview": True},
+    )
+    assert capped.status_code == 200
+    assert capped.json()["preview"]["truncated"] is True
+
+    # Capping inside root blocks also truncates cleanly
+    monkeypatch.setattr("ftd_cad.api.MAX_PREFAB_PREVIEW_BLOCKS", 1)
+    capped1 = client.post(
+        "/api/prefabs/inspect",
+        json={"path": str(env["files"]["prefab"]), "include_preview": True},
+    )
+    assert capped1.status_code == 200
+    assert capped1.json()["preview"]["truncated"] is True
+    assert len(capped1.json()["preview"]["blocks"]) == 1
+
+
+def test_upload_prefab_happy_oversize_and_malformed(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = env["client"]
+
+    # Valid upload -> 200 + stored in session store
+    res = client.post(
+        "/api/prefabs/upload",
+        files={"file": ("uploaded_turret.blueprint", _raw_bytes("Uploaded Turret"), "application/json")},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["prefab_id"].startswith("pf_")
+    assert body["summary"]["name"] == "Uploaded Turret"
+    assert body["summary"]["source_kind"] == "session"
+    assert body["size_bytes"] > 0
+    assert env["state"].prefab_store.get_entry(body["prefab_id"]) is not None
+
+    # Malformed JSON -> 400
+    bad_json = client.post(
+        "/api/prefabs/upload",
+        files={"file": ("bad.blueprint", b"{not json", "application/json")},
+    )
+    assert bad_json.status_code == 400
+
+    # Empty file -> 400
+    empty_res = client.post(
+        "/api/prefabs/upload",
+        files={"file": ("empty.blueprint", b"", "application/json")},
+    )
+    assert empty_res.status_code == 400
+
+    # Oversize upload -> 413
+    monkeypatch.setattr("ftd_cad.api.MAX_BLUEPRINT_BYTES", 32)
+    big_res = client.post(
+        "/api/prefabs/upload",
+        files={"file": ("big.blueprint", _raw_bytes("Too Big"), "application/json")},
+    )
+    assert big_res.status_code == 413
+
+
+def test_rest_place_prefab_modes_collisions_security_and_undo_redo(env: dict[str, Any]) -> None:
+    client = env["client"]
+
+    # Open blank workspace
+    ws_open = client.post("/api/editor/open", json={"blank": True, "name": "Host", "include_instances": False})
+    assert ws_open.status_code == 200
+    ws_id = ws_open.json()["workspace_id"]
+
+    # 1. Stamp a plain root-only prefab (extracted via /api/prefabs/create into session)
+    created = _create(env, name="RootOnly", include_child_subconstructs=False)
+    assert created.status_code == 200
+    prefab_id = created.json()["prefab_id"]
+
+    stamped = client.post(
+        f"/api/editor/{ws_id}/place-prefab",
+        json={
+            "prefab_id": prefab_id,
+            "construct_index": 0,
+            "position": [1, 0, 0],
+            "yaw": 0,
+            "mode": "stamp_blocks",
+            "collision_mode": "error",
+            "response_mode": "delta",
+        },
+    )
+    assert stamped.status_code == 200
+    s_body = stamped.json()
+    assert s_body["response_mode"] == "delta"
+    assert s_body["summary"]["total_blocks"] == 2
+    assert s_body["last_op"]["type"] == "place_prefab"
+    assert s_body["last_op"]["mode"] == "stamp_blocks"
+    assert s_body["last_op"]["prefab_name"] == "RootOnly"
+    assert s_body["last_op"]["stamped_blocks"] == 2
+    assert s_body["last_op"]["attached_subconstructs"] == 0
+    assert s_body["last_op"]["block_data_preserved"] == 0
+
+    # 2. Collision modes at overlapping position [1, 0, 0]:
+    # collision_mode="error" -> 400
+    col_err = client.post(
+        f"/api/editor/{ws_id}/place-prefab",
+        json={"prefab_id": prefab_id, "position": [1, 0, 0], "mode": "stamp_blocks", "collision_mode": "error"},
+    )
+    assert col_err.status_code == 400
+
+    # collision_mode="skip" -> skips colliding blocks (placed=0, skipped=2)
+    col_skip = client.post(
+        f"/api/editor/{ws_id}/place-prefab",
+        json={"prefab_id": prefab_id, "position": [1, 0, 0], "mode": "stamp_blocks", "collision_mode": "skip"},
+    )
+    assert col_skip.status_code == 200
+    assert col_skip.json()["last_op"]["skipped"] == 2
+    assert col_skip.json()["last_op"]["stamped_blocks"] == 0
+
+    # collision_mode="overwrite" -> replaces colliding blocks (deleted=2, stamped_blocks=2)
+    col_over = client.post(
+        f"/api/editor/{ws_id}/place-prefab",
+        json={"prefab_id": prefab_id, "position": [1, 0, 0], "mode": "stamp_blocks", "collision_mode": "overwrite"},
+    )
+    assert col_over.status_code == 200
+    assert col_over.json()["last_op"]["deleted"] == 2
+    assert col_over.json()["last_op"]["stamped_blocks"] == 2
+    assert col_over.json()["summary"]["total_blocks"] == 2
+
+    # 3. Attach subconstruct mode (from disk path in SubObjectsVersion2)
+    attached = client.post(
+        f"/api/editor/{ws_id}/place-prefab",
+        json={
+            "path": str(env["files"]["subobject"]),
+            "position": [0, 2, 0],
+            "yaw": 1,
+            "mode": "attach_subconstruct",
+            "include_instances": False,
+            "response_mode": "delta",
+        },
+    )
+    assert attached.status_code == 200
+    a_body = attached.json()
+    # Adding SCs automatically falls back to response_mode="full"
+    assert a_body["response_mode"] == "full"
+    assert a_body["last_op"]["mode"] == "attach_subconstruct"
+    assert a_body["last_op"]["prefab_name"] == "subobject"
+    assert a_body["last_op"]["attached_subconstructs"] == 2  # root + child SC from _raw_bytes
+    assert a_body["last_op"]["attached_subconstruct_blocks"] == 3
+    assert len(a_body["last_op"]["attached_construct_indices"]) == 2
+    assert len(a_body["scene"]["constructs"]) == 3  # Main Hull + 2 attached SCs
+    assert a_body["scene"]["summary"]["total_blocks"] == 5
+
+    # Single UNDO detaches the attached subconstructs cleanly
+    undone = client.post(f"/api/editor/{ws_id}/undo", json={"include_instances": False})
+    assert undone.status_code == 200
+    assert len(undone.json()["scene"]["constructs"]) == 1
+    assert undone.json()["scene"]["summary"]["total_blocks"] == 2
+
+    # Single REDO re-attaches them cleanly
+    redone = client.post(f"/api/editor/{ws_id}/redo", json={"include_instances": False})
+    assert redone.status_code == 200
+    assert len(redone.json()["scene"]["constructs"]) == 3
+    assert redone.json()["scene"]["summary"]["total_blocks"] == 5
+
+    # 4. Security & validation errors
+    assert client.post(
+        f"/api/editor/{ws_id}/place-prefab",
+        json={"path": str(env["files"]["outside"])},
+    ).status_code == 403
+    assert client.post(
+        f"/api/editor/{ws_id}/place-prefab",
+        json={"path": str(env["escape_path"])},
+    ).status_code == 403
+    assert client.post(
+        f"/api/editor/{ws_id}/place-prefab",
+        json={"prefab_id": "pf_missing"},
+    ).status_code == 404
+    assert client.post(
+        "/api/editor/ws_missing/place-prefab",
+        json={"prefab_id": prefab_id},
+    ).status_code == 404
+    assert client.post(
+        f"/api/editor/{ws_id}/place-prefab",
+        json={},
+    ).status_code == 400
+    assert client.post(
+        f"/api/editor/{ws_id}/place-prefab",
+        json={"prefab_id": prefab_id, "path": str(env["files"]["prefab"])},
+    ).status_code == 400
+    assert client.post(
+        f"/api/editor/{ws_id}/place-prefab",
+        json={"prefab_id": prefab_id, "construct_index": True},
+    ).status_code == 400
+    assert client.post(
+        f"/api/editor/{ws_id}/place-prefab",
+        json={"prefab_id": prefab_id, "yaw": True},
+    ).status_code == 400
+    assert client.post(
+        f"/api/editor/{ws_id}/place-prefab",
+        json={"prefab_id": prefab_id, "mode": "bogus"},
+    ).status_code == 400
+
+
+def test_mcp_place_prefab_happy_security_and_unknown_arg(env: dict[str, Any]) -> None:
+    ws = _mcp_json(env, "open_workspace", {"blank": True, "name": "McpHost"})
+    ws_id = ws["workspace_id"]
+
+    # Create session prefab inside MCP server state, then stamp it with place_prefab
+    created = _mcp_json(env, "create_prefab", _mcp_create_args(env, name="McpStamp"))
+    prefab_id = created["prefab_id"]
+
+    placed = _mcp_json(
+        env,
+        "place_prefab",
+        {
+            "workspace_id": ws_id,
+            "prefab_id": prefab_id,
+            "position": [2, 0, 0],
+            "yaw": 1,
+            "mode": "stamp_blocks",
+        },
+    )
+    assert placed["summary"]["total_blocks"] == 1
+    assert placed["scene"]["instances"]["count"] == 0
+    assert placed["source_kind"] == "constructable"
+    assert placed["last_op"]["type"] == "place_prefab"
+    assert placed["last_op"]["stamped_blocks"] == 1
+
+    # Single undo removes stamped blocks
+    undone = _mcp_json(env, "undo_redo_workspace", {"workspace_id": ws_id, "action": "undo"})
+    assert undone["summary"]["total_blocks"] == 0
+
+    # Place from read-only default_prefab path works
+    from_path = _mcp_json(
+        env,
+        "place_prefab",
+        {"workspace_id": ws_id, "path": str(env["files"]["default_prefab"]), "mode": "attach_subconstruct"},
+    )
+    assert from_path["last_op"]["attached_subconstructs"] == 2
+    assert from_path["summary"]["total_blocks"] == 3
+
+    # 403 allowlist rejection for outside path
+    _mcp_error(
+        env,
+        "place_prefab",
+        {"workspace_id": ws_id, "path": str(env["files"]["outside"])},
+        "403",
+    )
+
+    # Unknown argument rejected
+    _mcp_error(
+        env,
+        "place_prefab",
+        {"workspace_id": ws_id, "prefab_id": prefab_id, "unknown_param": 1},
+        "Unknown argument",
+    )
+
+
+def test_rest_prefab_deep_recursion_non_finite_and_bad_block_ids_return_400(env: dict[str, Any]) -> None:
+    client = env["client"]
+    ws_id = client.post("/api/editor/open", json={"blank": True, "name": "SecHost", "include_instances": False}).json()[
+        "workspace_id"
+    ]
+
+    # 1. Deep SC recursion (>64 levels) returns 400 (never 500) on inspect(include_preview=True) and place-prefab
+    node = _construct(0, [], [], [], pid=70)
+    for lvl in range(69, -1, -1):
+        node = _construct(0, [], [], [], pid=lvl, scs=[node])
+    deep_path = env["prefabs_dir"] / "deep_sc.blueprint"
+    deep_path.write_bytes(json.dumps({"Name": "DeepSC", "Version": 3, "ItemDictionary": {}, "Blueprint": node}).encode())
+
+    insp_deep = client.post("/api/prefabs/inspect", json={"path": str(deep_path), "include_preview": True})
+    assert insp_deep.status_code == 400
+
+    place_deep = client.post(
+        f"/api/editor/{ws_id}/place-prefab",
+        json={"path": str(deep_path), "mode": "attach_subconstruct"},
+    )
+    assert place_deep.status_code == 400
+
+    # 2. Non-finite Infinity / NaN JSON constant returns 400 (never 500)
+    inf_path = env["prefabs_dir"] / "inf_prefab.blueprint"
+    inf_path.write_bytes(
+        b'{"Name":"Inf","Version":3,"ItemDictionary":{"1":"'
+        + METAL.encode()
+        + b'"},"Blueprint":{"BlockIds":[1],"BLP":[[Infinity,0,0]],"BLR":[0],"BCI":[0],"SCs":[]}}'
+    )
+    place_inf = client.post(f"/api/editor/{ws_id}/place-prefab", json={"path": str(inf_path)})
+    assert place_inf.status_code == 400
+
+    # 3. Bad BlockIds (float / bool / overflow) returns 400 (never 500)
+    for tag, raw_bid in (("float", 1.5), ("bool", True), ("overflow", 10**25)):
+        bad_path = env["prefabs_dir"] / f"bad_bid_{tag}.blueprint"
+        bad_bp = _construct(0, [raw_bid], ["0,0,0"], [0], pid=-1)  # type: ignore[list-item]
+        bad_path.write_bytes(
+            json.dumps({"Name": f"Bad_{tag}", "Version": 3, "ItemDictionary": {"1": METAL}, "Blueprint": bad_bp}).encode()
+        )
+        res = client.post(f"/api/editor/{ws_id}/place-prefab", json={"path": str(bad_path), "mode": "stamp_blocks"})
+        assert res.status_code == 400, f"Expected 400 for {tag}, got {res.status_code}: {res.text}"

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import pytest
 
+from ftd_cad import beam_optimizer
 from ftd_cad.beam_optimizer import (
     BEAM_LENGTHS,
+    MAX_PLACE_BLOCKS_PER_OP,
     BeamOptimizeError,
     beam_voxels,
     discover_beam_families,
@@ -450,3 +452,183 @@ def test_ops_apply_cleanly_in_workspace_and_preserve_volume():
     # The run of 7 became 4+3; the isolated block remains.
     guids = [after.construct_blocks[0][i].guid for i in range(len(after.construct_blocks[0]))]
     assert sorted(guids) == sorted([METAL4, METAL3, METAL])
+
+
+def test_sparse_slot_indices_remapping_and_block_data():
+    catalog = _catalog()
+    # Basic sparse remapping simulating deleted None holes in cs.slots.
+    loaded = _run(catalog, length=4)
+    sparse_slots = [0, 3, 7, 12]
+    result = plan_beam_consolidation(loaded, catalog, slot_indices=sparse_slots)
+    assert result["placed_beam_count"] == 1
+    assert result["removed_unit_count"] == 4
+    assert result["placements"][0]["block_indices"] == [0, 3, 7, 12]
+    assert result["delete_slot_indices"] == [0, 3, 7, 12]
+    assert result["ops"][0] == {
+        "type": "delete_blocks",
+        "construct_index": 0,
+        "block_indices": [0, 3, 7, 12],
+    }
+
+    # BlockData on compact index 1 (slot 3) must skip z=1 and leave z=2,3 (slots 7, 12).
+    loaded_bd = _loaded(
+        catalog,
+        [(METAL, (0, 0, z)) for z in range(4)],
+        block_data=[1],
+    )
+    res_bd = plan_beam_consolidation(loaded_bd, catalog, slot_indices=[0, 3, 7, 12])
+    assert res_bd["skipped_block_data_count"] == 1
+    assert [p["length"] for p in res_bd["placements"]] == [2]
+    assert res_bd["placements"][0]["position"] == [0, 0, 2]
+    assert res_bd["placements"][0]["block_indices"] == [7, 12]
+    assert res_bd["delete_slot_indices"] == [7, 12]
+    assert res_bd["ops"][0]["block_indices"] == [7, 12]
+
+    # Disambiguate compact index vs slot index: compact index 3 has BlockData,
+    # while compact index 0 happens to map to slot index 3. Compact index 3
+    # (z=3, slot 20) must be skipped, leaving z=0,1,2 (slots 3, 7, 12).
+    loaded_bd_disambig = _loaded(
+        catalog,
+        [(METAL, (0, 0, z)) for z in range(4)],
+        block_data=[3],
+    )
+    res_disambig = plan_beam_consolidation(
+        loaded_bd_disambig, catalog, slot_indices=[3, 7, 12, 20]
+    )
+    assert res_disambig["skipped_block_data_count"] == 1
+    assert [p["length"] for p in res_disambig["placements"]] == [3]
+    assert res_disambig["placements"][0]["position"] == [0, 0, 0]
+    assert res_disambig["placements"][0]["block_indices"] == [3, 7, 12]
+    assert res_disambig["delete_slot_indices"] == [3, 7, 12]
+    assert res_disambig["ops"][0]["block_indices"] == [3, 7, 12]
+
+    # BlockStringData also uses compact index while emitting remapped slot indices.
+    loaded_sd = _loaded(
+        catalog,
+        [(METAL, (0, 0, z)) for z in range(4)],
+        string_data=[0],
+    )
+    res_sd = plan_beam_consolidation(loaded_sd, catalog, slot_indices=(2, 5, 9, 14))
+    assert res_sd["skipped_block_data_count"] == 1
+    assert [p["length"] for p in res_sd["placements"]] == [3]
+    assert res_sd["placements"][0]["block_indices"] == [5, 9, 14]
+    assert res_sd["delete_slot_indices"] == [5, 9, 14]
+    assert res_sd["ops"][0]["block_indices"] == [5, 9, 14]
+
+    # No-op construct with valid slot_indices returns empty delete_slot_indices.
+    noop = plan_beam_consolidation(_run(catalog, length=1), catalog, slot_indices=[9])
+    assert noop["delete_slot_indices"] == []
+    assert noop["ops"] == []
+
+
+def test_sparse_workspace_slots_end_to_end():
+    from ftd_cad.editor import BlueprintWorkspace
+
+    catalog = _catalog()
+    specs = [
+        (METAL, (10, 0, 0)),  # slot 0 -> deleted to create hole
+        (METAL, (0, 0, 0)),   # slot 1
+        (METAL, (11, 0, 0)),  # slot 2 -> deleted to create hole
+        (METAL, (0, 0, 1)),   # slot 3
+        (METAL, (0, 0, 2)),   # slot 4
+        (METAL, (12, 0, 0)),  # slot 5 -> deleted to create hole
+        (METAL, (0, 0, 3)),   # slot 6
+        (METAL, (5, 5, 5)),   # slot 7 -> isolated surviving block
+    ]
+    loaded = _loaded(catalog, specs)
+    workspace = BlueprintWorkspace.from_loaded(loaded, catalog)
+    workspace.apply_operation(
+        {"type": "delete_blocks", "construct_index": 0, "block_indices": [0, 2, 5]}
+    )
+    current_loaded, slot_map = workspace.current_loaded_and_slot_map(0)
+    assert slot_map == [1, 3, 4, 6, 7]
+
+    volume_before = current_loaded.scene["summary"]["total_volume_voxels"]
+    result = plan_beam_consolidation(current_loaded, catalog, slot_indices=slot_map)
+    assert result["placements"][0]["block_indices"] == [1, 3, 4, 6]
+    assert result["delete_slot_indices"] == [1, 3, 4, 6]
+    assert result["ops"][0]["block_indices"] == [1, 3, 4, 6]
+
+    for op in result["ops"]:
+        workspace.apply_operation(op)
+    after = workspace.current_loaded
+    assert after.scene["summary"]["total_blocks"] == 2
+    assert after.scene["summary"]["total_volume_voxels"] == volume_before
+    surviving = sorted(
+        (b.guid, tuple(b.local_position)) for b in after.construct_blocks[0]
+    )
+    assert surviving == sorted([(METAL4, (0, 0, 0)), (METAL, (5, 5, 5))])
+
+
+@pytest.mark.parametrize(
+    "bad_slot_indices",
+    [
+        [],
+        [0, 1, 2],
+        [0, 1, 2, 3, 4],
+        [0, True, 2, 3],
+        [False, 1, 2, 3],
+        [0, -1, 2, 3],
+        [0, 1.0, 2, 3],
+        [0, "1", 2, 3],
+        {0, 1, 2, 3},
+        123,
+        "0123",
+        b"\x00\x01\x02\x03",
+    ],
+)
+def test_invalid_slot_indices_raises(bad_slot_indices):
+    catalog = _catalog()
+    loaded = _run(catalog, length=4)
+    with pytest.raises(BeamOptimizeError):
+        plan_beam_consolidation(loaded, catalog, slot_indices=bad_slot_indices)
+
+
+def test_delete_blocks_ops_chunking(monkeypatch):
+    assert MAX_PLACE_BLOCKS_PER_OP == 20_000
+    catalog = _catalog()
+    loaded = _run(catalog, length=7)
+    sparse_slots = [10, 20, 30, 40, 50, 60, 70]
+
+    # Exact boundary (<= chunk limit): single delete_blocks op.
+    monkeypatch.setattr(beam_optimizer, "MAX_PLACE_BLOCKS_PER_OP", 7)
+    res_single = plan_beam_consolidation(loaded, catalog, slot_indices=sparse_slots)
+    delete_ops_single = [op for op in res_single["ops"] if op["type"] == "delete_blocks"]
+    place_ops_single = [op for op in res_single["ops"] if op["type"] == "place_blocks"]
+    assert len(delete_ops_single) == 1
+    assert delete_ops_single[0]["block_indices"] == sparse_slots
+    assert len(place_ops_single) == 1
+    assert res_single["delete_slot_indices"] == sparse_slots
+
+    # Above chunk limit (> chunk limit): multiple chunked delete_blocks ops before place_blocks ops.
+    monkeypatch.setattr(beam_optimizer, "MAX_PLACE_BLOCKS_PER_OP", 3)
+    res_chunked = plan_beam_consolidation(loaded, catalog, slot_indices=sparse_slots)
+    assert [op["type"] for op in res_chunked["ops"]] == [
+        "delete_blocks",
+        "delete_blocks",
+        "delete_blocks",
+        "place_blocks",
+    ]
+    delete_chunks = [
+        op["block_indices"]
+        for op in res_chunked["ops"]
+        if op["type"] == "delete_blocks"
+    ]
+    assert delete_chunks == [[10, 20, 30], [40, 50, 60], [70]]
+    assert all(
+        op["construct_index"] == 0
+        for op in res_chunked["ops"]
+        if op["type"] == "delete_blocks"
+    )
+    assert [idx for chunk in delete_chunks for idx in chunk] == res_chunked["delete_slot_indices"]
+    assert res_chunked["delete_slot_indices"] == sparse_slots
+
+    # Chunk limit of 1 exercises both delete_blocks and place_blocks chunking together.
+    monkeypatch.setattr(beam_optimizer, "MAX_PLACE_BLOCKS_PER_OP", 1)
+    res_both = plan_beam_consolidation(loaded, catalog, slot_indices=sparse_slots)
+    assert [op["type"] for op in res_both["ops"]] == (
+        ["delete_blocks"] * 7 + ["place_blocks"] * 2
+    )
+    assert [
+        op["block_indices"] for op in res_both["ops"] if op["type"] == "delete_blocks"
+    ] == [[s] for s in sparse_slots]

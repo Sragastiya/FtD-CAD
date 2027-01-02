@@ -19,6 +19,12 @@ import {
   translateBox,
 } from "./selection_box.js";
 import { VoxelRayIndex } from "./voxel_dda.js";
+import {
+  DEFAULT_CUTAWAY_STATE,
+  cutawayToFtdClipPlane,
+  cutawayToThreeClipPlane,
+  normalizeCutawayConfig,
+} from "./cutaway.js";
 
 const BLOCK_INSET_SCALE = 0.985;
 const CLICK_DRAG_THRESHOLD_PX = 5;
@@ -494,6 +500,7 @@ export class Viewport {
       antialias: true,
       powerPreference: "high-performance",
     });
+    this.renderer.localClippingEnabled = true;
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.setSize(width, height, false);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -554,18 +561,29 @@ export class Viewport {
     this._setupLights();
     this._setupSelectionHighlight();
 
+    // D21 Live Section Cutaway & Symmetry Overlay state
+    this._cutawayConfig = { ...DEFAULT_CUTAWAY_STATE };
+    this._cutawayThreePlane = new THREE.Plane(new THREE.Vector3(1, 0, 0), 0);
+    this._activeClippingPlanes = [];
+    this._cutawayFtdClipPlanes = null;
+    this._cutawayPlaneVisual = null;
+    this._symmetryOverlayGroup = null;
+
     // Shared persistent materials (FrontSide/DoubleSide split) & unit box geometry
     this.solidClosedMeshMaterial = new THREE.MeshLambertMaterial({
       color: 0xffffff,
       side: THREE.FrontSide,
+      clippingPlanes: this._activeClippingPlanes,
     });
     this.solidOpenMeshMaterial = new THREE.MeshLambertMaterial({
       color: 0xffffff,
       side: THREE.DoubleSide,
+      clippingPlanes: this._activeClippingPlanes,
     });
     this.solidBoxMaterial = new THREE.MeshLambertMaterial({
       color: 0xffffff,
       side: THREE.FrontSide,
+      clippingPlanes: this._activeClippingPlanes,
     });
     this._sharedMaterials = new Set([
       this.solidClosedMeshMaterial,
@@ -668,12 +686,18 @@ export class Viewport {
       mirror: { enabled: false, axis: "x", plane: 0 },
       boxCornerA: null,
       boxCornerB: null,
+      activePrefab: null,
+      stampYaw: 0,
+      stampMirrorX: false,
     };
     this.editGhostGroup = null;
     this.editGhostPrimary = null;
     this.editGhostMirror = null;
     this.editGhostPrimaryMat = null;
     this.editGhostPrimaryEdgeMat = null;
+    this._prefabGhostData = null;
+    this._prefabGhostGroup = null;
+    this._prefabGhostDirty = false;
     this.mirrorPlaneGroup = null;
     this.boxSelectionGroup = null;
     this._boxHandleMeshes = [];
@@ -1811,6 +1835,10 @@ export class Viewport {
   }
 
   _disposeMeshGroup() {
+    this._disposePrefabGhostGroup();
+    if (this._prefabGhostData) {
+      this._prefabGhostDirty = true;
+    }
     if (this.meshGroup) {
       this.scene.remove(this.meshGroup);
       disposeObject3D(this.meshGroup, this._sharedMaterials, this._sharedGeometries);
@@ -2271,8 +2299,913 @@ export class Viewport {
     return hadStroke;
   }
 
+  _syncCutawayMaterials({ enabledChanged = false } = {}) {
+    const enabled = Boolean(this._cutawayConfig?.enabled);
+    const closedSide = enabled ? THREE.DoubleSide : THREE.FrontSide;
+    const planes = this._activeClippingPlanes;
+
+    const applyMat = (mat, isClosed) => {
+      if (!mat) return;
+      mat.clippingPlanes = planes;
+      if (isClosed) {
+        mat.side = closedSide;
+      }
+      if (enabledChanged) {
+        mat.needsUpdate = true;
+      }
+    };
+
+    applyMat(this.solidClosedMeshMaterial, true);
+    applyMat(this.solidOpenMeshMaterial, false);
+    applyMat(this.solidBoxMaterial, true);
+    applyMat(this.boxGhostMaterial, true);
+    applyMat(this.ghostClosedMeshMaterial, true);
+    applyMat(this.ghostOpenMeshMaterial, false);
+    applyMat(this.ghostFallbackBoxMaterial, true);
+  }
+
+  _disposeCutawayPlaneVisual() {
+    if (this._cutawayPlaneVisual) {
+      this.scene.remove(this._cutawayPlaneVisual);
+      disposeObject3D(this._cutawayPlaneVisual);
+      this._cutawayPlaneVisual = null;
+    }
+  }
+
+  _updateCutawayPlaneVisual() {
+    if (!this._cutawayConfig?.enabled) {
+      if (this._cutawayPlaneVisual) {
+        this._cutawayPlaneVisual.visible = false;
+      }
+      return;
+    }
+
+    if (!this._cutawayPlaneVisual) {
+      const grp = new THREE.Group();
+      grp.name = "ftd_cutaway_plane_visual";
+
+      const quadGeo = new THREE.PlaneGeometry(1, 1);
+      const quadMat = new THREE.MeshBasicMaterial({
+        color: 0xf59e0b,
+        transparent: true,
+        opacity: 0.08,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const quad = new THREE.Mesh(quadGeo, quadMat);
+      quad.renderOrder = 12;
+      grp.add(quad);
+
+      const borderVerts = new Float32Array([
+        -0.5, -0.5, 0,  0.5, -0.5, 0,
+         0.5, -0.5, 0,  0.5,  0.5, 0,
+         0.5,  0.5, 0, -0.5,  0.5, 0,
+        -0.5,  0.5, 0, -0.5, -0.5, 0,
+      ]);
+      const borderGeo = new THREE.BufferGeometry();
+      borderGeo.setAttribute(
+        "position",
+        new THREE.Float32BufferAttribute(borderVerts, 3)
+      );
+      const borderMat = new THREE.LineBasicMaterial({
+        color: 0xfbbf24,
+        transparent: true,
+        opacity: 0.72,
+        depthWrite: false,
+      });
+      const border = new THREE.LineSegments(borderGeo, borderMat);
+      border.renderOrder = 13;
+      grp.add(border);
+
+      this.scene.add(grp);
+      this._cutawayPlaneVisual = grp;
+    }
+
+    const bMin = this.boundsMin || [-10, -10, -10];
+    const bMax = this.boundsMax || [10, 10, 10];
+    const midX = (bMin[0] + bMax[0]) * 0.5;
+    const midY = (bMin[1] + bMax[1]) * 0.5;
+    const midZ = (bMin[2] + bMax[2]) * 0.5;
+    const spanX = Math.max(12, Math.min(260, bMax[0] - bMin[0] + 4));
+    const spanY = Math.max(12, Math.min(260, bMax[1] - bMin[1] + 4));
+    const spanZ = Math.max(12, Math.min(260, bMax[2] - bMin[2] + 4));
+
+    const { axis, value } = this._cutawayConfig;
+    const vis = this._cutawayPlaneVisual;
+    if (axis === "x") {
+      vis.position.set(-value, midY, midZ);
+      vis.rotation.set(0, Math.PI * 0.5, 0);
+      vis.scale.set(spanZ, spanY, 1);
+    } else if (axis === "y") {
+      vis.position.set(-midX, value, midZ);
+      vis.rotation.set(Math.PI * 0.5, 0, 0);
+      vis.scale.set(spanX, spanZ, 1);
+    } else {
+      vis.position.set(-midX, midY, value);
+      vis.rotation.set(0, 0, 0);
+      vis.scale.set(spanX, spanY, 1);
+    }
+    vis.visible = true;
+  }
+
+  setCutawayConfig(cfg) {
+    const prev = this._cutawayConfig;
+    const next = normalizeCutawayConfig(cfg);
+    const enabledChanged = prev.enabled !== next.enabled;
+    this._cutawayConfig = next;
+
+    if (next.enabled) {
+      const threePlane = cutawayToThreeClipPlane(next);
+      const ftdPlane = cutawayToFtdClipPlane(next);
+      this._cutawayThreePlane.normal.set(
+        threePlane.normal[0],
+        threePlane.normal[1],
+        threePlane.normal[2]
+      );
+      this._cutawayThreePlane.constant = threePlane.constant;
+      this._cutawayFtdClipPlanes = [ftdPlane];
+      if (this._activeClippingPlanes.length === 0) {
+        this._activeClippingPlanes = [this._cutawayThreePlane];
+      }
+    } else {
+      this._cutawayFtdClipPlanes = null;
+      this._activeClippingPlanes = [];
+    }
+
+    if (enabledChanged) {
+      this._syncCutawayMaterials({ enabledChanged: true });
+      if (this.aliveFlags && this.visibleFlags && this.slotCapacity > 0) {
+        this.applyVisibility(
+          this._lastHiddenConstructs,
+          this._lastSlicePredicate,
+          this._lastStatusFilter
+        );
+      }
+    }
+
+    this._updateCutawayPlaneVisual();
+    this.requestRender();
+    return { ...this._cutawayConfig };
+  }
+
+  getCutawayConfig() {
+    return { ...this._cutawayConfig };
+  }
+
+  _disposeSymmetryOverlay() {
+    if (this._symmetryOverlayGroup) {
+      this.scene.remove(this._symmetryOverlayGroup);
+      disposeObject3D(
+        this._symmetryOverlayGroup,
+        this._sharedMaterials,
+        this._sharedGeometries
+      );
+      this._symmetryOverlayGroup = null;
+    }
+  }
+
+  setSymmetryOverlay(overlayData) {
+    this._disposeSymmetryOverlay();
+    if (!overlayData || typeof overlayData !== "object" || !overlayData.enabled) {
+      this.requestRender();
+      return;
+    }
+
+    const constructIndex = Number.isInteger(overlayData.constructIndex)
+      ? overlayData.constructIndex
+      : Number.isInteger(overlayData.construct_index)
+        ? overlayData.construct_index
+        : 0;
+    const rawPlaneX =
+      overlayData.planeX !== undefined
+        ? overlayData.planeX
+        : overlayData.plane_x;
+    const planeX = Number.isFinite(Number(rawPlaneX)) ? Number(rawPlaneX) : 0;
+    const findings = Array.isArray(overlayData.findings)
+      ? overlayData.findings
+      : [];
+
+    const xf = this._getConstructTransform(constructIndex);
+    const group = new THREE.Group();
+    group.name = "ftd_symmetry_overlay";
+
+    // 1. Translucent cyan/teal symmetry plane quad + border wireframe at x = planeX
+    const bMin = this.boundsMin || [-10, -10, -10];
+    const bMax = this.boundsMax || [10, 10, 10];
+    const spanY = Math.max(16, Math.min(220, bMax[1] - bMin[1] + 6));
+    const spanZ = Math.max(16, Math.min(220, bMax[2] - bMin[2] + 6));
+    const worldMidThree = ftdToThreeCenter(
+      (bMin[0] + bMax[0]) * 0.5,
+      (bMin[1] + bMax[1]) * 0.5,
+      (bMin[2] + bMax[2]) * 0.5
+    );
+    const midLocal = this._threePointToConstructLocal(worldMidThree, xf);
+    const planeCenterLocal = [
+      planeX,
+      Math.round(midLocal[1]),
+      Math.round(midLocal[2]),
+    ];
+
+    const planeInner = new THREE.Group();
+    const planeGeo = new THREE.PlaneGeometry(spanZ, spanY);
+    const planeMat = new THREE.MeshBasicMaterial({
+      color: 0x14b8a6,
+      transparent: true,
+      opacity: 0.14,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const planeQuad = new THREE.Mesh(planeGeo, planeMat);
+    planeQuad.renderOrder = 14;
+    planeInner.add(planeQuad);
+
+    const hz = spanZ * 0.5;
+    const hy = spanY * 0.5;
+    const borderVerts = new Float32Array([
+      -hz, -hy, 0,  hz, -hy, 0,
+       hz, -hy, 0,  hz,  hy, 0,
+       hz,  hy, 0, -hz,  hy, 0,
+      -hz,  hy, 0, -hz, -hy, 0,
+    ]);
+    const borderGeo = new THREE.BufferGeometry();
+    borderGeo.setAttribute(
+      "position",
+      new THREE.Float32BufferAttribute(borderVerts, 3)
+    );
+    const borderMat = new THREE.LineBasicMaterial({
+      color: 0x2dd4bf,
+      transparent: true,
+      opacity: 0.85,
+      depthWrite: false,
+    });
+    const borderLines = new THREE.LineSegments(borderGeo, borderMat);
+    borderLines.renderOrder = 14;
+    planeInner.add(borderLines);
+    planeInner.rotation.y = Math.PI * 0.5;
+
+    const planePose = this._constructLocalToThree(
+      planeCenterLocal,
+      [0, 0, 0, 1],
+      xf
+    );
+    const planeRoot = new THREE.Group();
+    planeRoot.position.copy(planePose.position);
+    planeRoot.quaternion.copy(planePose.quaternion);
+    planeRoot.add(planeInner);
+    group.add(planeRoot);
+
+    // 2. Color-coded highlight boxes (InstancedMesh) + wireframes for findings
+    const colorMissing = new THREE.Color(0xef4444);
+    const colorMismatch = new THREE.Color(0xf59e0b);
+    const colorStraddle = new THREE.Color(0xec4899);
+
+    const validFindings = [];
+    const expectedGhostPositions = [];
+    for (let i = 0; i < findings.length; i += 1) {
+      const f = findings[i];
+      if (!f || !Array.isArray(f.position) || f.position.length < 3) continue;
+      const px = Number(f.position[0]);
+      const py = Number(f.position[1]);
+      const pz = Number(f.position[2]);
+      if (!Number.isFinite(px) || !Number.isFinite(py) || !Number.isFinite(pz)) {
+        continue;
+      }
+      const status = typeof f.status === "string" ? f.status : "";
+      let color = colorMismatch;
+      if (status === "missing_counterpart") {
+        color = colorMissing;
+        const expPos = Array.isArray(f.expected_position)
+          ? f.expected_position
+          : Array.isArray(f.expectedPosition)
+            ? f.expectedPosition
+            : null;
+        if (
+          expPos &&
+          expPos.length >= 3 &&
+          Number.isFinite(Number(expPos[0])) &&
+          Number.isFinite(Number(expPos[1])) &&
+          Number.isFinite(Number(expPos[2]))
+        ) {
+          expectedGhostPositions.push([
+            Number(expPos[0]),
+            Number(expPos[1]),
+            Number(expPos[2]),
+          ]);
+        }
+      } else if (status === "straddling_asymmetric") {
+        color = colorStraddle;
+      }
+      validFindings.push({ pos: [px, py, pz], color });
+    }
+
+    if (validFindings.length > 0) {
+      const boxMat = new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.36,
+        depthTest: false,
+        depthWrite: false,
+      });
+      const instMesh = new THREE.InstancedMesh(
+        this._sharedUnitBoxGeo,
+        boxMat,
+        validFindings.length
+      );
+      instMesh.renderOrder = 15;
+      instMesh.frustumCulled = false;
+
+      const edgeVertsPerBox = UNIT_BOX_EDGE_VERTS.length;
+      const wirePos = new Float32Array(validFindings.length * edgeVertsPerBox);
+      const wireCol = new Float32Array(validFindings.length * edgeVertsPerBox);
+      const tmpV = new THREE.Vector3();
+      const boxScale = new THREE.Vector3(1.04, 1.04, 1.04);
+
+      for (let i = 0; i < validFindings.length; i += 1) {
+        const entry = validFindings[i];
+        const pose = this._constructLocalToThree(entry.pos, [0, 0, 0, 1], xf);
+        TMP_MAT4.compose(pose.position, pose.quaternion, boxScale);
+        instMesh.setMatrixAt(i, TMP_MAT4);
+        instMesh.setColorAt(i, entry.color);
+
+        const base = i * edgeVertsPerBox;
+        for (let k = 0; k < edgeVertsPerBox; k += 3) {
+          tmpV
+            .set(
+              UNIT_BOX_EDGE_VERTS[k],
+              UNIT_BOX_EDGE_VERTS[k + 1],
+              UNIT_BOX_EDGE_VERTS[k + 2]
+            )
+            .applyMatrix4(TMP_MAT4);
+          wirePos[base + k] = tmpV.x;
+          wirePos[base + k + 1] = tmpV.y;
+          wirePos[base + k + 2] = tmpV.z;
+          wireCol[base + k] = entry.color.r;
+          wireCol[base + k + 1] = entry.color.g;
+          wireCol[base + k + 2] = entry.color.b;
+        }
+      }
+      instMesh.instanceMatrix.needsUpdate = true;
+      if (instMesh.instanceColor) {
+        instMesh.instanceColor.needsUpdate = true;
+      }
+      group.add(instMesh);
+
+      const wireGeo = new THREE.BufferGeometry();
+      wireGeo.setAttribute("position", new THREE.BufferAttribute(wirePos, 3));
+      wireGeo.setAttribute("color", new THREE.BufferAttribute(wireCol, 3));
+      const wireMat = new THREE.LineBasicMaterial({
+        vertexColors: true,
+        transparent: true,
+        opacity: 0.92,
+        depthTest: false,
+      });
+      const wireLines = new THREE.LineSegments(wireGeo, wireMat);
+      wireLines.renderOrder = 15;
+      wireLines.frustumCulled = false;
+      group.add(wireLines);
+    }
+
+    if (expectedGhostPositions.length > 0) {
+      const edgeVertsPerBox = UNIT_BOX_EDGE_VERTS.length;
+      const ghostPos = new Float32Array(
+        expectedGhostPositions.length * edgeVertsPerBox
+      );
+      const tmpV = new THREE.Vector3();
+      const ghostScale = new THREE.Vector3(1.02, 1.02, 1.02);
+
+      for (let i = 0; i < expectedGhostPositions.length; i += 1) {
+        const pose = this._constructLocalToThree(
+          expectedGhostPositions[i],
+          [0, 0, 0, 1],
+          xf
+        );
+        TMP_MAT4.compose(pose.position, pose.quaternion, ghostScale);
+        const base = i * edgeVertsPerBox;
+        for (let k = 0; k < edgeVertsPerBox; k += 3) {
+          tmpV
+            .set(
+              UNIT_BOX_EDGE_VERTS[k],
+              UNIT_BOX_EDGE_VERTS[k + 1],
+              UNIT_BOX_EDGE_VERTS[k + 2]
+            )
+            .applyMatrix4(TMP_MAT4);
+          ghostPos[base + k] = tmpV.x;
+          ghostPos[base + k + 1] = tmpV.y;
+          ghostPos[base + k + 2] = tmpV.z;
+        }
+      }
+      const ghostGeo = new THREE.BufferGeometry();
+      ghostGeo.setAttribute("position", new THREE.BufferAttribute(ghostPos, 3));
+      const ghostMat = new THREE.LineBasicMaterial({
+        color: 0x22d3ee,
+        transparent: true,
+        opacity: 0.62,
+        depthTest: false,
+      });
+      const ghostLines = new THREE.LineSegments(ghostGeo, ghostMat);
+      ghostLines.renderOrder = 15;
+      ghostLines.frustumCulled = false;
+      group.add(ghostLines);
+    }
+
+    this._symmetryOverlayGroup = group;
+    this.scene.add(group);
+    this.requestRender();
+  }
+
+  _disposePrefabGhostGroup() {
+    if (this._prefabGhostGroup) {
+      this.scene.remove(this._prefabGhostGroup);
+      const skipGeos = new Set(this._sharedGeometries);
+      for (const geo of this.meshGeometryByGuid.values()) {
+        skipGeos.add(geo);
+      }
+      disposeObject3D(this._prefabGhostGroup, this._sharedMaterials, skipGeos);
+      this._prefabGhostGroup = null;
+    }
+  }
+
+  _getTransformedPrefabBounds() {
+    const data = this._prefabGhostData;
+    if (!data || typeof data !== "object") return null;
+
+    const cleanZero = (n) => (n === 0 ? 0 : n);
+    const normalizeOuterBoundsToVoxel = (rawMin, rawMax) => {
+      const outMin = [0, 0, 0];
+      const outMax = [0, 0, 0];
+      for (let k = 0; k < 3; k += 1) {
+        const lo = Math.floor(Number(rawMin[k]) + 0.5 + 1e-4);
+        let hi = Math.ceil(Number(rawMax[k]) - 0.5 - 1e-4);
+        if (hi < lo) hi = lo;
+        outMin[k] = cleanZero(lo);
+        outMax[k] = cleanZero(hi);
+      }
+      return { min: outMin, max: outMax };
+    };
+
+    let bMin = null;
+    let bMax = null;
+    if (
+      Array.isArray(data.bounds_min) &&
+      data.bounds_min.length >= 3 &&
+      Array.isArray(data.bounds_max) &&
+      data.bounds_max.length >= 3 &&
+      data.bounds_min.every((v) => Number.isFinite(Number(v))) &&
+      data.bounds_max.every((v) => Number.isFinite(Number(v)))
+    ) {
+      const norm = normalizeOuterBoundsToVoxel(data.bounds_min, data.bounds_max);
+      bMin = norm.min;
+      bMax = norm.max;
+    } else {
+      let minX = Infinity, minY = Infinity, minZ = Infinity;
+      let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+      const visit = (blocks, subconstructs, parentPos, parentQuat) => {
+        if (Array.isArray(blocks)) {
+          for (let i = 0; i < blocks.length; i += 1) {
+            const b = blocks[i];
+            if (!b || !Array.isArray(b.position) || b.position.length < 3) continue;
+            const px = Number(b.position[0]) || 0;
+            const py = Number(b.position[1]) || 0;
+            const pz = Number(b.position[2]) || 0;
+            const rawBlr = Number(b.rotation_index);
+            const blr =
+              Number.isInteger(rawBlr) && rawBlr >= 0 && rawBlr < 24 ? rawBlr : 0;
+            const localCenter =
+              Array.isArray(b.local_center) && b.local_center.length >= 3
+                ? [
+                    Number(b.local_center[0]) || 0,
+                    Number(b.local_center[1]) || 0,
+                    Number(b.local_center[2]) || 0,
+                  ]
+                : [0, 0, 0];
+            const sizeInfo =
+              Array.isArray(b.size_info) && b.size_info.length >= 3
+                ? [
+                    Math.max(0.1, Number(b.size_info[0]) || 1),
+                    Math.max(0.1, Number(b.size_info[1]) || 1),
+                    Math.max(0.1, Number(b.size_info[2]) || 1),
+                  ]
+                : [1, 1, 1];
+
+            const off0 = matApply(BLR_MATRICES[blr], localCenter);
+            const cRot = quatRotateFtd(parentQuat, [
+              px + off0[0],
+              py + off0[1],
+              pz + off0[2],
+            ]);
+            const cx = parentPos[0] + cRot[0];
+            const cy = parentPos[1] + cRot[1];
+            const cz = parentPos[2] + cRot[2];
+            const [qx, qy, qz, qw] = quatMulFtd(parentQuat, BLR_QUATERNIONS[blr]);
+            const hx = sizeInfo[0] * 0.5;
+            const hy = sizeInfo[1] * 0.5;
+            const hz = sizeInfo[2] * 0.5;
+            const m00 = 1 - 2 * (qy * qy + qz * qz);
+            const m01 = 2 * (qx * qy - qz * qw);
+            const m02 = 2 * (qx * qz + qy * qw);
+            const m10 = 2 * (qx * qy + qz * qw);
+            const m11 = 1 - 2 * (qx * qx + qz * qz);
+            const m12 = 2 * (qy * qz - qx * qw);
+            const m20 = 2 * (qx * qz - qy * qw);
+            const m21 = 2 * (qy * qz + qx * qw);
+            const m22 = 1 - 2 * (qx * qx + qy * qy);
+            const wx = Math.abs(m00) * hx + Math.abs(m01) * hy + Math.abs(m02) * hz;
+            const wy = Math.abs(m10) * hx + Math.abs(m11) * hy + Math.abs(m12) * hz;
+            const wz = Math.abs(m20) * hx + Math.abs(m21) * hy + Math.abs(m22) * hz;
+            if (cx - wx < minX) minX = cx - wx;
+            if (cy - wy < minY) minY = cy - wy;
+            if (cz - wz < minZ) minZ = cz - wz;
+            if (cx + wx > maxX) maxX = cx + wx;
+            if (cy + wy > maxY) maxY = cy + wy;
+            if (cz + wz > maxZ) maxZ = cz + wz;
+          }
+        }
+        if (Array.isArray(subconstructs)) {
+          for (let i = 0; i < subconstructs.length; i += 1) {
+            const sc = subconstructs[i];
+            if (!sc) continue;
+            const lp =
+              Array.isArray(sc.local_position) && sc.local_position.length >= 3
+                ? [
+                    Number(sc.local_position[0]) || 0,
+                    Number(sc.local_position[1]) || 0,
+                    Number(sc.local_position[2]) || 0,
+                  ]
+                : [0, 0, 0];
+            const lr =
+              Array.isArray(sc.local_rotation) && sc.local_rotation.length >= 4
+                ? quatNormalizeFtd(sc.local_rotation)
+                : [0, 0, 0, 1];
+            const rotLp = quatRotateFtd(parentQuat, lp);
+            visit(
+              sc.blocks,
+              sc.subconstructs,
+              [parentPos[0] + rotLp[0], parentPos[1] + rotLp[1], parentPos[2] + rotLp[2]],
+              quatMulFtd(parentQuat, lr)
+            );
+          }
+        }
+      };
+      visit(data.blocks, data.subconstructs, [0, 0, 0], [0, 0, 0, 1]);
+      if (!Number.isFinite(minX)) {
+        bMin = [0, 0, 0];
+        bMax = [0, 0, 0];
+      } else {
+        const norm = normalizeOuterBoundsToVoxel(
+          [minX, minY, minZ],
+          [maxX, maxY, maxZ]
+        );
+        bMin = norm.min;
+        bMax = norm.max;
+      }
+    }
+
+    const mirrorX = Boolean(this.editConfig.stampMirrorX);
+    const yaw = ((Math.trunc(Number(this.editConfig.stampYaw) || 0) % 4) + 4) % 4;
+
+    const bx0 = cleanZero(mirrorX ? -bMax[0] : bMin[0]);
+    const bx1 = cleanZero(mirrorX ? -bMin[0] : bMax[0]);
+    const by0 = cleanZero(bMin[1]);
+    const by1 = cleanZero(bMax[1]);
+    const bz0 = cleanZero(bMin[2]);
+    const bz1 = cleanZero(bMax[2]);
+
+    if (yaw === 1) {
+      return {
+        min: [bz0, by0, cleanZero(-bx1)],
+        max: [bz1, by1, cleanZero(-bx0)],
+      };
+    }
+    if (yaw === 2) {
+      return {
+        min: [cleanZero(-bx1), by0, cleanZero(-bz1)],
+        max: [cleanZero(-bx0), by1, cleanZero(-bz0)],
+      };
+    }
+    if (yaw === 3) {
+      return {
+        min: [cleanZero(-bz1), by0, bx0],
+        max: [cleanZero(-bz0), by1, bx1],
+      };
+    }
+    return { min: [bx0, by0, bz0], max: [bx1, by1, bz1] };
+  }
+
+  _rebuildPrefabGhostGroup() {
+    this._disposePrefabGhostGroup();
+    this._prefabGhostDirty = false;
+    const data = this._prefabGhostData;
+    if (!data || typeof data !== "object") return null;
+
+    const mirrorX = Boolean(this.editConfig.stampMirrorX);
+    const yaw = ((Math.trunc(Number(this.editConfig.stampYaw) || 0) % 4) + 4) % 4;
+    const yawMat = BLR_MATRICES[yaw];
+    const yawQuat = BLR_QUATERNIONS[yaw];
+
+    const meshBuckets = new Map(); // guid -> Array<{ anchor, quat }>
+    const boxEntries = []; // Array<{ center, quat, size }>
+
+    const pushBlockEntry = (b, parentPos, parentQuat, isRoot) => {
+      if (!b || !Array.isArray(b.position) || b.position.length < 3) return;
+      const px = Number(b.position[0]) || 0;
+      const py = Number(b.position[1]) || 0;
+      const pz = Number(b.position[2]) || 0;
+      const rawBlr = Number(b.rotation_index);
+      const blr =
+        Number.isInteger(rawBlr) && rawBlr >= 0 && rawBlr < 24 ? rawBlr : 0;
+      const localCenter =
+        Array.isArray(b.local_center) && b.local_center.length >= 3
+          ? [
+              Number(b.local_center[0]) || 0,
+              Number(b.local_center[1]) || 0,
+              Number(b.local_center[2]) || 0,
+            ]
+          : [0, 0, 0];
+      const sizeInfo =
+        Array.isArray(b.size_info) && b.size_info.length >= 3
+          ? [
+              Math.max(0.1, Number(b.size_info[0]) || 1),
+              Math.max(0.1, Number(b.size_info[1]) || 1),
+              Math.max(0.1, Number(b.size_info[2]) || 1),
+            ]
+          : [1, 1, 1];
+
+      let finalAnchor;
+      let finalCenter;
+      let finalQuat;
+
+      if (isRoot) {
+        const off0 = matApply(BLR_MATRICES[blr], localCenter);
+        const center0 = [px + off0[0], py + off0[1], pz + off0[2]];
+        let mBlr = blr;
+        let mAnchor = [px, py, pz];
+        if (mirrorX) {
+          mBlr = mirrorBlr(blr, "x", "x");
+          const mCenter = [-center0[0], center0[1], center0[2]];
+          const mOff = matApply(BLR_MATRICES[mBlr], localCenter);
+          mAnchor = [
+            Math.floor(mCenter[0] - mOff[0] + 0.5),
+            Math.floor(mCenter[1] - mOff[1] + 0.5),
+            Math.floor(mCenter[2] - mOff[2] + 0.5),
+          ];
+        }
+        const yBlr = yaw > 0 ? rotateBlr90(mBlr, "y", yaw) : mBlr;
+        finalAnchor = yaw > 0 ? matApply(yawMat, mAnchor) : mAnchor;
+        const yOff = matApply(BLR_MATRICES[yBlr], localCenter);
+        finalCenter = [
+          finalAnchor[0] + yOff[0],
+          finalAnchor[1] + yOff[1],
+          finalAnchor[2] + yOff[2],
+        ];
+        finalQuat = BLR_QUATERNIONS[yBlr];
+      } else {
+        const off0 = matApply(BLR_MATRICES[blr], localCenter);
+        const localCenterPos = [px + off0[0], py + off0[1], pz + off0[2]];
+        const rotAnchor = quatRotateFtd(parentQuat, [px, py, pz]);
+        const rotCenter = quatRotateFtd(parentQuat, localCenterPos);
+        const rawAnchor = [
+          parentPos[0] + rotAnchor[0],
+          parentPos[1] + rotAnchor[1],
+          parentPos[2] + rotAnchor[2],
+        ];
+        const rawCenter = [
+          parentPos[0] + rotCenter[0],
+          parentPos[1] + rotCenter[1],
+          parentPos[2] + rotCenter[2],
+        ];
+        const rawQuat = quatMulFtd(parentQuat, BLR_QUATERNIONS[blr]);
+
+        let mAnchor = rawAnchor;
+        let mCenter = rawCenter;
+        let mQuat = rawQuat;
+        if (mirrorX) {
+          mQuat = quatNormalizeFtd([
+            rawQuat[0],
+            -rawQuat[1],
+            -rawQuat[2],
+            rawQuat[3],
+          ]);
+          mCenter = [-rawCenter[0], rawCenter[1], rawCenter[2]];
+          const mOff = quatRotateFtd(mQuat, localCenter);
+          mAnchor = [
+            mCenter[0] - mOff[0],
+            mCenter[1] - mOff[1],
+            mCenter[2] - mOff[2],
+          ];
+        }
+
+        finalAnchor = yaw > 0 ? quatRotateFtd(yawQuat, mAnchor) : mAnchor;
+        finalCenter = yaw > 0 ? quatRotateFtd(yawQuat, mCenter) : mCenter;
+        finalQuat = yaw > 0 ? quatMulFtd(yawQuat, mQuat) : mQuat;
+      }
+
+      const meshGuid =
+        typeof b.mesh_guid === "string" && b.mesh_guid
+          ? b.mesh_guid
+          : typeof b.guid === "string" && b.guid
+            ? b.guid
+            : null;
+      const geo = meshGuid
+        ? this.meshGeometryByGuid.get(meshGuid) || this._getOrCreateMeshGeometry(meshGuid)
+        : null;
+      if (geo) {
+        let list = meshBuckets.get(meshGuid);
+        if (!list) {
+          list = [];
+          meshBuckets.set(meshGuid, list);
+        }
+        list.push({ anchor: finalAnchor, quat: finalQuat });
+      } else {
+        boxEntries.push({
+          center: finalCenter,
+          quat: finalQuat,
+          size: sizeInfo,
+        });
+      }
+    };
+
+    const walkSubconstructs = (subconstructs, parentPos, parentQuat) => {
+      if (!Array.isArray(subconstructs)) return;
+      for (let i = 0; i < subconstructs.length; i += 1) {
+        const sc = subconstructs[i];
+        if (!sc || typeof sc !== "object") continue;
+        const lp =
+          Array.isArray(sc.local_position) && sc.local_position.length >= 3
+            ? [
+                Number(sc.local_position[0]) || 0,
+                Number(sc.local_position[1]) || 0,
+                Number(sc.local_position[2]) || 0,
+              ]
+            : [0, 0, 0];
+        const lr =
+          Array.isArray(sc.local_rotation) && sc.local_rotation.length >= 4
+            ? quatNormalizeFtd(sc.local_rotation)
+            : [0, 0, 0, 1];
+        const rotLp = quatRotateFtd(parentQuat, lp);
+        const childPos = [
+          parentPos[0] + rotLp[0],
+          parentPos[1] + rotLp[1],
+          parentPos[2] + rotLp[2],
+        ];
+        const childQuat = quatMulFtd(parentQuat, lr);
+        if (Array.isArray(sc.blocks)) {
+          for (let j = 0; j < sc.blocks.length; j += 1) {
+            pushBlockEntry(sc.blocks[j], childPos, childQuat, false);
+          }
+        }
+        if (Array.isArray(sc.subconstructs)) {
+          walkSubconstructs(sc.subconstructs, childPos, childQuat);
+        }
+      }
+    };
+
+    if (Array.isArray(data.blocks)) {
+      for (let i = 0; i < data.blocks.length; i += 1) {
+        pushBlockEntry(data.blocks[i], [0, 0, 0], [0, 0, 0, 1], true);
+      }
+    }
+    if (Array.isArray(data.subconstructs)) {
+      walkSubconstructs(data.subconstructs, [0, 0, 0], [0, 0, 0, 1]);
+    }
+
+    const group = new THREE.Group();
+    group.name = "ftd_prefab_ghost_group";
+
+    const ghostMat = new THREE.MeshLambertMaterial({
+      color: 0x22d3ee,
+      emissive: 0x0891b2,
+      emissiveIntensity: 0.32,
+      transparent: true,
+      opacity: 0.42,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+
+    for (const [guid, list] of meshBuckets.entries()) {
+      const geo = this.meshGeometryByGuid.get(guid);
+      if (!geo || list.length === 0) continue;
+      const inst = new THREE.InstancedMesh(geo, ghostMat, list.length);
+      inst.renderOrder = 18;
+      inst.frustumCulled = false;
+      for (let i = 0; i < list.length; i += 1) {
+        const entry = list[i];
+        ftdToThreeCenter(
+          entry.anchor[0],
+          entry.anchor[1],
+          entry.anchor[2],
+          TMP_POS
+        );
+        ftdToThreeQuaternion(
+          entry.quat[0],
+          entry.quat[1],
+          entry.quat[2],
+          entry.quat[3],
+          TMP_QUAT
+        );
+        TMP_MAT4.compose(TMP_POS, TMP_QUAT, UNIT_SCALE);
+        inst.setMatrixAt(i, TMP_MAT4);
+      }
+      inst.instanceMatrix.needsUpdate = true;
+      group.add(inst);
+    }
+
+    if (boxEntries.length > 0) {
+      const inst = new THREE.InstancedMesh(
+        this._sharedUnitBoxGeo,
+        ghostMat,
+        boxEntries.length
+      );
+      inst.renderOrder = 18;
+      inst.frustumCulled = false;
+      for (let i = 0; i < boxEntries.length; i += 1) {
+        const entry = boxEntries[i];
+        ftdToThreeCenter(
+          entry.center[0],
+          entry.center[1],
+          entry.center[2],
+          TMP_POS
+        );
+        ftdToThreeQuaternion(
+          entry.quat[0],
+          entry.quat[1],
+          entry.quat[2],
+          entry.quat[3],
+          TMP_QUAT
+        );
+        TMP_SCALE.set(
+          entry.size[0] * BLOCK_INSET_SCALE,
+          entry.size[1] * BLOCK_INSET_SCALE,
+          entry.size[2] * BLOCK_INSET_SCALE
+        );
+        TMP_MAT4.compose(TMP_POS, TMP_QUAT, TMP_SCALE);
+        inst.setMatrixAt(i, TMP_MAT4);
+      }
+      inst.instanceMatrix.needsUpdate = true;
+      group.add(inst);
+    } else if (meshBuckets.size === 0) {
+      ghostMat.dispose();
+    }
+
+    // Subtle cyan bounding-box wireframe around transformed prefab bounds
+    const pBounds = this._getTransformedPrefabBounds();
+    if (pBounds) {
+      const wireGeo = new THREE.BufferGeometry();
+      wireGeo.setAttribute(
+        "position",
+        new THREE.Float32BufferAttribute(UNIT_BOX_EDGE_VERTS.slice(), 3)
+      );
+      const wireMat = new THREE.LineBasicMaterial({
+        color: 0x38bdf8,
+        transparent: true,
+        opacity: 0.9,
+        depthTest: false,
+      });
+      const wire = new THREE.LineSegments(wireGeo, wireMat);
+      wire.renderOrder = 19;
+      wire.frustumCulled = false;
+      const cx = (pBounds.min[0] + pBounds.max[0]) * 0.5;
+      const cy = (pBounds.min[1] + pBounds.max[1]) * 0.5;
+      const cz = (pBounds.min[2] + pBounds.max[2]) * 0.5;
+      const sx = Math.max(1, pBounds.max[0] - pBounds.min[0] + 1) + 0.04;
+      const sy = Math.max(1, pBounds.max[1] - pBounds.min[1] + 1) + 0.04;
+      const sz = Math.max(1, pBounds.max[2] - pBounds.min[2] + 1) + 0.04;
+      ftdToThreeCenter(cx, cy, cz, wire.position);
+      wire.scale.set(sx, sy, sz);
+      group.add(wire);
+    }
+
+    group.visible = false;
+    this.scene.add(group);
+    this._prefabGhostGroup = group;
+    return group;
+  }
+
+  setPrefabGhostData(prefabData) {
+    this._prefabGhostData =
+      prefabData && typeof prefabData === "object" ? prefabData : null;
+    this.editConfig.activePrefab = this._prefabGhostData;
+    this._disposePrefabGhostGroup();
+    this._prefabGhostDirty = Boolean(this._prefabGhostData);
+
+    if (this.editConfig.active && this.editConfig.tool === "stamp") {
+      if (this.isPointerLocked() && this._buildTargetingMode === "mouse") {
+        this._crosshairDirty = true;
+        this._updateCrosshairPreview();
+      } else if (
+        this._buildTargetingMode === "keyboard" &&
+        (this._pointerLocked || this._buildLockActive)
+      ) {
+        this._updateKeyboardCursorVisual();
+      } else if (this._lastHoverVoxel) {
+        this._updateEditGhostPreview(this._lastHoverVoxel);
+      }
+    }
+    this.requestRender();
+  }
+
   _disposeEditGizmos() {
     this._disposeEditGhostGroup();
+    this._disposePrefabGhostGroup();
     this._disposeMirrorPlaneGizmo();
     this._disposeBoxSelectionGizmo();
     this.cancelEditStroke();
@@ -2334,6 +3267,10 @@ export class Viewport {
       this.editGhostMirror.visible = false;
       changed = true;
     }
+    if (this._prefabGhostGroup && this._prefabGhostGroup.visible) {
+      this._prefabGhostGroup.visible = false;
+      changed = true;
+    }
     this._lastHoverVoxel = null;
     if (changed) {
       this.requestRender();
@@ -2344,6 +3281,7 @@ export class Viewport {
     const cfg = this.editConfig;
     const isPreviewTool =
       cfg.tool === "place" ||
+      cfg.tool === "stamp" ||
       cfg.tool === "box_select" ||
       cfg.tool === "box_fill" ||
       cfg.tool === "box_hollow" ||
@@ -2354,11 +3292,40 @@ export class Viewport {
       return;
     }
 
+    const xf = this._getConstructTransform(cfg.activeConstructIndex);
+
+    if (cfg.tool === "stamp") {
+      if (this.editGhostPrimary) this.editGhostPrimary.visible = false;
+      if (this.editGhostMirror) this.editGhostMirror.visible = false;
+      this._lastHoverVoxel = targetVoxel.slice(0, 3);
+      if (this._prefabGhostData) {
+        if (!this._prefabGhostGroup || this._prefabGhostDirty) {
+          this._rebuildPrefabGhostGroup();
+        }
+        if (this._prefabGhostGroup) {
+          const rootPose = this._constructLocalToThree(
+            targetVoxel,
+            [0, 0, 0, 1],
+            xf
+          );
+          this._prefabGhostGroup.position.copy(rootPose.position);
+          this._prefabGhostGroup.quaternion.copy(rootPose.quaternion);
+          this._prefabGhostGroup.visible = true;
+        }
+      } else if (this._prefabGhostGroup) {
+        this._prefabGhostGroup.visible = false;
+      }
+      this.requestRender();
+      return;
+    }
+
+    if (this._prefabGhostGroup && this._prefabGhostGroup.visible) {
+      this._prefabGhostGroup.visible = false;
+    }
+
     this._ensureEditGhostGroup();
     const prevHover = this._lastHoverVoxel;
     this._lastHoverVoxel = targetVoxel.slice(0, 3);
-
-    const xf = this._getConstructTransform(cfg.activeConstructIndex);
     const isBoxTool =
       cfg.tool === "box_select" ||
       cfg.tool === "box_fill" ||
@@ -3252,6 +4219,33 @@ export class Viewport {
     const prevBlockGuid = this.editConfig.selectedBlock?.guid || null;
     const prevRotation = this.editConfig.rotationIndex;
     const prevMirror = this.editConfig.mirror;
+    const prevStampYaw = this.editConfig.stampYaw ?? 0;
+    const prevStampMirrorX = Boolean(this.editConfig.stampMirrorX);
+    const prevActivePrefab = this._prefabGhostData;
+
+    const hasActivePrefab = Object.prototype.hasOwnProperty.call(
+      config || {},
+      "activePrefab"
+    );
+    const nextActivePrefab = hasActivePrefab
+      ? config.activePrefab && typeof config.activePrefab === "object"
+        ? config.activePrefab
+        : null
+      : this._prefabGhostData;
+    const hasStampYaw = Object.prototype.hasOwnProperty.call(
+      config || {},
+      "stampYaw"
+    );
+    const nextStampYaw = hasStampYaw
+      ? ((Math.trunc(Number(config.stampYaw) || 0) % 4) + 4) % 4
+      : prevStampYaw;
+    const hasStampMirrorX = Object.prototype.hasOwnProperty.call(
+      config || {},
+      "stampMirrorX"
+    );
+    const nextStampMirrorX = hasStampMirrorX
+      ? Boolean(config.stampMirrorX)
+      : prevStampMirrorX;
 
     this.editConfig = {
       active: nextActive,
@@ -3279,7 +4273,20 @@ export class Viewport {
       },
       boxCornerA: Array.isArray(config?.boxCornerA) ? config.boxCornerA : null,
       boxCornerB: Array.isArray(config?.boxCornerB) ? config.boxCornerB : null,
+      activePrefab: nextActivePrefab,
+      stampYaw: nextStampYaw,
+      stampMirrorX: nextStampMirrorX,
     };
+
+    const prefabChanged =
+      nextActivePrefab !== prevActivePrefab ||
+      nextStampYaw !== prevStampYaw ||
+      nextStampMirrorX !== prevStampMirrorX;
+    if (prefabChanged) {
+      this._prefabGhostData = nextActivePrefab;
+      this._disposePrefabGhostGroup();
+      this._prefabGhostDirty = Boolean(nextActivePrefab);
+    }
 
     if (!nextActive) {
       this.exitBuildPointerLock();
@@ -3294,7 +4301,8 @@ export class Viewport {
       prevTool !== this.editConfig.tool ||
       prevConstruct !== this.editConfig.activeConstructIndex ||
       prevBlockGuid !== nextBlockGuid ||
-      prevRotation !== this.editConfig.rotationIndex
+      prevRotation !== this.editConfig.rotationIndex ||
+      prefabChanged
     ) {
       this.cancelEditStroke();
     } else if (
@@ -3317,12 +4325,115 @@ export class Viewport {
       (this._pointerLocked || this._buildLockActive)
     ) {
       this._updateKeyboardCursorVisual();
+    } else if (
+      prefabChanged &&
+      this.editConfig.tool === "stamp" &&
+      this._lastPointerClient
+    ) {
+      this._processHoverMove(
+        this._lastPointerClient.x,
+        this._lastPointerClient.y
+      );
     } else if (this._lastHoverVoxel) {
       this._updateEditGhostPreview(this._lastHoverVoxel);
     } else {
       this._hideEditGhostPreview();
     }
     this.requestRender();
+  }
+
+  getConstructLocalXBounds(constructIndex = 0) {
+    const ci = Number.isInteger(Number(constructIndex))
+      ? Number(constructIndex)
+      : 0;
+    if (
+      !this.aliveFlags ||
+      !this.constructIndices ||
+      !this.slotCapacity ||
+      this.slotCapacity <= 0
+    ) {
+      return null;
+    }
+
+    const xf = this._getConstructTransform(ci);
+    const isIdentity =
+      ci === 0 &&
+      xf.worldPos[0] === 0 &&
+      xf.worldPos[1] === 0 &&
+      xf.worldPos[2] === 0 &&
+      xf.worldQuat[0] === 0 &&
+      xf.worldQuat[1] === 0 &&
+      xf.worldQuat[2] === 0 &&
+      Math.abs(xf.worldQuat[3] - 1) < 1e-6;
+
+    let minX = Infinity;
+    let maxX = -Infinity;
+    const cap = this.slotCapacity;
+
+    if (isIdentity && this.instanceBounds) {
+      for (let s = 0; s < cap; s += 1) {
+        if (this.aliveFlags[s] !== 1) continue;
+        if (this.constructIndices[s] !== ci) continue;
+        const b6 = s * 6;
+        const lo = this.instanceBounds[b6];
+        const hi = this.instanceBounds[b6 + 1];
+        if (!Number.isFinite(lo) || !Number.isFinite(hi)) continue;
+        if (lo < minX) minX = lo;
+        if (hi > maxX) maxX = hi;
+      }
+    } else if (this.centers && this.extents && this.quaternions) {
+      for (let s = 0; s < cap; s += 1) {
+        if (this.aliveFlags[s] !== 1) continue;
+        if (this.constructIndices[s] !== ci) continue;
+        const s3 = s * 3;
+        const s4 = s * 4;
+        const cx = this.centers[s3];
+        const cy = this.centers[s3 + 1];
+        const cz = this.centers[s3 + 2];
+        const ex = this.extents[s3];
+        const ey = this.extents[s3 + 1];
+        const ez = this.extents[s3 + 2];
+        if (
+          !Number.isFinite(cx) ||
+          !Number.isFinite(cy) ||
+          !Number.isFinite(cz) ||
+          !Number.isFinite(ex) ||
+          !Number.isFinite(ey) ||
+          !Number.isFinite(ez)
+        ) {
+          continue;
+        }
+        const rel = [
+          cx - xf.worldPos[0],
+          cy - xf.worldPos[1],
+          cz - xf.worldPos[2],
+        ];
+        const localCenter = quatRotateFtd(xf.invWorldQuat, rel);
+        const qLocal = quatMulFtd(xf.invWorldQuat, [
+          this.quaternions[s4],
+          this.quaternions[s4 + 1],
+          this.quaternions[s4 + 2],
+          this.quaternions[s4 + 3],
+        ]);
+        const [qx, qy, qz, qw] = qLocal;
+        const m00 = 1 - 2 * (qy * qy + qz * qz);
+        const m01 = 2 * (qx * qy - qz * qw);
+        const m02 = 2 * (qx * qz + qy * qw);
+        const lx =
+          Math.abs(m00) * (Math.abs(ex) * 0.5) +
+          Math.abs(m01) * (Math.abs(ey) * 0.5) +
+          Math.abs(m02) * (Math.abs(ez) * 0.5);
+        const lo = localCenter[0] - lx;
+        const hi = localCenter[0] + lx;
+        if (lo < minX) minX = lo;
+        if (hi > maxX) maxX = hi;
+      }
+    }
+
+    if (!Number.isFinite(minX) || !Number.isFinite(maxX)) {
+      return null;
+    }
+    return { minX, maxX };
   }
 
   _clearDynamicScene() {
@@ -3334,6 +4445,8 @@ export class Viewport {
     this._pendingHoverEvent = null;
     this.clearRelatedHighlights();
     this.clearArmorRayIndicators();
+    this._disposeSymmetryOverlay();
+    this._disposeCutawayPlaneVisual();
     this._disposeEditGizmos();
     this._disposeBoxGroup();
     this._boxGroupDirty = false;
@@ -3400,6 +4513,10 @@ export class Viewport {
   }
 
   clearScene() {
+    this._prefabGhostData = null;
+    this._disposePrefabGhostGroup();
+    this._disposeCutawayPlaneVisual();
+    this._disposeSymmetryOverlay();
     this._clearDynamicScene();
   }
 
@@ -4023,7 +5140,8 @@ export class Viewport {
       if (!this.boxGhostMaterial) {
         this.boxGhostMaterial = new THREE.MeshLambertMaterial({
           color: 0xffffff,
-          side: THREE.FrontSide,
+          side: this._cutawayConfig?.enabled ? THREE.DoubleSide : THREE.FrontSide,
+          clippingPlanes: this._activeClippingPlanes,
         });
         this._applyGhostMaterialProps(this.boxGhostMaterial, false);
       }
@@ -4104,7 +5222,8 @@ export class Viewport {
     if (ghostSlots.length > 0) {
       const ghostMat = new THREE.MeshLambertMaterial({
         color: 0xffffff,
-        side: THREE.FrontSide,
+        side: this._cutawayConfig?.enabled ? THREE.DoubleSide : THREE.FrontSide,
+        clippingPlanes: this._activeClippingPlanes,
       });
       this._applyGhostMaterialProps(ghostMat, false);
       this.boxGhostMaterial = ghostMat;
@@ -4172,11 +5291,15 @@ export class Viewport {
   }
 
   _getGhostMeshMaterial(isClosed, isBoxFallback = false) {
+    const closedSide = this._cutawayConfig?.enabled
+      ? THREE.DoubleSide
+      : THREE.FrontSide;
     if (isBoxFallback) {
       if (!this.ghostFallbackBoxMaterial) {
         this.ghostFallbackBoxMaterial = new THREE.MeshLambertMaterial({
           color: 0xffffff,
-          side: THREE.FrontSide,
+          side: closedSide,
+          clippingPlanes: this._activeClippingPlanes,
         });
         this._applyGhostMaterialProps(this.ghostFallbackBoxMaterial, false);
         this.meshGhostMaterials.push({
@@ -4190,7 +5313,8 @@ export class Viewport {
       if (!this.ghostClosedMeshMaterial) {
         this.ghostClosedMeshMaterial = new THREE.MeshLambertMaterial({
           color: 0xffffff,
-          side: THREE.FrontSide,
+          side: closedSide,
+          clippingPlanes: this._activeClippingPlanes,
         });
         this._applyGhostMaterialProps(this.ghostClosedMeshMaterial, true);
         this.meshGhostMaterials.push({
@@ -4204,6 +5328,7 @@ export class Viewport {
       this.ghostOpenMeshMaterial = new THREE.MeshLambertMaterial({
         color: 0xffffff,
         side: THREE.DoubleSide,
+        clippingPlanes: this._activeClippingPlanes,
       });
       this._applyGhostMaterialProps(this.ghostOpenMeshMaterial, true);
       this.meshGhostMaterials.push({
@@ -4294,6 +5419,10 @@ export class Viewport {
 
   loadScene(sceneData, options = {}) {
     this.cancelLightDrag({ revert: false });
+    this._prefabGhostData = null;
+    this._disposePrefabGhostGroup();
+    this._disposeCutawayPlaneVisual();
+    this._disposeSymmetryOverlay();
     this._clearDynamicScene();
 
     if (options.renderMode === "mesh" || options.renderMode === "box") {
@@ -4594,6 +5723,9 @@ export class Viewport {
 
     this._buildReferenceGrid();
     this._buildComMarker();
+    if (this._cutawayConfig?.enabled) {
+      this._updateCutawayPlaneVisual();
+    }
 
     if (options.preserveCamera) {
       const { radius } = this._getThreeBounds();
@@ -4637,17 +5769,26 @@ export class Viewport {
 
   addMeshGeometries(meshMap) {
     if (!meshMap) return;
+    let added = false;
     if (meshMap instanceof Map) {
       for (const [guid, data] of meshMap.entries()) {
         if (guid && data) {
           this.meshDataByGuid.set(guid, data);
+          added = true;
         }
       }
     } else if (typeof meshMap === "object") {
       for (const [guid, data] of Object.entries(meshMap)) {
         if (guid && data) {
           this.meshDataByGuid.set(guid, data);
+          added = true;
         }
+      }
+    }
+    if (added && this._prefabGhostData) {
+      this._prefabGhostDirty = true;
+      if (this._prefabGhostGroup?.visible && this._lastHoverVoxel) {
+        this._updateEditGhostPreview(this._lastHoverVoxel);
       }
     }
   }
@@ -4767,6 +5908,20 @@ export class Viewport {
     this.meshGroup = meshGroup;
     this.scene.add(meshGroup);
     this._syncRenderModeVisibility();
+    if (this._prefabGhostData && this.editConfig.active && this.editConfig.tool === "stamp") {
+      this._prefabGhostDirty = true;
+      if (this.isPointerLocked() && this._buildTargetingMode === "mouse") {
+        this._crosshairDirty = true;
+        this._updateCrosshairPreview();
+      } else if (
+        this._buildTargetingMode === "keyboard" &&
+        (this._pointerLocked || this._buildLockActive)
+      ) {
+        this._updateKeyboardCursorVisual();
+      } else if (this._lastHoverVoxel) {
+        this._updateEditGhostPreview(this._lastHoverVoxel);
+      }
+    }
     this.requestRender();
 
     return {
@@ -5356,6 +6511,10 @@ export class Viewport {
       }
     }
 
+    if (this._cutawayConfig?.enabled) {
+      this._updateCutawayPlaneVisual();
+    }
+
     this._syncRenderModeVisibility();
     this.requestRender();
     return { visibleCount: this.visibleCount, totalCount: this.totalCount };
@@ -5674,8 +6833,9 @@ export class Viewport {
       return 0;
     }
 
-    // Conservative interior occlusion culling + slice cut-face reveal
-    if (this.occlusionCullingEnabled && this.occludedFlags[slotId] === 1) {
+    // Conservative interior occlusion culling + slice/cutaway reveal
+    const cutawayEnabled = Boolean(this._cutawayConfig?.enabled);
+    if (!cutawayEnabled && this.occlusionCullingEnabled && this.occludedFlags[slotId] === 1) {
       const isDiffOrLint = this.hasDiffStatuses || this.hasLintSeverities;
       if (isDiffOrLint && this.ghostFlags[slotId] === 0) {
         return 1; // Never occlude non-ghost changed/flagged blocks
@@ -5725,7 +6885,10 @@ export class Viewport {
     const bounds = this.instanceBounds;
     const occFlags = this.occludedFlags;
     const ghostFlags = this.ghostFlags;
-    const useOcclusion = Boolean(this.occlusionCullingEnabled && occFlags);
+    const cutawayEnabled = Boolean(this._cutawayConfig?.enabled);
+    const useOcclusion = Boolean(
+      !cutawayEnabled && this.occlusionCullingEnabled && occFlags
+    );
     const isDiffOrLint = this.hasDiffStatuses || this.hasLintSeverities;
 
     let visibleCount = 0;
@@ -6019,6 +7182,7 @@ export class Viewport {
           visibleFlags: this.visibleFlags,
           ghostFlags: null,
           hiddenConstructs: this._lastHiddenConstructs,
+          clipPlanes: this._cutawayFtdClipPlanes,
         });
         if (hit && Number.isFinite(hit.distance) && hit.distance >= 2 && hit.distance <= 350) {
           anchorDist = hit.distance;
@@ -6322,7 +7486,19 @@ export class Viewport {
     let sizeY = 1;
     let sizeZ = 1;
     let centerLocal = this._keyboardCursor.slice();
-    if (block && Array.isArray(block.size_neg) && Array.isArray(block.size_pos)) {
+    if (this.editConfig.tool === "stamp" && this._prefabGhostData) {
+      const pBounds = this._getTransformedPrefabBounds();
+      if (pBounds) {
+        sizeX = Math.max(1, pBounds.max[0] - pBounds.min[0] + 1);
+        sizeY = Math.max(1, pBounds.max[1] - pBounds.min[1] + 1);
+        sizeZ = Math.max(1, pBounds.max[2] - pBounds.min[2] + 1);
+        centerLocal = [
+          this._keyboardCursor[0] + (pBounds.min[0] + pBounds.max[0]) * 0.5,
+          this._keyboardCursor[1] + (pBounds.min[1] + pBounds.max[1]) * 0.5,
+          this._keyboardCursor[2] + (pBounds.min[2] + pBounds.max[2]) * 0.5,
+        ];
+      }
+    } else if (block && Array.isArray(block.size_neg) && Array.isArray(block.size_pos)) {
       const b = this._rotatedOffsetBounds(block.size_neg, block.size_pos, rotIdx);
       sizeX = b.max[0] - b.min[0] + 1;
       sizeY = b.max[1] - b.min[1] + 1;
@@ -6350,6 +7526,7 @@ export class Viewport {
     const tool = this.editConfig.tool;
     const isPreviewTool =
       tool === "place" ||
+      tool === "stamp" ||
       tool === "box_select" ||
       tool === "box_fill" ||
       tool === "box_hollow" ||
@@ -6480,6 +7657,7 @@ export class Viewport {
               visibleFlags: this.visibleFlags,
               ghostFlags: null,
               hiddenConstructs: this._lastHiddenConstructs,
+              clipPlanes: this._cutawayFtdClipPlanes,
             });
             if (hit && Number.isFinite(hit.distance) && hit.distance >= 2 && hit.distance <= 350) {
               anchorDist = hit.distance;
@@ -7297,7 +8475,7 @@ export class Viewport {
     // 3. D18: LMB hold-and-drag spawns a persistent 3D Selection Box (only LMB, freeing RMB hold;
     // short clicks < 5px still perform immediate single-block placement/deletion/paint/select).
     const tool = this.editConfig.tool;
-    const canSpawnBox = tool !== "eyedropper";
+    const canSpawnBox = tool !== "eyedropper" && tool !== "stamp";
     if (
       event.pointerType !== "touch" &&
       event.button === 0 &&
@@ -8146,6 +9324,7 @@ export class Viewport {
     const tool = this.editConfig.tool;
     const isPreviewTool =
       tool === "place" ||
+      tool === "stamp" ||
       tool === "box_select" ||
       tool === "box_fill" ||
       tool === "box_hollow" ||
@@ -8165,10 +9344,14 @@ export class Viewport {
         : target.placePosition || target.hitPosition;
 
     const prev = this._lastHoverVoxel;
+    const ghostVisible =
+      tool === "stamp"
+        ? Boolean(this._prefabGhostGroup?.visible) && !this._prefabGhostDirty
+        : Boolean(this.editGhostPrimary?.visible);
     if (
       prev &&
       previewVoxel &&
-      this.editGhostPrimary?.visible &&
+      ghostVisible &&
       prev[0] === previewVoxel[0] &&
       prev[1] === previewVoxel[1] &&
       prev[2] === previewVoxel[2]
@@ -8212,6 +9395,7 @@ export class Viewport {
     const activeConstruct = this.editConfig.activeConstructIndex ?? 0;
     const filterToActiveConstruct =
       tool === "place" ||
+      tool === "stamp" ||
       tool === "box_select" ||
       tool === "box_fill" ||
       tool === "box_hollow" ||
@@ -8239,6 +9423,7 @@ export class Viewport {
           activeConstructIndex: activeConstruct,
           filterToActiveConstruct,
           hiddenConstructs: this._lastHiddenConstructs,
+          clipPlanes: this._cutawayFtdClipPlanes,
         }
       );
 
@@ -8250,7 +9435,7 @@ export class Viewport {
         const faceNormal = hit.faceNormal;
 
         const snapToHit =
-          Boolean(this.editConfig.overwrite) ||
+          (Boolean(this.editConfig.overwrite) && tool !== "stamp") ||
           tool === "box_delete" ||
           tool === "box_select";
         let placePosition;
@@ -8262,7 +9447,7 @@ export class Viewport {
             hitPosition[1] + faceNormal[1],
             hitPosition[2] + faceNormal[2],
           ];
-          // Offset multi-voxel blocks so their rotated footprint sits flush against the clicked face.
+          // Offset multi-voxel blocks or stamped prefabs so their rotated footprint sits flush against the clicked face.
           if (tool === "place" && this.editConfig.selectedBlock) {
             const rotIdx = Number(this.editConfig.rotationIndex) || 0;
             const bounds = this._rotatedOffsetBounds(
@@ -8275,6 +9460,17 @@ export class Viewport {
                 placePosition[k] -= bounds.min[k];
               } else if (faceNormal[k] < 0) {
                 placePosition[k] -= bounds.max[k];
+              }
+            }
+          } else if (tool === "stamp") {
+            const pBounds = this._getTransformedPrefabBounds();
+            if (pBounds) {
+              for (let k = 0; k < 3; k += 1) {
+                if (faceNormal[k] > 0) {
+                  placePosition[k] -= Math.round(pBounds.min[k]);
+                } else if (faceNormal[k] < 0) {
+                  placePosition[k] -= Math.round(pBounds.max[k]);
+                }
               }
             }
           }
@@ -8433,6 +9629,7 @@ export class Viewport {
         visibleFlags: this.visibleFlags,
         ghostFlags: preferSolid ? this.ghostFlags : null,
         hiddenConstructs: this._lastHiddenConstructs,
+        clipPlanes: this._cutawayFtdClipPlanes,
       }
     );
 
@@ -8524,6 +9721,10 @@ export class Viewport {
       disposeObject3D(this.lampGuideLine);
       this.lampGuideLine = null;
     }
+    this._prefabGhostData = null;
+    this._disposePrefabGhostGroup();
+    this._disposeCutawayPlaneVisual();
+    this._disposeSymmetryOverlay();
     this._clearDynamicScene();
     if (this.selectionHighlight) {
       this.scene.remove(this.selectionHighlight);

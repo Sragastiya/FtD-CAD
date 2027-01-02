@@ -82,6 +82,24 @@ function axisIntegerRange(boundsMin, boundsMax, axis) {
   return { min, max };
 }
 
+/**
+ * Compute finite 0.5m-aligned min/max/center bounds for the 3D Live Section Cutaway
+ * slider along a given axis (`"x" | "y" | "z"`).
+ */
+export function computeCutawayAxisRange(boundsMin, boundsMax, axis = "x") {
+  const idx = AXIS_INDEX[axis] ?? 0;
+  const rawMin = boundsMin?.[idx];
+  const rawMax = boundsMax?.[idx];
+  if (!Number.isFinite(rawMin) || !Number.isFinite(rawMax)) {
+    return { min: -50, max: 50, center: 0 };
+  }
+  const min = Math.floor((rawMin - 0.5) * 2) / 2;
+  const max = Math.max(min + 1, Math.ceil((rawMax + 0.5) * 2) / 2);
+  const rawCenter = Math.round(((min + max) * 0.5) * 2) / 2;
+  const center = rawCenter === 0 ? 0 : rawCenter;
+  return { min, max, center };
+}
+
 export class Slicer {
   constructor(elements, onChange) {
     this.els = elements;
@@ -270,6 +288,10 @@ export class Slicer {
 
   dispose() {
     this._cancelPendingEmit();
+  }
+
+  isOrtho2D() {
+    return Boolean(this.state.enabled && this.state.mode === "ortho2d");
   }
 
   getState() {

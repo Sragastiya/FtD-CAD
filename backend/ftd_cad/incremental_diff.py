@@ -495,6 +495,7 @@ class IncrementalWorkspaceDiff:
         self._cached_revision: int = -1
         self._cached_diff: LoadedDiff | None = None
         self._initialized_diff: bool = False
+        self._tree_invalidated: bool = False
         self.last_diff_stats: dict[str, Any] = {
             "mode": "initial",
             "dirty_positions": 0,
@@ -864,6 +865,13 @@ class IncrementalWorkspaceDiff:
             new_m = cnt_a if cnt_a < new_b else new_b
             self._root_match_count += new_m - old_m
 
+    def on_construct_tree_changed(self) -> None:
+        """Invalidate incremental diff state when live `SCs` topology diverges from baseline."""
+        self._tree_invalidated = True
+        self._cached_diff = None
+        self._cached_revision = -1
+        self._dirty_positions.clear()
+
     def on_workspace_change(
         self,
         construct_index: int | None,
@@ -875,6 +883,8 @@ class IncrementalWorkspaceDiff:
         """Incrementally update live buckets, dirty positions, item counts, and root alignment."""
         self._cached_diff = None
         self._cached_revision = -1
+        if self._tree_invalidated:
+            return
 
         if construct_index is None:
             return

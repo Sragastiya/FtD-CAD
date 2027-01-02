@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import threading
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -25,6 +26,11 @@ from .diff import LoadedDiff, diff_blueprints
 from .incremental_diff import BlockSnap, IncrementalWorkspaceDiff
 from .incremental_lint import IncrementalWorkspaceLint
 from .linter import LintOptions, LoadedLint, lint_blueprint
+from .prefab_stamp import (
+    PlannedAttachedSC,
+    PrefabStampError,
+    prepare_prefab_placement,
+)
 from .rotations import (
     Quat,
     Vec3,
@@ -43,6 +49,7 @@ from .serializer import (
     decode_block_data_records,
     decode_block_states,
     make_blank_blueprint_raw,
+    materialize_construct_tree_to_raw,
     serialize_blueprint_json,
 )
 
@@ -50,6 +57,10 @@ MAX_UNDO_DEPTH = 50
 MAX_OPS_BLOCKS_PER_CALL = 20000
 MAX_DELTA_PATCH_BLOCKS = 20000
 MAX_NAME_LENGTH = 128
+
+
+class WorkspaceRevisionConflictError(ValueError):
+    """Raised when a workspace mutation's expected_revision does not match the live revision."""
 
 _VALID_AXES: tuple[str, ...] = ("x", "y", "z")
 _AXIS_INDEX: dict[str, int] = {"x": 0, "y": 1, "z": 2}
@@ -189,6 +200,8 @@ class _UndoDelta:
     added: list[_WorkspaceBlock]
     mutated: list[tuple[int, _BlockMutState, _BlockMutState]]
     is_block_edit: bool = True
+    inserted_constructs: tuple[int, list[_ConstructState]] | None = None
+    removed_constructs: tuple[int, list[_ConstructState]] | None = None
 
 
 def empty_instances_payload() -> dict[str, Any]:
@@ -930,6 +943,9 @@ class _ConstructState:
         "has_bounds",
         "bounds_dirty",
         "subsystems_cache",
+        "base_raw_node",
+        "source_item_dict",
+        "is_attached",
     )
 
     def __init__(
@@ -947,6 +963,9 @@ class _ConstructState:
         is_root: bool,
         palette: list[list[float]],
         occ: _ConstructOccupancy,
+        base_raw_node: dict[str, Any],
+        source_item_dict: dict[str, str] | None = None,
+        is_attached: bool = False,
     ) -> None:
         self.index = index
         self.parent_index = parent_index
@@ -972,6 +991,9 @@ class _ConstructState:
         self.has_bounds = False
         self.bounds_dirty = False
         self.subsystems_cache: dict[str, Any] | None = None
+        self.base_raw_node = base_raw_node
+        self.source_item_dict = source_item_dict
+        self.is_attached = is_attached
 
     def expand_bounds(self, wx: float, wy: float, wz: float, ax: float, ay: float, az: float) -> None:
         bx0 = wx - ax
@@ -1202,6 +1224,8 @@ class BlueprintWorkspace:
         # Build persistent per-construct state once
         self._constructs: list[_ConstructState] = []
         self._init_constructs_from_raw(raw_data, original_loaded)
+        self._baseline_construct_ids: list[int] = [id(cs) for cs in self._constructs]
+        self._construct_tree_modified: bool = False
 
         # Track baseline saved block count fallback identically to blueprint.py
         if self._saved_total_blocks_baseline == 0:
@@ -1282,6 +1306,33 @@ class BlueprintWorkspace:
     def current_loaded(self) -> LoadedBlueprint:
         with self._lock:
             return self._get_current_loaded_locked()
+
+    def current_loaded_and_slot_map(
+        self,
+        construct_index: int | None = None,
+    ) -> tuple[LoadedBlueprint, list[int] | None]:
+        """Return `(current_loaded, compact_to_slot_indices)` atomically under `self._lock`."""
+        loaded, slot_map, _rev = self.current_loaded_slot_map_and_revision(construct_index)
+        return loaded, slot_map
+
+    def current_loaded_slot_map_and_revision(
+        self,
+        construct_index: int | None = None,
+    ) -> tuple[LoadedBlueprint, list[int] | None, int]:
+        """Return `(current_loaded, compact_to_slot_indices, revision)` atomically under `self._lock`."""
+        with self._lock:
+            loaded = self._get_current_loaded_locked()
+            rev = self.revision
+            if (
+                construct_index is None
+                or isinstance(construct_index, bool)
+                or not isinstance(construct_index, int)
+                or not (0 <= construct_index < len(self._constructs))
+            ):
+                return loaded, None, rev
+            cs = self._constructs[construct_index]
+            slot_map = [idx for idx, blk in enumerate(cs.slots) if blk is not None]
+            return loaded, slot_map, rev
 
     def _get_item_info(self, guid: str | None) -> _ItemCacheEntry | None:
         if not guid:
@@ -1480,6 +1531,262 @@ class BlueprintWorkspace:
             return fallback_id
         return -1
 
+    def _allocate_unmapped_block_id(self) -> int:
+        new_id = self._next_item_id
+        self._next_item_id += 1
+        return new_id
+
+    def _refresh_construct_tree_modified_locked(self) -> None:
+        self._construct_tree_modified = (
+            [id(cs) for cs in self._constructs] != self._baseline_construct_ids
+        )
+
+    def _on_construct_tree_changed_locked(self) -> None:
+        self._refresh_construct_tree_modified_locked()
+        if self._incremental_diff is not None:
+            self._incremental_diff.on_construct_tree_changed()
+            self._incremental_diff = None
+        if self._incremental_lint is not None:
+            self._incremental_lint.on_construct_tree_changed()
+        self._last_patch_revision = -1
+        self._last_patch = None
+
+    def _subtree_end_index_locked(self, parent_c_idx: int) -> int:
+        n = len(self._constructs)
+        subtree_indices = {parent_c_idx}
+        idx = parent_c_idx + 1
+        while idx < n:
+            p_idx = self._constructs[idx].parent_index
+            if p_idx is not None and p_idx in subtree_indices:
+                subtree_indices.add(idx)
+                idx += 1
+            else:
+                break
+        return idx
+
+    def _insert_constructs_locked(
+        self,
+        insert_at: int,
+        subtree: list[_ConstructState],
+    ) -> None:
+        if not subtree:
+            return
+        shift = len(subtree)
+        for existing in self._constructs[insert_at:]:
+            existing.index += shift
+            if existing.parent_index is not None and existing.parent_index >= insert_at:
+                existing.parent_index += shift
+            new_c_idx = existing.index
+            for blk in existing.slots:
+                if blk is not None:
+                    blk.construct_index = new_c_idx
+
+        self._constructs[insert_at:insert_at] = subtree
+
+        get_info = self._get_item_info
+        known_meshes = self._known_mesh_guids
+        for offset, sc in enumerate(subtree):
+            sc_idx = insert_at + offset
+            sc.index = sc_idx
+            sc.subsystems_cache = None
+            sc.has_bounds = False
+            sc.bounds_dirty = False
+            sc.min_x = sc.min_y = sc.min_z = math.inf
+            sc.max_x = sc.max_y = sc.max_z = -math.inf
+            sc.live_count = 0
+            for blk in sc.slots:
+                if blk is None:
+                    continue
+                blk.construct_index = sc_idx
+                info = get_info(blk.guid)
+                if info is not None and info.mesh_guid:
+                    known_meshes.add(info.mesh_guid)
+                self._agg_add(sc, blk, info)
+
+    def _remove_constructs_locked(
+        self,
+        remove_at: int,
+        count: int,
+    ) -> list[_ConstructState]:
+        if count <= 0:
+            return []
+        removed = self._constructs[remove_at : remove_at + count]
+        get_info = self._get_item_info
+        for sc in removed:
+            for blk in sc.slots:
+                if blk is None:
+                    continue
+                info = get_info(blk.guid)
+                self._agg_remove(sc, blk, info)
+            sc.live_count = 0
+            sc.has_bounds = False
+            sc.bounds_dirty = False
+            sc.min_x = sc.min_y = sc.min_z = math.inf
+            sc.max_x = sc.max_y = sc.max_z = -math.inf
+            sc.subsystems_cache = None
+
+        del self._constructs[remove_at : remove_at + count]
+
+        for existing in self._constructs[remove_at:]:
+            existing.index -= count
+            if existing.parent_index is not None and existing.parent_index >= remove_at + count:
+                existing.parent_index -= count
+            new_c_idx = existing.index
+            for blk in existing.slots:
+                if blk is not None:
+                    blk.construct_index = new_c_idx
+        return removed
+
+    def _build_attached_construct_states_locked(
+        self,
+        target_cs: _ConstructState,
+        insert_at: int,
+        planned_scs: list[PlannedAttachedSC],
+    ) -> list[_ConstructState]:
+        root_palette = self._constructs[0].palette if self._constructs else []
+        get_info = self._get_item_info
+        known_meshes = self._known_mesh_guids
+        built: list[_ConstructState] = []
+        unmapped_ids: dict[str, int] = {}
+
+        for offset, planned in enumerate(planned_scs):
+            c_idx = insert_at + offset
+            if planned.parent_offset is None:
+                parent_idx = target_cs.index
+                parent_wpos = target_cs.world_pos
+                parent_wrot = target_cs.world_rot
+            else:
+                parent_cs = built[planned.parent_offset]
+                parent_idx = insert_at + planned.parent_offset
+                parent_wpos = parent_cs.world_pos
+                parent_wrot = parent_cs.world_rot
+
+            world_pos, world_rot = combine_transform(
+                parent_wpos,
+                parent_wrot,
+                planned.local_position,
+                planned.local_rotation,
+            )
+            node = planned.node
+            node_palette = _parse_palette(node.get("COL")) if node.get("COL") else root_palette
+            occ = _ConstructOccupancy(self.catalog, self._offset_cache)
+            cs = _ConstructState(
+                index=c_idx,
+                parent_index=parent_idx,
+                name=planned.name,
+                item_guid=planned.item_guid,
+                persistent_index=planned.persistent_index,
+                local_position=[_round4(v) for v in planned.local_position],
+                local_rotation=[_round4(v) for v in planned.local_rotation],
+                world_pos=world_pos,
+                world_rot=world_rot,
+                is_root=False,
+                palette=node_palette,
+                occ=occ,
+                base_raw_node=node,
+                source_item_dict=planned.source_item_dict,
+                is_attached=True,
+            )
+
+            block_ids = node.get("BlockIds") or []
+            blp_list = node.get("BLP") or []
+            blr_list = node.get("BLR") or []
+            bci_list = node.get("BCI") or []
+            count = len(block_ids)
+
+            try:
+                block_data_map = decode_block_data_records(node.get("BlockData"))
+                block_states = decode_block_states(node.get("BlockState"), count)
+            except ValueError as exc:
+                raise PrefabStampError(f"Attached SC has malformed block metadata: {exc}") from exc
+
+            string_data_map: dict[int, list[str]] = {}
+            string_ids = node.get("BlockStringDataIds") or []
+            string_vals = node.get("BlockStringData") or []
+            if isinstance(string_ids, list) and isinstance(string_vals, list):
+                for s_idx, s_val in zip(string_ids, string_vals):
+                    try:
+                        string_data_map.setdefault(int(s_idx), []).append(str(s_val))
+                    except (TypeError, ValueError):
+                        continue
+
+            bp1_raw = node.get("BP1")
+            bp1_list = bp1_raw if isinstance(bp1_raw, list) and bp1_raw else None
+            bp2_raw = node.get("BP2")
+            bp2_list = bp2_raw if isinstance(bp2_raw, list) and bp2_raw else None
+
+            slots: list[_WorkspaceBlock | None] = [None] * count
+            occ.slot_voxels = [None] * count
+            occ.slot_is_deco = [False] * count
+            occ.slot_is_opaque = [False] * count
+            occ.slot_is_no_occlude = [False] * count
+
+            src_map = planned.source_item_dict
+            has_bd = bool(block_data_map)
+            has_sd = bool(string_data_map)
+            for b_idx in range(count):
+                raw_bid = block_ids[b_idx]
+                if isinstance(raw_bid, bool) or not isinstance(raw_bid, int):
+                    raise PrefabStampError(f"Attached SC has invalid BlockId at index {b_idx}")
+                raw_bid_int = raw_bid
+                guid = src_map.get(str(raw_bid_int))
+                if guid is not None:
+                    resolved_bid = self._resolve_block_id(guid)
+                else:
+                    ukey = str(raw_bid_int)
+                    resolved_bid = unmapped_ids.get(ukey)
+                    if resolved_bid is None:
+                        resolved_bid = self._allocate_unmapped_block_id()
+                        unmapped_ids[ukey] = resolved_bid
+
+                info = get_info(guid)
+                if info is not None and info.mesh_guid:
+                    known_meshes.add(info.mesh_guid)
+
+                pos = _parse_int_pos_fast(blp_list[b_idx]) if b_idx < len(blp_list) else (0, 0, 0)
+                if b_idx < len(blr_list):
+                    raw_blr = blr_list[b_idx]
+                    if isinstance(raw_blr, bool) or not isinstance(raw_blr, int):
+                        raise PrefabStampError(f"Attached SC has invalid BLR at index {b_idx}")
+                    blr = raw_blr
+                else:
+                    blr = 0
+                if b_idx < len(bci_list):
+                    raw_bci = bci_list[b_idx]
+                    if isinstance(raw_bci, bool) or not isinstance(raw_bci, int):
+                        raise PrefabStampError(f"Attached SC has invalid BCI at index {b_idx}")
+                    bci = raw_bci
+                else:
+                    bci = 0
+
+                inst_idx = self._next_instance_index
+                self._next_instance_index += 1
+                blk = _WorkspaceBlock(
+                    instance_index=inst_idx,
+                    construct_index=c_idx,
+                    block_index=b_idx,
+                    block_id=resolved_bid,
+                    guid=guid,
+                    position=pos,
+                    rotation_index=blr,
+                    color_index=bci,
+                    state=block_states[b_idx] if b_idx < len(block_states) else "0",
+                    block_data=block_data_map.get(b_idx) if has_bd else None,
+                    string_data_entries=string_data_map.get(b_idx) if has_sd else None,
+                    bp1=bp1_list[b_idx] if (bp1_list is not None and b_idx < len(bp1_list)) else None,
+                    bp2=bp2_list[b_idx] if (bp2_list is not None and b_idx < len(bp2_list)) else None,
+                    orig_index=b_idx,
+                    occluded=0,
+                )
+                slots[b_idx] = blk
+                occ.init_add(b_idx, pos, blr, info)
+
+            cs.slots = slots
+            occ.recompute_initial_occlusion(slots)
+            built.append(cs)
+
+        return built
+
     def _bump_revision_locked(self) -> None:
         self.revision += 1
         self._materialized_raw = None
@@ -1556,6 +1863,9 @@ class BlueprintWorkspace:
                 is_root=is_root,
                 palette=node_palette,
                 occ=occ,
+                base_raw_node=node,
+                source_item_dict=None,
+                is_attached=False,
             )
 
             block_ids = node.get("BlockIds") or []
@@ -1564,8 +1874,11 @@ class BlueprintWorkspace:
             bci_list = node.get("BCI") or []
             count = len(block_ids)
 
-            block_data_map = decode_block_data_records(node.get("BlockData"))
-            block_states = decode_block_states(node.get("BlockState"), count)
+            try:
+                block_data_map = decode_block_data_records(node.get("BlockData"))
+                block_states = decode_block_states(node.get("BlockState"), count)
+            except ValueError as exc:
+                raise PrefabStampError(f"Attached SC has malformed block metadata: {exc}") from exc
 
             string_data_map: dict[int, list[str]] = {}
             string_ids = node.get("BlockStringDataIds") or []
@@ -1601,6 +1914,8 @@ class BlueprintWorkspace:
                 cached_pair = bid_info_cache.get(bid)
                 if cached_pair is None:
                     guid = id_to_guid.get(bid)
+                    if guid is None and bid + 1 > self._next_item_id:
+                        self._next_item_id = bid + 1
                     info = get_info(guid)
                     if info is not None and info.mesh_guid:
                         known_meshes.add(info.mesh_guid)
@@ -2172,43 +2487,79 @@ class BlueprintWorkspace:
                 return None
             return blk.block_data
 
+    def _build_construct_mutation_entries(
+        self,
+        cs: _ConstructState,
+    ) -> tuple[list[dict[str, Any]], dict[int, int]]:
+        kept_blocks: list[dict[str, Any]] = []
+        old_to_new_index: dict[int, int] = {}
+        for blk in cs.slots:
+            if blk is None:
+                continue
+            new_idx = len(kept_blocks)
+            entry: dict[str, Any] = {
+                "position": list(blk.position),
+                "rotation_index": blk.rotation_index,
+                "color_index": blk.color_index,
+            }
+            if blk.guid is not None:
+                entry["guid"] = blk.guid
+            else:
+                entry["block_id"] = blk.block_id
+                if blk.orig_index is None or cs.is_attached:
+                    entry["unmapped_block"] = True
+            if blk.orig_index is not None:
+                old_to_new_index[blk.orig_index] = new_idx
+            else:
+                if blk.block_data is not None:
+                    entry["block_data_body"] = blk.block_data
+                if blk.string_data_entries is not None:
+                    entry["string_data_entries"] = list(blk.string_data_entries)
+                if blk.bp1 is not None:
+                    entry["bp1"] = blk.bp1
+                if blk.bp2 is not None:
+                    entry["bp2"] = blk.bp2
+                if blk.state != "0":
+                    entry["block_state"] = blk.state
+            kept_blocks.append(entry)
+        return kept_blocks, old_to_new_index
+
     def _materialize_raw_locked(self) -> dict[str, Any]:
         if self._materialized_revision == self.revision and self._materialized_raw is not None:
             return self._materialized_raw
+
+        if self._construct_tree_modified:
+            root_col = self.original_raw.get("Blueprint", {}).get("COL")
+            host_root_col = list(root_col) if isinstance(root_col, list) else None
+            specs: list[dict[str, Any]] = []
+            for cs in self._constructs:
+                spec: dict[str, Any] = {
+                    "parent_index": cs.parent_index,
+                    "base_node": cs.base_raw_node,
+                    "source_item_dict": cs.source_item_dict,
+                    "mutated": cs.edit_count > 0,
+                    "inherit_col": host_root_col if cs.is_attached else None,
+                }
+                if cs.edit_count > 0:
+                    kept_blocks, old_to_new_index = self._build_construct_mutation_entries(cs)
+                    spec["new_blocks"] = kept_blocks
+                    spec["old_to_new_index"] = old_to_new_index
+                specs.append(spec)
+            raw = materialize_construct_tree_to_raw(
+                self.original_raw,
+                specs,
+                catalog=self.catalog,
+                name=self.name,
+            )
+            self._materialized_revision = self.revision
+            self._materialized_raw = raw
+            return raw
 
         raw = self.original_raw
         for cs in self._constructs:
             if cs.edit_count <= 0:
                 continue
-            kept_blocks: list[dict[str, Any]] = []
-            old_to_new_index: dict[int, int] = {}
-            for blk in cs.slots:
-                if blk is None:
-                    continue
-                new_idx = len(kept_blocks)
-                entry: dict[str, Any] = {
-                    "position": list(blk.position),
-                    "rotation_index": blk.rotation_index,
-                    "color_index": blk.color_index,
-                }
-                if blk.guid is not None:
-                    entry["guid"] = blk.guid
-                else:
-                    entry["block_id"] = blk.block_id
-                if blk.orig_index is not None:
-                    old_to_new_index[blk.orig_index] = new_idx
-                else:
-                    if blk.block_data is not None:
-                        entry["block_data_body"] = blk.block_data
-                    if blk.string_data_entries is not None:
-                        entry["string_data_entries"] = list(blk.string_data_entries)
-                    if blk.bp1 is not None:
-                        entry["bp1"] = blk.bp1
-                    if blk.bp2 is not None:
-                        entry["bp2"] = blk.bp2
-                    if blk.state != "0":
-                        entry["block_state"] = blk.state
-                kept_blocks.append(entry)
+            kept_blocks, old_to_new_index = self._build_construct_mutation_entries(cs)
             raw = apply_construct_mutations_to_raw(
                 raw,
                 cs.index,
@@ -3650,7 +4001,10 @@ class BlueprintWorkspace:
         reverse: bool,
         want_patch: bool,
     ) -> tuple[dict[str, Any] | None, int]:
-        if delta.construct_index is None:
+        has_tree_changes = (
+            delta.inserted_constructs is not None or delta.removed_constructs is not None
+        )
+        if delta.construct_index is None and not has_tree_changes:
             self.name = delta.prev_name if reverse else (delta.new_name or self.name)  # type: ignore[assignment]
             self._bump_revision_locked()
             if self._incremental_diff is not None or self._incremental_lint is not None:
@@ -3666,112 +4020,150 @@ class BlueprintWorkspace:
             self._last_patch = patch
             return patch, 0
 
-        cs = self._constructs[delta.construct_index]
-        get_info = self._get_item_info
-        affected_slots: set[int] = set()
-        has_trackers = self._incremental_diff is not None or self._incremental_lint is not None
+        # Order construct tree mutations around block mutations so target construct indices stay exact.
+        if reverse and delta.inserted_constructs is not None:
+            ins_at, ins_sub = delta.inserted_constructs
+            self._remove_constructs_locked(ins_at, len(ins_sub))
+        elif (not reverse) and delta.removed_constructs is not None:
+            rem_at, rem_sub = delta.removed_constructs
+            self._remove_constructs_locked(rem_at, len(rem_sub))
 
-        to_tombstone = delta.added if reverse else delta.removed
-        to_restore = delta.removed if reverse else delta.added
+        has_block_changes = (
+            delta.construct_index is not None
+            and bool(delta.removed or delta.added or delta.mutated)
+        )
+        has_trackers = (
+            not has_tree_changes
+            and (self._incremental_diff is not None or self._incremental_lint is not None)
+        )
 
         removed_insts: list[int] = []
         removed_snaps: list[tuple[int, BlockSnap]] = []
-        for blk in to_tombstone:
-            slot_idx = blk.block_index
-            live_blk = cs.slots[slot_idx]
-            if live_blk is None:
-                continue
-            if has_trackers:
-                removed_snaps.append((slot_idx, self._block_snap(live_blk)))
-            info = get_info(live_blk.guid)
-            cs.occ.remove_block(slot_idx, collect_neighbors=affected_slots)
-            self._agg_remove(cs, live_blk, info)
-            cs.slots[slot_idx] = None
-            removed_insts.append(live_blk.instance_index)
-
+        restored_blocks: list[_WorkspaceBlock] = []
+        updated_blocks: list[_WorkspaceBlock] = []
         mut_snaps: list[tuple[int, BlockSnap, BlockSnap]] = []
+        occ_changes: dict[int, int] = {}
 
-        def _apply_mutated() -> list[_WorkspaceBlock]:
-            updated_local: list[_WorkspaceBlock] = []
-            # Remove all geometry-changing mutated slots first so overlapping moves never collide transiently.
-            staged: list[tuple[int, _WorkspaceBlock, _BlockMutState, _ItemCacheEntry | None]] = []
-            for slot_idx, before, after in delta.mutated:
-                blk = cs.slots[slot_idx]
-                if blk is None:
+        if has_block_changes:
+            assert delta.construct_index is not None
+            cs = self._constructs[delta.construct_index]
+            get_info = self._get_item_info
+            affected_slots: set[int] = set()
+
+            to_tombstone = delta.added if reverse else delta.removed
+            to_restore = delta.removed if reverse else delta.added
+
+            for blk in to_tombstone:
+                slot_idx = blk.block_index
+                live_blk = cs.slots[slot_idx]
+                if live_blk is None:
                     continue
-                old_snap = self._block_snap(blk) if has_trackers else None
-                target_state = before if reverse else after
-                geom_changed = (
-                    blk.guid != target_state.guid
-                    or blk.position != target_state.position
-                    or blk.rotation_index != target_state.rotation_index
-                )
-                if geom_changed:
-                    old_info = get_info(blk.guid)
-                    new_info = get_info(target_state.guid)
-                    self._agg_remove(cs, blk, old_info)
-                    cs.occ.remove_block(slot_idx, collect_neighbors=affected_slots)
-                    staged.append((slot_idx, blk, target_state, new_info))
-                    if old_snap is not None:
-                        mut_snaps.append((
-                            slot_idx,
-                            old_snap,
-                            self._mut_state_snap(slot_idx, target_state, blk.orig_index),
-                        ))
-                else:
+                if has_trackers:
+                    removed_snaps.append((slot_idx, self._block_snap(live_blk)))
+                info = get_info(live_blk.guid)
+                cs.occ.remove_block(slot_idx, collect_neighbors=affected_slots)
+                self._agg_remove(cs, live_blk, info)
+                cs.slots[slot_idx] = None
+                removed_insts.append(live_blk.instance_index)
+
+            def _apply_mutated() -> list[_WorkspaceBlock]:
+                updated_local: list[_WorkspaceBlock] = []
+                # Remove all geometry-changing mutated slots first so overlapping moves never collide transiently.
+                staged: list[tuple[int, _WorkspaceBlock, _BlockMutState, _ItemCacheEntry | None]] = []
+                for slot_idx, before, after in delta.mutated:
+                    blk = cs.slots[slot_idx]
+                    if blk is None:
+                        continue
+                    old_snap = self._block_snap(blk) if has_trackers else None
+                    target_state = before if reverse else after
+                    geom_changed = (
+                        blk.guid != target_state.guid
+                        or blk.position != target_state.position
+                        or blk.rotation_index != target_state.rotation_index
+                    )
+                    if geom_changed:
+                        old_info = get_info(blk.guid)
+                        new_info = get_info(target_state.guid)
+                        self._agg_remove(cs, blk, old_info)
+                        cs.occ.remove_block(slot_idx, collect_neighbors=affected_slots)
+                        staged.append((slot_idx, blk, target_state, new_info))
+                        if old_snap is not None:
+                            mut_snaps.append((
+                                slot_idx,
+                                old_snap,
+                                self._mut_state_snap(slot_idx, target_state, blk.orig_index),
+                            ))
+                    else:
+                        blk.color_index = target_state.color_index
+                        updated_local.append(blk)
+                        if old_snap is not None:
+                            mut_snaps.append((slot_idx, old_snap, self._block_snap(blk)))
+                for slot_idx, blk, target_state, new_info in staged:
+                    blk.guid = target_state.guid
+                    blk.block_id = target_state.block_id
+                    blk.position = target_state.position
+                    blk.rotation_index = target_state.rotation_index
                     blk.color_index = target_state.color_index
+                    cs.occ.add_block(slot_idx, blk.position, blk.rotation_index, new_info, collect_neighbors=affected_slots)
+                    self._agg_add(cs, blk, new_info)
                     updated_local.append(blk)
-                    if old_snap is not None:
-                        mut_snaps.append((slot_idx, old_snap, self._block_snap(blk)))
-            for slot_idx, blk, target_state, new_info in staged:
-                blk.guid = target_state.guid
-                blk.block_id = target_state.block_id
-                blk.position = target_state.position
-                blk.rotation_index = target_state.rotation_index
-                blk.color_index = target_state.color_index
-                cs.occ.add_block(slot_idx, blk.position, blk.rotation_index, new_info, collect_neighbors=affected_slots)
-                self._agg_add(cs, blk, new_info)
-                updated_local.append(blk)
-            return updated_local
+                return updated_local
 
-        def _apply_restore() -> list[_WorkspaceBlock]:
-            restored_local: list[_WorkspaceBlock] = []
-            for snap in to_restore:
-                slot_idx = snap.block_index
-                if slot_idx >= len(cs.slots):
-                    cs.slots.extend([None] * (slot_idx + 1 - len(cs.slots)))
-                restored = snap.clone()
-                info = get_info(restored.guid)
-                cs.slots[slot_idx] = restored
-                cs.occ.add_block(slot_idx, restored.position, restored.rotation_index, info, collect_neighbors=affected_slots)
-                self._agg_add(cs, restored, info)
-                restored_local.append(restored)
-            return restored_local
+            def _apply_restore() -> list[_WorkspaceBlock]:
+                restored_local: list[_WorkspaceBlock] = []
+                for snap in to_restore:
+                    slot_idx = snap.block_index
+                    if slot_idx >= len(cs.slots):
+                        cs.slots.extend([None] * (slot_idx + 1 - len(cs.slots)))
+                    restored = snap.clone()
+                    restored.construct_index = cs.index
+                    info = get_info(restored.guid)
+                    cs.slots[slot_idx] = restored
+                    cs.occ.add_block(slot_idx, restored.position, restored.rotation_index, info, collect_neighbors=affected_slots)
+                    self._agg_add(cs, restored, info)
+                    restored_local.append(restored)
+                return restored_local
 
-        # On undo (reverse=True), vacate moved slots BEFORE restoring overwritten external blocks
-        # so destination voxels never transiently overlap in cs.occ.
-        if reverse:
-            updated_blocks = _apply_mutated()
-            restored_blocks = _apply_restore()
-        else:
-            restored_blocks = _apply_restore()
-            updated_blocks = _apply_mutated()
-
-        occ_changes = cs.occ.recompute_occlusion_for_slots(affected_slots, cs.slots)
-        if delta.is_block_edit:
-            cs.subsystems_cache = None
+            # On undo (reverse=True), vacate moved slots BEFORE restoring overwritten external blocks
+            # so destination voxels never transiently overlap in cs.occ.
             if reverse:
-                cs.edit_count = max(0, cs.edit_count - 1)
+                updated_blocks = _apply_mutated()
+                restored_blocks = _apply_restore()
+            else:
+                restored_blocks = _apply_restore()
+                updated_blocks = _apply_mutated()
+
+            occ_changes = cs.occ.recompute_occlusion_for_slots(affected_slots, cs.slots)
+            if delta.is_block_edit:
+                cs.subsystems_cache = None
+                if reverse:
+                    cs.edit_count = max(0, cs.edit_count - 1)
+                else:
+                    cs.edit_count += 1
+
+        if (not reverse) and delta.inserted_constructs is not None:
+            ins_at, ins_sub = delta.inserted_constructs
+            self._insert_constructs_locked(ins_at, ins_sub)
+        elif reverse and delta.removed_constructs is not None:
+            rem_at, rem_sub = delta.removed_constructs
+            self._insert_constructs_locked(rem_at, rem_sub)
+
+        if delta.is_block_edit:
+            if reverse:
                 self._block_edit_count = max(0, self._block_edit_count - 1)
             else:
-                cs.edit_count += 1
                 self._block_edit_count += 1
+
         self._bump_revision_locked()
 
-        if has_trackers:
+        if has_tree_changes:
+            self._on_construct_tree_changed_locked()
+            return None, 0
+
+        if has_trackers and delta.construct_index is not None:
             added_snaps = [(b.block_index, self._block_snap(b)) for b in restored_blocks]
             self._notify_incremental_trackers_locked(
-                cs.index,
+                delta.construct_index,
                 removed_snaps,
                 added_snaps,
                 mut_snaps,
@@ -3779,9 +4171,9 @@ class BlueprintWorkspace:
             )
 
         touched = len(removed_insts) + len(restored_blocks) + len(updated_blocks)
-        if want_patch and touched <= MAX_DELTA_PATCH_BLOCKS:
+        if want_patch and delta.construct_index is not None and touched <= MAX_DELTA_PATCH_BLOCKS:
             patch = self._build_delta_patch_locked(
-                construct_index=cs.index,
+                construct_index=delta.construct_index,
                 removed_insts=removed_insts,
                 added_blocks=restored_blocks,
                 updated_blocks=updated_blocks,
@@ -3793,6 +4185,459 @@ class BlueprintWorkspace:
         self._last_patch_revision = -1
         self._last_patch = None
         return None, touched
+
+    def place_prefab(
+        self,
+        prefab_raw: dict[str, Any],
+        *,
+        construct_index: int = 0,
+        position: tuple[int, int, int] | list[int] = (0, 0, 0),
+        yaw: int | None = None,
+        rotation_index: int | None = None,
+        mirror_x: bool = False,
+        mode: str = "auto",
+        collision_mode: str = "error",
+        preserve_block_data: bool = True,
+        prefab_name: str | None = None,
+        source_kind: str = "prefab",
+        include_instances: bool = True,
+        response_mode: str = "delta",
+    ) -> dict[str, Any]:
+        """Atomically stamp a prefab or attach a subobject subtree in a single undo step."""
+        want_patch = response_mode == "delta"
+        with self._lock:
+            try:
+                cs = self._get_construct(construct_index)
+            except ValueError as exc:
+                raise PrefabStampError(str(exc)) from exc
+
+            existing_pids = [c.persistent_index for c in self._constructs]
+            root_col = self.original_raw.get("Blueprint", {}).get("COL")
+            host_root_col = list(root_col) if isinstance(root_col, list) else None
+
+            plan = prepare_prefab_placement(
+                prefab_raw,
+                catalog=self.catalog,
+                existing_persistent_indices=existing_pids,
+                host_root_col=host_root_col,
+                position=position,
+                yaw=yaw,
+                rotation_index=rotation_index,
+                mirror_x=mirror_x,
+                mode=mode,
+                collision_mode=collision_mode,
+                preserve_block_data=preserve_block_data,
+                prefab_name=prefab_name,
+                source_kind=source_kind,
+                max_blocks=MAX_OPS_BLOCKS_PER_CALL,
+                target_occ=cs.occ,
+                get_item_info=self._get_item_info,
+            )
+
+            # Phase 1b: Pre-build and validate all attached SC _ConstructState objects BEFORE
+            # Phase 2a/2b mutate cs.slots / cs.occ / aggregates so any failure leaves workspace untouched.
+            insert_at = self._subtree_end_index_locked(cs.index)
+            attached_constructs: list[_ConstructState] = []
+            if plan.attached_scs:
+                saved_next_inst = self._next_instance_index
+                saved_next_item_id = self._next_item_id
+                saved_guid_to_id = dict(self._guid_to_id)
+                saved_known_meshes = set(self._known_mesh_guids)
+                try:
+                    attached_constructs = self._build_attached_construct_states_locked(
+                        cs,
+                        insert_at,
+                        plan.attached_scs,
+                    )
+                except PrefabStampError:
+                    self._next_instance_index = saved_next_inst
+                    self._next_item_id = saved_next_item_id
+                    self._guid_to_id = saved_guid_to_id
+                    self._known_mesh_guids = saved_known_meshes
+                    raise
+                except (ValueError, TypeError, OverflowError) as exc:
+                    self._next_instance_index = saved_next_inst
+                    self._next_item_id = saved_next_item_id
+                    self._guid_to_id = saved_guid_to_id
+                    self._known_mesh_guids = saved_known_meshes
+                    raise PrefabStampError(str(exc)) from exc
+
+            orig_removed: dict[int, _WorkspaceBlock] = {}
+            final_added: dict[int, _WorkspaceBlock] = {}
+            affected_slots: set[int] = set()
+            get_info = self._get_item_info
+            unmapped_stamp_ids: dict[int, int] = {}
+
+            # Phase 2a: Delete colliding host blocks when collision_mode == "overwrite".
+            for del_slot in plan.overwrite_delete_slots:
+                hit_blk = cs.slots[del_slot]
+                if hit_blk is None:
+                    continue
+                hit_info = get_info(hit_blk.guid)
+                orig_removed[del_slot] = hit_blk.clone()
+                cs.occ.remove_block(del_slot, collect_neighbors=affected_slots)
+                self._agg_remove(cs, hit_blk, hit_info)
+                cs.slots[del_slot] = None
+
+            # Phase 2b: Place all stamped root blocks.
+            for pb in plan.stamp_blocks:
+                info = get_info(pb.guid)
+                if pb.guid is not None:
+                    resolved_bid = self._resolve_block_id(pb.guid)
+                else:
+                    resolved_bid = unmapped_stamp_ids.get(pb.raw_block_id)
+                    if resolved_bid is None:
+                        resolved_bid = self._allocate_unmapped_block_id()
+                        unmapped_stamp_ids[pb.raw_block_id] = resolved_bid
+
+                slot_idx = len(cs.slots)
+                inst_idx = self._next_instance_index
+                self._next_instance_index += 1
+                new_blk = _WorkspaceBlock(
+                    instance_index=inst_idx,
+                    construct_index=cs.index,
+                    block_index=slot_idx,
+                    block_id=resolved_bid,
+                    guid=pb.guid,
+                    position=pb.position,
+                    rotation_index=pb.rotation_index,
+                    color_index=pb.color_index,
+                    state=pb.state,
+                    block_data=pb.block_data,
+                    string_data_entries=list(pb.string_data_entries) if pb.string_data_entries is not None else None,
+                    bp1=pb.bp1,
+                    bp2=pb.bp2,
+                    orig_index=None,
+                    occluded=0,
+                )
+                cs.slots.append(new_blk)
+                cs.occ.add_block(slot_idx, pb.position, pb.rotation_index, info, collect_neighbors=affected_slots)
+                self._agg_add(cs, new_blk, info)
+                final_added[slot_idx] = new_blk
+
+            occ_changes = (
+                cs.occ.recompute_occlusion_for_slots(affected_slots, cs.slots)
+                if affected_slots
+                else {}
+            )
+
+            # Phase 2c: Insert pre-validated attached SC subtrees (if any).
+            if attached_constructs:
+                self._insert_constructs_locked(insert_at, attached_constructs)
+
+            stamped_count = len(final_added)
+            deleted_count = len(orig_removed)
+            attached_sc_blocks = sum(sc.live_count for sc in attached_constructs)
+            total_placed = stamped_count + attached_sc_blocks
+
+            if attached_constructs and stamped_count:
+                label = (
+                    f"Placed prefab '{plan.resolved_name}' "
+                    f"({stamped_count} blocks + {len(attached_constructs)} sub-constructs)"
+                )
+            elif attached_constructs:
+                label = (
+                    f"Attached sub-construct '{plan.resolved_name}' "
+                    f"({len(attached_constructs)} SC{'s' if len(attached_constructs) != 1 else ''}, "
+                    f"{attached_sc_blocks} block{'s' if attached_sc_blocks != 1 else ''})"
+                )
+            else:
+                label = (
+                    f"Stamped prefab '{plan.resolved_name}' "
+                    f"({stamped_count} block{'s' if stamped_count != 1 else ''})"
+                )
+
+            patch: dict[str, Any] | None = None
+            touched = 0
+            mutated_anything = bool(orig_removed or final_added or attached_constructs)
+            if mutated_anything:
+                removed_list = list(orig_removed.values())
+                added_list = [blk.clone() for blk in final_added.values()]
+                touched = len(removed_list) + len(added_list)
+
+                delta = _UndoDelta(
+                    label=label,
+                    construct_index=cs.index,
+                    prev_name=None,
+                    new_name=None,
+                    removed=removed_list,
+                    added=added_list,
+                    mutated=[],
+                    is_block_edit=True,
+                    inserted_constructs=(insert_at, attached_constructs) if attached_constructs else None,
+                    removed_constructs=None,
+                )
+                if orig_removed or final_added:
+                    cs.edit_count += 1
+                    cs.subsystems_cache = None
+                self._block_edit_count += 1
+                self._push_undo(delta)
+
+                if attached_constructs:
+                    self._on_construct_tree_changed_locked()
+                    patch = None
+                else:
+                    if self._incremental_diff is not None or self._incremental_lint is not None:
+                        rem_snaps = [(b.block_index, self._block_snap(b)) for b in removed_list]
+                        add_snaps = [(b.block_index, self._block_snap(b)) for b in added_list]
+                        self._notify_incremental_trackers_locked(
+                            cs.index,
+                            rem_snaps,
+                            add_snaps,
+                            [],
+                            name_changed=False,
+                        )
+                    if want_patch and touched <= MAX_DELTA_PATCH_BLOCKS:
+                        patch = self._build_delta_patch_locked(
+                            construct_index=cs.index,
+                            removed_insts=[b.instance_index for b in removed_list],
+                            added_blocks=list(final_added.values()),
+                            updated_blocks=[],
+                            occlusion_changes=occ_changes,
+                        )
+                        self._last_patch_revision = self.revision
+                        self._last_patch = patch
+                    else:
+                        self._last_patch_revision = -1
+                        self._last_patch = None
+            elif want_patch:
+                patch = _empty_patch(cs.index, self._total_blocks, self._next_instance_index)
+
+            last_op: dict[str, Any] = {
+                "type": "place_prefab",
+                "label": label,
+                "mode": plan.resolved_mode,
+                "prefab_name": plan.resolved_name,
+                "placed": total_placed,
+                "stamped_blocks": stamped_count,
+                "deleted": deleted_count,
+                "changed": 0,
+                "skipped": plan.skipped_count,
+                "attached_subconstructs": len(attached_constructs),
+                "attached_subconstruct_blocks": attached_sc_blocks,
+                "attached_construct_indices": [sc.index for sc in attached_constructs],
+                "block_data_preserved": plan.block_data_preserved_count,
+                "block_data_preserved_count": plan.block_data_preserved_count,
+                "block_data_warning_count": plan.block_data_warning_count,
+                "warning": plan.warning,
+            }
+            return self._format_response_locked(
+                include_instances=include_instances,
+                response_mode=response_mode,
+                last_op=last_op,
+                patch=patch,
+                touched_count=touched,
+            )
+
+    def apply_atomic_block_ops(
+        self,
+        construct_index: int,
+        *,
+        op_type: str,
+        label: str,
+        delete_slot_indices: Sequence[int] = (),
+        place_blocks: Sequence[dict[str, Any]] = (),
+        warning: str | None = None,
+        include_instances: bool = True,
+        response_mode: str = "delta",
+        max_blocks: int | None = MAX_OPS_BLOCKS_PER_CALL,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
+        """Validate and apply deletions + placements on one construct in a single atomic undo step."""
+        if not isinstance(op_type, str) or not op_type.strip():
+            raise ValueError("op_type must be a non-empty string")
+        if not isinstance(label, str) or not label.strip():
+            raise ValueError("label must be a non-empty string")
+        if warning is not None and not isinstance(warning, str):
+            raise ValueError("warning must be a string or None")
+        if isinstance(delete_slot_indices, (str, bytes)) or not isinstance(delete_slot_indices, Sequence):
+            raise ValueError("delete_slot_indices must be a sequence of integers")
+        if isinstance(place_blocks, (str, bytes, dict)) or not isinstance(place_blocks, Sequence):
+            raise ValueError("place_blocks must be a sequence of block dicts")
+
+        cap: int | None = None
+        if max_blocks is not None:
+            cap = _require_int(max_blocks, "max_blocks")
+            if cap < 0:
+                raise ValueError("max_blocks must be non-negative")
+            # Enforce size caps BEFORE looping/allocating.
+            if len(delete_slot_indices) > cap:
+                raise ValueError(
+                    f"delete_slot_indices exceeds maximum of {cap} blocks ({len(delete_slot_indices)})"
+                )
+            if len(place_blocks) > cap:
+                raise ValueError(
+                    f"place_blocks exceeds maximum of {cap} blocks ({len(place_blocks)})"
+                )
+
+        exp_rev: int | None = None
+        if expected_revision is not None:
+            exp_rev = _require_int(expected_revision, "expected_revision")
+
+        want_patch = response_mode == "delta"
+        with self._lock:
+            if exp_rev is not None and self.revision != exp_rev:
+                raise WorkspaceRevisionConflictError(
+                    f"Workspace revision conflict: expected revision {exp_rev}, current revision is {self.revision}"
+                )
+            cs = self._get_construct(construct_index)
+            slot_len = len(cs.slots)
+
+            # Phase 1a: Validate and deduplicate delete_slot_indices (every slot must be live non-None).
+            unique_deletes: list[int] = []
+            seen_deletes: set[int] = set()
+            for idx, raw_slot in enumerate(delete_slot_indices):
+                s_idx = _require_int(raw_slot, f"delete_slot_indices[{idx}]")
+                if s_idx < 0 or s_idx >= slot_len:
+                    raise ValueError(f"delete_slot_indices[{idx}] out of range: {s_idx}")
+                if cs.slots[s_idx] is None:
+                    raise ValueError(f"delete_slot_indices[{idx}] refers to empty/deleted slot: {s_idx}")
+                if s_idx not in seen_deletes:
+                    seen_deletes.add(s_idx)
+                    unique_deletes.append(s_idx)
+
+            # Phase 1b: Validate all place_blocks and check collisions against surviving blocks & each other.
+            get_info = self._get_item_info
+            validated_places: list[
+                tuple[
+                    str,
+                    _ItemCacheEntry,
+                    tuple[int, int, int],
+                    int,
+                    int,
+                    str,
+                    bytes | None,
+                    list[str] | None,
+                    str | None,
+                    str | None,
+                ]
+            ] = []
+            batch_solid_voxels: set[tuple[int, int, int]] = set()
+            batch_deco_voxels: set[tuple[int, int, int]] = set()
+
+            for idx, spec in enumerate(place_blocks):
+                if not isinstance(spec, dict):
+                    raise ValueError(f"place_blocks[{idx}] must be an object")
+                guid = spec.get("guid")
+                if not isinstance(guid, str) or not guid.strip():
+                    raise ValueError(f"place_blocks[{idx}].guid must be a non-empty string")
+                guid = guid.strip()
+                info = get_info(guid)
+                if info is None:
+                    raise ValueError(f"Unknown block guid: {guid}")
+                pos = _require_pos(spec.get("position"), f"place_blocks[{idx}].position")
+                blr = _require_blr(spec.get("rotation_index", 0), f"place_blocks[{idx}].rotation_index")
+                bci = _require_color_index(spec.get("color_index", 0), f"place_blocks[{idx}].color_index")
+
+                raw_state = spec.get("state", "0")
+                state_str = str(raw_state)[0] if (raw_state is not None and str(raw_state)) else "0"
+                raw_bd = spec.get("block_data")
+                if raw_bd is not None:
+                    if not isinstance(raw_bd, (bytes, bytearray, memoryview)):
+                        raise ValueError(
+                            f"place_blocks[{idx}].block_data must be bytes-like, got {type(raw_bd).__name__}"
+                        )
+                    bd_bytes: bytes | None = bytes(raw_bd)
+                else:
+                    bd_bytes = None
+                raw_sd = spec.get("string_data_entries")
+                if raw_sd is not None:
+                    if isinstance(raw_sd, (str, bytes, bytearray)) or not isinstance(raw_sd, Sequence):
+                        raise ValueError(f"place_blocks[{idx}].string_data_entries must be a sequence")
+                    sd_list: list[str] | None = [str(s) for s in raw_sd]
+                else:
+                    sd_list = None
+                bp1_val = spec.get("bp1")
+                bp2_val = spec.get("bp2")
+
+                is_deco, voxels = cs.occ.voxels_for(info, pos, blr)
+                surviving_hits = cs.occ.collisions(info, pos, blr) - seen_deletes
+                if surviving_hits:
+                    raise ValueError(
+                        f"place_blocks[{idx}] at {list(pos)} collides with surviving block(s) {sorted(surviving_hits)[:5]}"
+                    )
+                batch_set = batch_deco_voxels if is_deco else batch_solid_voxels
+                for vx in voxels:
+                    if vx in batch_set:
+                        raise ValueError(
+                            f"place_blocks[{idx}] at {list(pos)} collides with another placed block at {list(vx)}"
+                        )
+                batch_set.update(voxels)
+                validated_places.append((guid, info, pos, blr, bci, state_str, bd_bytes, sd_list, bp1_val, bp2_val))
+
+            # Phase 2: Atomic mutation in one _UndoDelta.
+            orig_removed: dict[int, _WorkspaceBlock] = {}
+            final_added: dict[int, _WorkspaceBlock] = {}
+            affected_slots: set[int] = set()
+
+            for s_idx in unique_deletes:
+                blk = cs.slots[s_idx]
+                assert blk is not None
+                info = get_info(blk.guid)
+                orig_removed[s_idx] = blk.clone()
+                cs.occ.remove_block(s_idx, collect_neighbors=affected_slots)
+                self._agg_remove(cs, blk, info)
+                cs.slots[s_idx] = None
+
+            for guid, info, pos, blr, bci, state_str, bd_bytes, sd_list, bp1_val, bp2_val in validated_places:
+                slot_idx = len(cs.slots)
+                inst_idx = self._next_instance_index
+                self._next_instance_index += 1
+                resolved_bid = self._resolve_block_id(guid)
+                new_blk = _WorkspaceBlock(
+                    instance_index=inst_idx,
+                    construct_index=cs.index,
+                    block_index=slot_idx,
+                    block_id=resolved_bid,
+                    guid=guid,
+                    position=pos,
+                    rotation_index=blr,
+                    color_index=bci,
+                    state=state_str,
+                    block_data=bd_bytes,
+                    string_data_entries=sd_list,
+                    bp1=bp1_val,
+                    bp2=bp2_val,
+                    orig_index=None,
+                    occluded=0,
+                )
+                cs.slots.append(new_blk)
+                cs.occ.add_block(slot_idx, pos, blr, info, collect_neighbors=affected_slots)
+                self._agg_add(cs, new_blk, info)
+                final_added[slot_idx] = new_blk
+
+            patch: dict[str, Any] | None = None
+            touched = 0
+            if orig_removed or final_added:
+                patch, touched = self._finalize_block_op_locked(
+                    cs,
+                    label=label.strip(),
+                    orig_removed=orig_removed,
+                    final_added=final_added,
+                    mutated=[],
+                    affected_slots=affected_slots,
+                    want_patch=want_patch,
+                )
+            elif want_patch:
+                patch = _empty_patch(cs.index, self._total_blocks, self._next_instance_index)
+
+            last_op: dict[str, Any] = {
+                "type": op_type.strip(),
+                "label": label.strip(),
+                "placed": len(final_added),
+                "deleted": len(orig_removed),
+                "changed": 0,
+                "skipped": 0,
+            }
+            if warning is not None:
+                last_op["warning"] = warning
+            return self._format_response_locked(
+                include_instances=include_instances,
+                response_mode=response_mode,
+                last_op=last_op,
+                patch=patch,
+                touched_count=touched,
+            )
 
     def undo(self) -> dict[str, Any]:
         """Undo the most recent mutating operation."""
@@ -3978,19 +4823,20 @@ class BlueprintWorkspace:
     def diff_against_original(self, *, align_origin: bool = False) -> LoadedDiff:
         """Compute a Tier 2 diff from the original snapshot to the current workspace state.
 
-        When `align_origin=False` (the default for CAD workspace diffing), uses the
+        When `align_origin=False` and live `SCs` topology matches baseline, uses the
         persistent incremental diff engine without re-materializing or re-parsing JSON.
+        When `SCs` topology diverges from baseline, delegates to `diff_blueprints` for
+        exact construct-level parity (`added_in_target` / `removed_from_base` / `mount_shift`).
         """
-        if align_origin:
-            with self._lock:
-                orig = self.original_loaded
-                cur = self._get_current_loaded_locked()
-                cat = self.catalog
-            return diff_blueprints(orig, cur, cat, align_origin=True)
         with self._lock:
-            if self._incremental_diff is None:
-                self._incremental_diff = IncrementalWorkspaceDiff(self)
-            return self._incremental_diff.compute_diff()
+            if not align_origin and not self._construct_tree_modified:
+                if self._incremental_diff is None:
+                    self._incremental_diff = IncrementalWorkspaceDiff(self)
+                return self._incremental_diff.compute_diff()
+            orig = self.original_loaded
+            cur = self._get_current_loaded_locked()
+            cat = self.catalog
+        return diff_blueprints(orig, cur, cat, align_origin=align_origin)
 
     def lint_current(self, options: LintOptions | None = None) -> LoadedLint:
         """Run the Tier 3 vulnerability linter incrementally against the current workspace state."""

@@ -1289,6 +1289,27 @@ class IncrementalWorkspaceLint:
                         if nb2 is not None and nb2 in sloped:
                             dirty.add((c_idx, nb2))
 
+    def on_construct_tree_changed(self) -> None:
+        """Reset all persistent lint state when the workspace `SCs` tree topology changes.
+
+        The next `compute_lint()` call will cleanly re-initialize from live `ws._constructs`,
+        and any previously returned `_IncrementalLoadedLint` snapshots will fall back safely
+        to their immutable `_WorkspaceBlueprintProxy` grids.
+        """
+        self._initialized = False
+        self._last_lint = None
+        self._last_revision = -1
+        self._last_opts_json = None
+        self._last_bp_instances = None
+        self._last_slot_to_inst.clear()
+        self._synced_revision = -1
+        self._global_armor = None
+        self._local_armors.clear()
+        self._graphs.clear()
+        self._cached_structure = None
+        self._structure_dirty = True
+        self._geom_initialized = False
+
     def on_workspace_change(
         self,
         construct_index: int | None,
@@ -1524,7 +1545,7 @@ class IncrementalWorkspaceLint:
         """Match `apply_construct_mutations_to_raw` BlockId allocation without materializing raw JSON."""
         ws = self.workspace
         num_constructs = len(ws._constructs)
-        if not any(cs.edit_count > 0 for cs in ws._constructs):
+        if not any(cs.edit_count > 0 or getattr(cs, "is_attached", False) for cs in ws._constructs):
             return [None] * num_constructs
 
         guid_to_id = dict(self._orig_guid_to_id)
@@ -1532,8 +1553,12 @@ class IncrementalWorkspaceLint:
         overrides_per_c: list[dict[int, int] | None] = [None] * num_constructs
 
         for c_idx, cs in enumerate(ws._constructs):
-            if cs.edit_count <= 0:
+            is_attached = getattr(cs, "is_attached", False)
+            if cs.edit_count <= 0 and not is_attached:
                 continue
+            if is_attached and cs.item_guid and cs.item_guid not in guid_to_id:
+                guid_to_id[cs.item_guid] = next_id
+                next_id += 1
             recs = self._slot_records[c_idx]
             dense_idx = 0
             c_over: dict[int, int] = {}

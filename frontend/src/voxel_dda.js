@@ -12,6 +12,8 @@
  * unit cube [vx - 0.5, vx + 0.5] x [vy - 0.5, vy + 0.5] x [vz - 0.5, vz + 0.5].
  */
 
+import { clipRayIntervalAgainstPlanes } from "./cutaway.js";
+
 const CHUNK_DIM = 16;
 const CHUNK_VOLUME = CHUNK_DIM * CHUNK_DIM * CHUNK_DIM; // 4096
 const KEY_BIAS = 32768;
@@ -712,6 +714,12 @@ export class VoxelRayIndex {
     const filterToActiveConstruct = Boolean(options.filterToActiveConstruct);
     const constructVisibility = options.constructVisibility || null;
     const hiddenConstructs = options.hiddenConstructs || null;
+    const clipPlanes =
+      Array.isArray(options.clipPlanes) && options.clipPlanes.length > 0
+        ? options.clipPlanes
+        : null;
+    const worldOriginFtd = clipPlanes ? [origFtdX, origFtdY, origFtdZ] : null;
+    const worldDirFtd = clipPlanes ? [dirFtdX, dirFtdY, dirFtdZ] : null;
 
     let bestSolid = null;
     let bestGhost = null;
@@ -826,10 +834,71 @@ export class VoxelRayIndex {
         if (tMin > tMax) continue;
       }
 
+      let clippedMin = false;
+      let clippedMax = false;
+      let clipEntryNormalLocal = null;
+
+      if (clipPlanes) {
+        const clipped = clipRayIntervalAgainstPlanes(
+          worldOriginFtd,
+          worldDirFtd,
+          tMin,
+          tMax,
+          clipPlanes
+        );
+        if (!clipped) continue;
+        const nextTMin = clipped[0];
+        const nextTMax = clipped[1];
+        if (nextTMin > tMin + 1e-12) {
+          clippedMin = true;
+        }
+        if (nextTMax < tMax - 1e-12) {
+          clippedMax = true;
+        }
+        tMin = nextTMin;
+        tMax = nextTMax;
+      }
+
       if (tMax < 0) continue;
 
       const tStart = tMin > 0 ? tMin : 0;
+      if (clipPlanes && tMax - tStart <= 1e-6) continue;
       if (bestSolid !== null && tStart >= bestSolid.distance) continue;
+
+      if (clippedMin && tMin >= 0 && clipPlanes) {
+        let bestPlane = null;
+        let bestPlaneErr = Infinity;
+        const hx = origFtdX + dirFtdX * tMin;
+        const hy = origFtdY + dirFtdY * tMin;
+        const hz = origFtdZ + dirFtdZ * tMin;
+        for (let p = 0; p < clipPlanes.length; p += 1) {
+          const pl = clipPlanes[p];
+          if (!pl || !Array.isArray(pl.normal) || pl.normal.length < 3) continue;
+          const denom =
+            pl.normal[0] * dirFtdX +
+            pl.normal[1] * dirFtdY +
+            pl.normal[2] * dirFtdZ;
+          if (denom <= 1e-12) continue;
+          const err = Math.abs(
+            pl.normal[0] * hx + pl.normal[1] * hy + pl.normal[2] * hz + pl.constant
+          );
+          if (err < bestPlaneErr) {
+            bestPlaneErr = err;
+            bestPlane = pl;
+          }
+        }
+        if (bestPlane) {
+          const outX = -bestPlane.normal[0];
+          const outY = -bestPlane.normal[1];
+          const outZ = -bestPlane.normal[2];
+          if (rec.isIdentity) {
+            clipEntryNormalLocal = snapCardinalNormal(outX, outY, outZ);
+          } else {
+            const locN = quatRotateVec(rec.invWorldQuat, outX, outY, outZ);
+            clipEntryNormalLocal = snapCardinalNormal(locN[0], locN[1], locN[2]);
+          }
+        }
+      }
 
       // Starting point inside construct local AABB (handle tMin === 0 boundary starts too)
       const boundaryEntry = tMin >= 0;
@@ -855,7 +924,11 @@ export class VoxelRayIndex {
       let nx = 0;
       let ny = 0;
       let nz = 0;
-      if (boundaryEntry && enterAxis !== -1) {
+      if (clipEntryNormalLocal) {
+        nx = clipEntryNormalLocal[0];
+        ny = clipEntryNormalLocal[1];
+        nz = clipEntryNormalLocal[2];
+      } else if (boundaryEntry && enterAxis !== -1) {
         if (enterAxis === 0) nx = enterSign;
         else if (enterAxis === 1) ny = enterSign;
         else nz = enterSign;
@@ -891,7 +964,7 @@ export class VoxelRayIndex {
       const chunks = rec.chunks;
       const overflow = rec.overflow;
       const hasOverflow = overflow.size > 0;
-      const tEnd = tMax + 1e-4;
+      const tEnd = clippedMax ? tMax - 1e-6 : tMax + 1e-4;
 
       let cachedChunkKey = null;
       let cachedChunk = null;
